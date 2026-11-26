@@ -3238,7 +3238,7 @@ class LeanOJCoordinator:
         pack = assistant_proof_search_coordinator.get_latest_pack(target_hash)
         if not pack:
             return ""
-        formatted = pack.to_prompt_context(max_code_chars_per_result=0)
+        formatted = pack.to_prompt_context(metadata_only=True)
         if count_tokens(formatted) > _LEANOJ_PROOF_SEARCH_MAX_TOKENS:
             return "[Assistant proof-support results omitted because they exceeded the final-solver optional context budget.]"
         if pack.results:
@@ -5494,6 +5494,7 @@ class LeanOJCoordinator:
                     messages=[{"role": "user", "content": current_prompt}],
                     max_tokens=config.max_output_tokens,
                     temperature=temperature,
+                    _moto_context_shed_pending=bool(remaining_context_rejection_prompts),
                 )
                 if self._pending_final_solver_assistant_target_hash:
                     assistant_proof_search_coordinator.mark_pack_consumed_by_solver(

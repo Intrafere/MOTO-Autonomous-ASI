@@ -514,6 +514,7 @@ class HighParamSubmitter:
                         messages=[{"role": "user", "content": prompt}],
                         temperature=0.0,
                         max_tokens=self.max_output_tokens,
+                        _moto_context_shed_pending=len(visible_rejections) > 1,
                     )
                     break
                 except ProviderContextLengthError:
@@ -1827,18 +1828,6 @@ class HighParamSubmitter:
                 self.model_name,
                 {"context_length": self.context_window, "model_path": self.model_name},
             )
-        except ProviderContextLengthError:
-            if provider_overflow_rebuild is None:
-                raise
-            prompt = await provider_overflow_rebuild()
-            response = await api_client_manager.generate_completion(
-                task_id=task_id,
-                role_id=self.role_id,
-                model=self.model_name,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
-                max_tokens=self.max_output_tokens,
-            )
         except Exception as exc:
             logger.debug("LM Studio cache warmup skipped for Rigor & Proofs Submitter: %s", exc)
 
@@ -1846,14 +1835,32 @@ class HighParamSubmitter:
             self.task_tracking_callback("started", task_id)
 
         try:
-            response = await api_client_manager.generate_completion(
-                task_id=task_id,
-                role_id=self.role_id,
-                model=self.model_name,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
-                max_tokens=self.max_output_tokens,
-            )
+            try:
+                response = await api_client_manager.generate_completion(
+                    task_id=task_id,
+                    role_id=self.role_id,
+                    model=self.model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.0,
+                    max_tokens=self.max_output_tokens,
+                    _moto_context_shed_pending=provider_overflow_rebuild is not None,
+                )
+            except ProviderContextLengthError:
+                if provider_overflow_rebuild is None:
+                    raise
+                # Drop the oldest rejection entry and RAG evidence once; this
+                # rebuilt prompt is the last projection, so its own context
+                # rejection propagates.
+                prompt = await provider_overflow_rebuild()
+                response = await api_client_manager.generate_completion(
+                    task_id=task_id,
+                    role_id=self.role_id,
+                    model=self.model_name,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.0,
+                    max_tokens=self.max_output_tokens,
+                    _moto_context_shed_pending=False,
+                )
         except Exception as exc:
             if _is_rigor_model_call_failure(exc):
                 raise

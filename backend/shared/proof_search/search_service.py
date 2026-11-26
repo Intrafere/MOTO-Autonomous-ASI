@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 from backend.shared.config import system_config
 from backend.shared.proof_search.indexer import ProofSearchIndexer
@@ -155,17 +156,59 @@ class ProofSearchService:
         access: ProofSearchAccessContext | None = None,
     ) -> UnifiedProofSearchRecord | None:
         """Fetch one indexed proof and hydrate SyntheticLib4 fixture code when available."""
-        if corpus not in set(default_proof_search_corpora()):
-            return None
-        await self._ensure_index()
-        record = await asyncio.to_thread(
-            ProofSearchIndexer(self.index_path).get_record,
-            corpus=corpus,
-            proof_id=proof_id,
-            session_id=session_id,
-            search_id=search_id,
-            run_id=run_id,
+        records = await self.get_records(
+            [
+                {
+                    "corpus": corpus,
+                    "proof_id": proof_id,
+                    "session_id": session_id,
+                    "search_id": search_id,
+                    "run_id": run_id,
+                }
+            ],
+            access=access,
         )
+        return records[0]
+
+    async def get_records(
+        self,
+        lookups: list[dict[str, Any]],
+        *,
+        access: ProofSearchAccessContext | None = None,
+    ) -> list[UnifiedProofSearchRecord | None]:
+        """Fetch several indexed proofs, checking index freshness only once.
+
+        Each lookup takes the keyword arguments of ``get_record``; results keep the
+        lookups' order, with None for a proof that is missing or not visible.
+        """
+        enabled = set(default_proof_search_corpora())
+        if not any(str(lookup.get("corpus") or "") in enabled for lookup in lookups):
+            return [None for _ in lookups]
+        await self._ensure_index()
+        indexer = ProofSearchIndexer(self.index_path)
+
+        def read_all() -> list[UnifiedProofSearchRecord | None]:
+            return [
+                indexer.get_record(
+                    corpus=str(lookup.get("corpus") or ""),
+                    proof_id=str(lookup.get("proof_id") or ""),
+                    session_id=lookup.get("session_id"),
+                    search_id=lookup.get("search_id"),
+                    run_id=lookup.get("run_id"),
+                )
+                if str(lookup.get("corpus") or "") in enabled
+                else None
+                for lookup in lookups
+            ]
+
+        records = await asyncio.to_thread(read_all)
+        return [await self._visible_hydrated_record(record, access) for record in records]
+
+    async def _visible_hydrated_record(
+        self,
+        record: UnifiedProofSearchRecord | None,
+        access: ProofSearchAccessContext | None,
+    ) -> UnifiedProofSearchRecord | None:
         trusted_access = access or ProofSearchAccessContext()
         if record is not None and trusted_access.filters_live_context:
             status = str(record.live_context_status or "").strip().lower()

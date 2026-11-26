@@ -5,7 +5,7 @@ import asyncio
 import hashlib
 import json
 import logging
-from collections import Counter
+from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -39,11 +39,11 @@ _ASSISTANT_SHORTLIST_TARGET = 21
 _ASSISTANT_FINAL_PACK_LIMIT = 7
 _ASSISTANT_EXACT_LINEAGE_LIMIT = 100_000
 _ASSISTANT_SELECTION_MAX_OUTPUT_TOKENS = 4096
-_ASSISTANT_SELECTION_CODE_PREVIEW_CHARS = 1200
 _CURRENT_RUN_CORPUS_SCOPES = {"active", "current"}
 _ZERO_BATCH_SIZE = 4
 _STAGNANT_REPEAT_THRESHOLD = 3
 _ASSISTANT_PACK_REFRESH_RECEIVER_READS = 2
+_ASSISTANT_SUPPORT_CODE_CACHE_LIMIT = 64
 _COOLDOWN_DELAYS = [3, 9, 81]
 _ZERO_STEADY_81_BATCHES_BEFORE_SHUTDOWN = 3
 _NO_EXTERNAL_HISTORY_REASON = (
@@ -84,6 +84,7 @@ class AssistantProofSearchCoordinator:
         self._latest_pack_target_hash = ""
         self._latest_pack_consumption_count = _ASSISTANT_PACK_REFRESH_RECEIVER_READS
         self._target_requesting_runs: dict[str, str] = {}
+        self._support_code: OrderedDict[tuple[str, str], str] = OrderedDict()
 
     @property
     def enabled(self) -> bool:
@@ -143,6 +144,105 @@ class AssistantProofSearchCoordinator:
             self.get_latest_pack(),
             requesting_run_id=requesting_run_id,
         )
+
+    async def hydrate_pack_code(self, pack: AssistantProofPack | None) -> AssistantProofPack | None:
+        """Return the pack with each selected support's Lean code loaded.
+
+        Retrieval scores candidates without their code, and saved packs keep only
+        metadata, so code is loaded here for the at most seven chosen supports
+        before a pack enters a prompt. Code stays in memory only. A support whose
+        code cannot be loaded keeps its metadata-only form.
+        """
+        if pack is None or not pack.results:
+            return pack
+        results = await self._hydrate_supports(pack.results)
+        if results is pack.results:
+            return pack
+        return pack.model_copy(update={"results": results})
+
+    async def hydrate_latest_pack(self) -> None:
+        """Load Lean code into the latest stored pack before Lean attempts read it.
+
+        A pack restored from the saved cache carries metadata only; Lean attempts
+        reuse the latest pack without refreshing it, so its code is loaded here.
+        """
+        target_hash = self._latest_pack_target_hash or next(reversed(self._packs), "")
+        pack = self._packs.get(target_hash)
+        hydrated = await self.hydrate_pack_code(pack)
+        if hydrated is not pack and self._packs.get(target_hash) is pack:
+            self._packs[target_hash] = hydrated
+
+    async def _hydrate_supports(
+        self, supports: list[AssistantProofSupport]
+    ) -> list[AssistantProofSupport]:
+        if all((support.lean_code or "").strip() for support in supports):
+            return supports
+        loaded = await self._load_support_code(
+            [support for support in supports if not (support.lean_code or "").strip()]
+        )
+        hydrated: list[AssistantProofSupport] = []
+        for support in supports:
+            code = support.lean_code or ""
+            if not code.strip():
+                code = loaded.get((support.search_id, support.lean_code_hash), "")
+            hydrated.append(
+                support
+                if code == (support.lean_code or "")
+                else support.model_copy(update={"lean_code": code, "has_hydrated_code": True})
+            )
+        with_code = [support for support in hydrated if (support.lean_code or "").strip()]
+        if with_code:
+            # Parsing a large proof is CPU work; build its outline off the event loop
+            # so prompt assembly only reads the cached outline.
+            await asyncio.to_thread(lambda: [support.outline() for support in with_code])
+        return hydrated
+
+    async def _load_support_code(
+        self, supports: list[AssistantProofSupport]
+    ) -> dict[tuple[str, str], str]:
+        """Return Lean code by (search ID, code hash), from memory or one batched lookup."""
+        loaded: dict[tuple[str, str], str] = {}
+        missing: list[AssistantProofSupport] = []
+        for support in supports:
+            key = (support.search_id, support.lean_code_hash)
+            cached = self._support_code.get(key)
+            if cached is not None:
+                self._support_code.move_to_end(key)
+                loaded[key] = cached
+            elif key not in {(item.search_id, item.lean_code_hash) for item in missing}:
+                missing.append(support)
+        get_records = getattr(self._service, "get_records", None)
+        if not missing or get_records is None:
+            return loaded
+        try:
+            records = await get_records(
+                [
+                    {
+                        "corpus": support.corpus,
+                        "proof_id": support.proof_id,
+                        "session_id": support.session_id or None,
+                        "search_id": support.search_id or None,
+                        "run_id": support.run_id or None,
+                    }
+                    for support in missing
+                ]
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Assistant support code could not be loaded: %s", type(exc).__name__)
+            return loaded
+        for support, record in zip(missing, records):
+            code = str(getattr(record, "lean_code", "") or "") if record is not None else ""
+            record_hash = str(getattr(record, "lean_code_hash", "") or "") if record is not None else ""
+            if not code.strip() or (support.lean_code_hash and record_hash != support.lean_code_hash):
+                continue
+            key = (support.search_id, support.lean_code_hash)
+            loaded[key] = code
+            self._support_code[key] = code
+            while len(self._support_code) > _ASSISTANT_SUPPORT_CODE_CACHE_LIMIT:
+                self._support_code.popitem(last=False)
+        return loaded
 
     def get_status(self) -> dict[str, Any]:
         latest_pack = self.get_latest_pack()
@@ -739,6 +839,7 @@ class AssistantProofSearchCoordinator:
         return clean_ids[:_ASSISTANT_FINAL_PACK_LIMIT], reasoning
 
     async def _publish_pack(self, snapshot: AssistantTargetSnapshot, supports: list[AssistantProofSupport], *, warnings: list[str], selection_mode: str, assistant_role_id: str = "", assistant_model_id: str = "", candidate_count: int, shortlist_count: int, selection_reasoning: str = "", broadcast_update: bool = True, retrieval_observability: dict[str, Any] | None = None) -> None:
+        supports = await self._hydrate_supports(supports[:_ASSISTANT_FINAL_PACK_LIMIT])
         pack = AssistantProofPack(workflow_mode=snapshot.workflow_mode, target_kind=snapshot.target_kind, target_hash=snapshot.target_hash, query_summary=_compact_query_summary(snapshot), results=supports[:_ASSISTANT_FINAL_PACK_LIMIT], warnings=warnings, selection_mode=selection_mode, assistant_role_id=assistant_role_id, assistant_model_id=assistant_model_id, candidate_count=candidate_count, shortlist_count=shortlist_count, selection_reasoning=selection_reasoning, retrieval_observability=retrieval_observability or {})
         source_counts: dict[str, int] = {}
         for support in pack.results:

@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from backend.shared.prompt_feedback_budget import (
@@ -139,11 +141,45 @@ def test_local_rejection_renderer_does_not_mutate_or_split_entries():
     assert entries[1]["submission_preview"] == "new body"
 
 
+@pytest.mark.asyncio
+async def test_long_rejection_streak_keeps_newest_five_feedback_entries(tmp_path):
+    from backend.aggregator.agents.submitter import SubmitterAgent
+
+    submitter = SubmitterAgent(
+        submitter_id=1,
+        model_name="model",
+        user_prompt="goal",
+        user_files_content={},
+        context_window=10_000,
+        max_output_tokens=1_000,
+        local_rejection_log_dir=tmp_path,
+    )
+    await submitter.local_memory.initialize()
+
+    for index in range(20):
+        await submitter.handle_rejection(f"reason {index}", f"body {index}")
+    await asyncio.sleep(0)
+
+    entries = await submitter.local_memory.get_rejection_entries()
+    assert [entry["validator_summary"] for entry in entries] == [
+        f"reason {index}" for index in range(15, 20)
+    ]
+    assert submitter.state.consecutive_rejections == 20
+
+    reloaded = LocalTrainingMemory(1, base_dir=tmp_path)
+    await reloaded.initialize()
+    assert [entry["validator_summary"] for entry in await reloaded.get_rejection_entries()] == [
+        f"reason {index}" for index in range(15, 20)
+    ]
+
+    await submitter.handle_acceptance()
+    assert submitter.state.consecutive_rejections == 0
+    assert len(await submitter.local_memory.get_rejection_entries()) == 5
+
+
 def test_compiler_model_projection_defaults_to_newest_five():
     memory = CompilerRejectionLog()
     memory.rejections = [{"text": str(index)} for index in range(8)]
-
-    import asyncio
 
     snapshot = asyncio.run(memory.get_rejection_entries())
 

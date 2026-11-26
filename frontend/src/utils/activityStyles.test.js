@@ -804,8 +804,16 @@ test('master proof expansion activity keeps the backend sentence and is informat
   expect(getActivityIcon(MASTER_PROOF_EXPANSION_EVENT)).toBe('⤢');
   expect(getActivityClass(MASTER_PROOF_EXPANSION_EVENT, { data: {} })).toBe('activity-info');
   expect(formatMasterProofExpansionMessage({
-    message: 'Master proof expansion: the model viewed master proof `m` and carried 2 declarations into its task.',
-  })).toBe('Master proof expansion: the model viewed master proof `m` and carried 2 declarations into its task.');
+    message: 'Proof expansion: the model viewed master proof `m` and carried 2 declarations into its task.',
+  })).toBe('Proof expansion: the model viewed master proof `m` and carried 2 declarations into its task.');
+  expect(formatMasterProofExpansionMessage({
+    proof_kind: 'individual',
+    message: 'Proof expansion: the model viewed proof `helper` and carried nothing into its task.',
+  })).toBe('Proof expansion: the model viewed proof `helper` and carried nothing into its task.');
+  // Without a backend sentence the fallback names any verified proof, not only master proofs.
+  expect(formatMasterProofExpansionMessage({})).toBe('Proof expansion: the model viewed a verified proof.');
+  expect(formatMasterProofExpansionMessage({ route_identity: '[Aggregator · Submitter 1]' }))
+    .toBe('[Aggregator · Submitter 1] Proof expansion: the model viewed a verified proof.');
 });
 
 describe('model output normalization activity', () => {

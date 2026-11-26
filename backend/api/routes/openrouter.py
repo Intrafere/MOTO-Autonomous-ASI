@@ -12,7 +12,7 @@ an explicit boost-only override key when the user provides one.
 """
 from fastapi import APIRouter, HTTPException, Header, Request
 from pydantic import BaseModel
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 import logging
 import json
 import httpx
@@ -86,6 +86,47 @@ async def _validate_openrouter_key(api_key: str) -> Dict[str, Any]:
         return await client.get_current_api_key()
     finally:
         await client.close()
+
+
+def _is_openrouter_key_rejection(exc: Exception) -> bool:
+    """True only for a 401/403 carrying OpenRouter's own JSON error reply.
+
+    A proxy, VPN, antivirus, or edge page can answer 401/403 too; those are not
+    proof the stored key is dead.
+    """
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response is None:
+        return False
+    if exc.response.status_code not in (401, 403):
+        return False
+    try:
+        payload = exc.response.json()
+    except Exception:
+        return False
+    return isinstance(payload, dict) and isinstance(payload.get("error"), dict)
+
+
+async def _check_stored_openrouter_key(api_key: str) -> Tuple[str, str]:
+    """Check a stored key, returning (validation_state, log-safe detail).
+
+    A stored key is only reported invalid when OpenRouter itself rejects it twice
+    in a row; every other failure keeps the key as unreachable.
+    """
+    status_code = None
+    for attempt in (1, 2):
+        try:
+            await _validate_openrouter_key(api_key)
+            return "valid", f"accepted on attempt {attempt}"
+        except Exception as exc:
+            status_code = (
+                exc.response.status_code
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
+                else None
+            )
+            if not _is_openrouter_key_rejection(exc):
+                if status_code is not None:
+                    return "unreachable", f"HTTP {status_code} that did not come from OpenRouter's key check"
+                return "unreachable", type(exc).__name__
+    return "invalid", f"OpenRouter rejected the key twice (HTTP {status_code})"
 
 
 def _raise_openrouter_validation_error(exc: Exception) -> None:
@@ -303,20 +344,11 @@ async def validate_current_api_key() -> Dict[str, Any]:
         _validated_openrouter_key = None
         _validated_openrouter_key_at = None
         return {"success": True, "has_key": False, "validation_state": "missing"}
-    try:
-        await _validate_openrouter_key(api_key)
-        _openrouter_validation_state = "valid"
-        _validated_openrouter_key_at = time.monotonic()
-    except httpx.HTTPStatusError as exc:
-        if exc.response is not None and exc.response.status_code in (401, 403):
-            _openrouter_validation_state = "invalid"
-        else:
-            _openrouter_validation_state = "unreachable"
-        _validated_openrouter_key_at = time.monotonic()
-    except Exception:
-        _openrouter_validation_state = "unreachable"
-        _validated_openrouter_key_at = time.monotonic()
+    _openrouter_validation_state, detail = await _check_stored_openrouter_key(api_key)
+    _validated_openrouter_key_at = time.monotonic()
     _validated_openrouter_key = _normalized_key(api_key)
+    log = logger.warning if _openrouter_validation_state != "valid" else logger.info
+    log("Stored OpenRouter API key check: %s (%s)", _openrouter_validation_state, detail)
     return {
         "success": True,
         "has_key": True,
@@ -552,12 +584,16 @@ async def reset_credit_exhaustion() -> Dict[str, Any]:
     Resets:
     - Per-role permanent fallback states (roles that fell back to LM Studio)
     - Account-wide free model exhaustion flag
-    
+    - Free-model cooldowns: per-model rate limits, recently failed rotation
+      models, and the daily free-tier window (client and manager)
+
     Returns:
         Success status and list of roles that were reset
     """
     try:
         free_model_manager.clear_account_exhaustion()
+        free_model_manager.clear_failed_models()
+        OpenRouterClient.clear_rate_limit_state()
         reset_roles = await api_client_manager.reset_openrouter_fallbacks()
         paused_workflows_resumed = resume_provider_pauses()
         

@@ -14,6 +14,7 @@ from backend.shared.openrouter_client import (
     FreeModelExhaustedError,
     OpenRouterInvalidResponseError,
     OpenRouterPrivacyPolicyError,
+    OpenRouterRateLimitedError,
 )
 from backend.shared.provider_errors import (
     ProviderContextLengthError,
@@ -166,6 +167,8 @@ def is_transient_model_call_error(exc: Exception) -> bool:
         ):
             return True
         return is_transient_model_call_error(exc.cause)
+    if isinstance(exc, OpenRouterRateLimitedError):
+        return True
     if isinstance(exc, OpenRouterInvalidResponseError):
         content_type = str(getattr(exc, "content_type", "") or "").lower()
         body_preview = str(getattr(exc, "body_preview", "") or "").lower()

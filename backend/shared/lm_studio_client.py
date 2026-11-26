@@ -25,6 +25,7 @@ from backend.shared.provider_errors import (
     ProviderRouteError,
     ProviderRouteIdentity,
 )
+from backend.shared.provider_http import build_provider_async_client
 from backend.shared.provider_recovery.runtime import assured_retry_wait
 import logging
 
@@ -69,8 +70,7 @@ class LMStudioClient:
     def __init__(self, base_url: str = None):
         self.base_url = base_url or rag_config.lm_studio_base_url
         # Optimized HTTP client with connection pooling
-        self.client = httpx.AsyncClient(
-            timeout=None,  # No timeout - continuous runtime
+        self.client = build_provider_async_client(
             limits=httpx.Limits(
                 max_keepalive_connections=20,  # Connection pool
                 max_connections=50,

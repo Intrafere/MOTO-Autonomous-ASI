@@ -283,6 +283,8 @@ _AUTOMATIC_PROOF_LIST_VALIDATOR_ROLE_IDS = (
     "autonomous_proof_candidate_list_validator_brainstorm",
     "autonomous_proof_candidate_list_validator_paper",
 )
+_COMPILER_SECTION_PHASES = {"body", "conclusion", "introduction", "abstract"}
+
 _TIER2_RESUME_PHASES = {
     "outline",
     "body",
@@ -2839,6 +2841,52 @@ class AutonomousCoordinator:
             await self._save_workflow_state(tier="tier2_paper_writing", phase=self._resume_paper_phase)
             return
     
+    async def _unregistered_paper_is_resumable(
+        self,
+        paper_id: str,
+        topic_id: Optional[str],
+        paper_title: Optional[str],
+        saved_phase: Optional[str],
+    ) -> bool:
+        """Whether a paper id without library metadata is an in-progress paper to resume.
+
+        An in-progress paper is only written to the paper library when it completes,
+        so its id, title, and phase live in workflow state while its outline and body
+        live in compiler memory. The id is stale when the saved phase precedes paper
+        writing (a brainstorm proof checkpoint, the pre-compilation handoff, or title
+        exploration), when the paper was registered (completed, pruned, or archived)
+        or already belongs to the brainstorm's generated papers, or when nothing of it
+        is left to resume.
+        """
+        if saved_phase is not None and saved_phase not in _COMPILER_SECTION_PHASES | {"outline"}:
+            return False
+        if await research_metadata.get_paper_entry(paper_id) is not None:
+            return False
+        if topic_id:
+            brainstorm = await brainstorm_memory.get_metadata(topic_id)
+            if brainstorm is None or paper_id in (brainstorm.papers_generated or []):
+                return False
+        if paper_title and paper_title.strip():
+            return True
+        current_paper = await compiler_paper_memory.get_paper()
+        current_outline = await outline_memory.get_outline()
+        return bool((current_paper or "").strip() or (current_outline or "").strip())
+
+    async def _unregistered_paper_section_phase(self, saved_phase: Optional[str]) -> str:
+        """Compiler section phase to resume an unregistered in-progress paper from.
+
+        The saved section phase is authoritative while compiler memory still holds the
+        paper; a pre-section phase such as ``outline`` falls back to what compiler
+        memory holds. With no paper text there is nothing past the body to resume, and
+        the compiler rebuilds from its outline (or a fresh one) in the body phase.
+        """
+        current_paper = await compiler_paper_memory.get_paper()
+        if not (current_paper and current_paper.strip()):
+            return "body"
+        if saved_phase in _COMPILER_SECTION_PHASES:
+            return saved_phase
+        return self._detect_paper_phase(current_paper)
+
     async def _get_paper_content_for_resume(self, paper_id: str) -> str:
         """Get paper content for detecting resume phase."""
         try:
@@ -4212,12 +4260,33 @@ class AutonomousCoordinator:
                                     )
                                     resume_state["paper_phase"] = "paper_proof_verification"
                             elif resume_paper and resume_paper_metadata is None:
-                                logger.warning(
-                                    "Ignoring stale current_paper_id %s during resume: metadata missing",
-                                    resume_paper,
+                                resume_title = (
+                                    resume_state.get("current_paper_title")
+                                    or self._current_paper_title
                                 )
-                                self._current_paper_id = None
-                                resume_paper = None
+                                if await self._unregistered_paper_is_resumable(
+                                    resume_paper,
+                                    resume_topic,
+                                    resume_title,
+                                    resume_state.get("paper_phase"),
+                                ):
+                                    logger.info(
+                                        "Resuming in-progress paper %s from workflow state "
+                                        "(not yet saved to the paper library)",
+                                        resume_paper,
+                                    )
+                                    self._current_paper_title = resume_title
+                                    self._resume_paper_phase = await self._unregistered_paper_section_phase(
+                                        resume_state.get("paper_phase")
+                                    )
+                                    resume_state["paper_phase"] = self._resume_paper_phase
+                                else:
+                                    logger.warning(
+                                        "Ignoring stale current_paper_id %s during resume: metadata missing",
+                                        resume_paper,
+                                    )
+                                    self._current_paper_id = None
+                                    resume_paper = None
 
                         paper_resume_completed = False
                         if (
@@ -6050,7 +6119,8 @@ class AutonomousCoordinator:
                                     model=self._topic_selector.model_id,
                                     messages=[{"role": "user", "content": prompt}],
                                     temperature=0.0,
-                                    max_tokens=self._topic_selector.max_output_tokens
+                                    max_tokens=self._topic_selector.max_output_tokens,
+                                    _moto_context_shed_pending=len(retained_rejections) > 1,
                                 )
                                 break
                             except ProviderContextLengthError:

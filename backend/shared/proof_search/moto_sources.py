@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.autonomous.memory.proof_database import manual_proof_database, proof_database
+from backend.shared.master_proof_context import master_proof_search_metadata
 from backend.shared.models import ProofDependency, ProofRecord
 from backend.shared.proof_identity import canonical_proof_identity
 from backend.shared.proof_search.models import UnifiedProofSearchRecord
@@ -147,6 +148,7 @@ def _record_from_library_entry(
         live_context_pruned_by=str(entry.get("live_context_pruned_by") or ""),
         canonical_uri=f"moto-proof://{corpus}/{occurrence_key}",
         metadata={
+            **master_proof_search_metadata(entry.get("proof_kind"), entry.get("master_proof")),
             "novel": bool(entry.get("novel", False)),
             "solver": str(entry.get("solver", "") or "Lean 4"),
             "attempt_count": entry.get("attempt_count", 0),
@@ -261,6 +263,7 @@ def normalize_proof_record(
             ),
             "live_context_pruned_by": proof.live_context_pruned_by,
             "live_context_prune_reason": proof.live_context_prune_reason,
+            **master_proof_search_metadata(proof.proof_kind, proof.master_proof),
         },
     )
 

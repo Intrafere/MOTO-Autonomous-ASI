@@ -605,6 +605,9 @@ class ProofIdentificationAgent:
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=self.max_output_tokens,
                         temperature=0.0,
+                        _moto_context_shed_pending=(
+                            shed_oldest_feedback(retained_feedback) is not None
+                        ),
                     )
                     break
                 except ProviderContextLengthError:

@@ -54,6 +54,18 @@ STEP_ONE_PROOF = "lemma step_one (n : Nat) : n + 0 = n := by\n  simp"
 STEP_TWO_PROOF = "lemma step_two (n : Nat) :\n    0 + n = n := by\n  simp"
 
 
+ABS_SCAFFOLD = """import Mathlib
+
+lemma abs_step (x y : Int) :
+    |x - y| = |y - x| := by
+  sorry
+
+theorem abs_master (x y : Int) :
+    |x - y| = |y - x| ∧ 0 ≤ |x - y| := by
+  exact ⟨abs_step x y, abs_nonneg _⟩
+"""
+
+
 NAMESPACED_SCAFFOLD = """import Mathlib
 
 namespace MOTO.Demo
@@ -156,6 +168,57 @@ class LeanScaffoldStructureTests(unittest.TestCase):
             "must not repeat",
             problem("lemma step_two : True := by\n  trivial\n\n" + STEP_ONE_PROOF),
         )
+
+
+    def test_statement_line_starting_with_absolute_value_is_part_of_the_signature(self):
+        blocks = {block.name: block for block in parse_blocks(ABS_SCAFFOLD) if block.name}
+        self.assertEqual(
+            blocks["abs_step"].signature,
+            "lemma abs_step (x y : Int) : |x - y| = |y - x|",
+        )
+        self.assertEqual(
+            blocks["abs_master"].signature,
+            "theorem abs_master (x y : Int) : |x - y| = |y - x| ∧ 0 ≤ |x - y|",
+        )
+
+    def test_equation_arms_and_statement_match_keep_their_signatures(self):
+        arms = "theorem arms : ∀ n : Nat, n + 0 = n\n  | 0 => rfl\n  | n + 1 => rfl\n"
+        self.assertEqual(parse_blocks(arms)[0].signature, "theorem arms : ∀ n : Nat, n + 0 = n")
+        in_statement = (
+            "theorem m (n : Nat) :\n    match n with\n    | 0 => True\n"
+            "    | _ + 1 => True := by\n  cases n <;> trivial\n"
+        )
+        self.assertEqual(
+            parse_blocks(in_statement)[0].signature,
+            "theorem m (n : Nat) : match n with | 0 => True | _ + 1 => True",
+        )
+
+    def test_arm_proof_with_inline_have_is_not_a_statement_change(self):
+        scaffold = "lemma step : ∀ n : Nat, n + 0 = n := by\n  sorry\n"
+        replacement = (
+            "lemma step : ∀ n : Nat, n + 0 = n\n"
+            "  | 0 => by have h : 0 + 0 = 0 := rfl; exact h\n"
+            "  | k + 1 => rfl"
+        )
+        plan = plan_obligation_replacement(
+            scaffold, "step", "lemma step : ∀ n : Nat, n + 0 = n", replacement
+        )
+        self.assertEqual(plan.problem, "")
+
+    def test_changed_absolute_value_conclusion_is_rejected(self):
+        root = next(block for block in parse_blocks(ABS_SCAFFOLD) if block.name == "abs_master")
+        changed = ABS_SCAFFOLD.replace("∧ 0 ≤ |x - y| := by", "∧ True := by")
+        self.assertIn(
+            "was changed",
+            scaffold_structure_problem(changed, "abs_master", required_root_signature=root.signature),
+        )
+        replaced = plan_obligation_replacement(
+            ABS_SCAFFOLD,
+            "abs_step",
+            "lemma abs_step (x y : Int) : |x - y| = |y - x|",
+            "lemma abs_step (x y : Int) :\n    |x - y| = |x - y| := by\n  rfl",
+        )
+        self.assertIn("was changed", replaced.problem)
 
 
 class _FakeLean:
@@ -597,6 +660,113 @@ def _failed(attempt: int, size: int = 400) -> ProofAttemptFeedback:
         failure_kind="lean_rejected",
         lean_was_run=True,
     )
+
+
+class MasterProofStateUpgradeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_version_one_signatures_are_upgraded_on_load(self):
+        from backend.autonomous.core.master_proof import MasterProofNode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MasterProofStore(Path(tmp))
+            state = MasterProofState(
+                version=1,
+                master_key="key",
+                theorem_id="t",
+                statement="abs",
+                status="solving",
+                root_name="abs_master",
+                root_signature="theorem abs_master (x y : Int) :",
+                scaffold_code=ABS_SCAFFOLD,
+                nodes={
+                    "abs_step": MasterProofNode(
+                        name="abs_step", signature="lemma abs_step (x y : Int) :"
+                    ),
+                    "gone": MasterProofNode(name="gone", signature="lemma gone : True"),
+                },
+            )
+            await store.save(state)
+            loaded = await store.load("key")
+        self.assertEqual(loaded.version, 2)
+        self.assertEqual(
+            loaded.root_signature,
+            "theorem abs_master (x y : Int) : |x - y| = |y - x| ∧ 0 ≤ |x - y|",
+        )
+        self.assertEqual(
+            loaded.nodes["abs_step"].signature,
+            "lemma abs_step (x y : Int) : |x - y| = |y - x|",
+        )
+        # A declaration no longer in the scaffold keeps its saved signature.
+        self.assertEqual(loaded.nodes["gone"].signature, "lemma gone : True")
+        self.assertEqual(scaffold_structure_problem(
+            ABS_SCAFFOLD, "abs_master", required_root_signature=loaded.root_signature
+        ), "")
+
+    async def test_correct_version_one_arm_signature_stays_correct(self):
+        from backend.autonomous.core.master_proof import MasterProofNode
+
+        scaffold = (
+            "theorem arms : ∀ m : Nat, m + 0 = m\n"
+            "  | 0 => by have h := Nat.add_zero 0; sorry\n"
+            "  | k + 1 => rfl\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MasterProofStore(Path(tmp))
+            await store.save(
+                MasterProofState(
+                    version=1,
+                    master_key="key",
+                    theorem_id="t",
+                    statement="arms",
+                    root_name="other",
+                    scaffold_code=scaffold,
+                    nodes={
+                        "arms": MasterProofNode(
+                            name="arms", signature="theorem arms : ∀ m : Nat, m + 0 = m"
+                        )
+                    },
+                )
+            )
+            loaded = await store.load("key")
+        signature = loaded.nodes["arms"].signature
+        self.assertEqual(signature, "theorem arms : ∀ m : Nat, m + 0 = m")
+        proof = "theorem arms : ∀ m : Nat, m + 0 = m\n  | 0 => rfl\n  | k + 1 => rfl"
+        self.assertEqual(plan_obligation_replacement(scaffold, "arms", signature, proof).problem, "")
+
+    def test_linked_summary_upgrades_version_one_step_signatures(self):
+        from backend.shared.master_proof_context import summary_from_state_payload
+
+        payload = {
+            "version": 1,
+            "master_key": "key",
+            "root_name": "abs_master",
+            "scaffold_code": ABS_SCAFFOLD,
+            "nodes": {
+                "abs_step": {"name": "abs_step", "signature": "lemma abs_step (x y : Int) :", "status": "closed"},
+                "gone": {"name": "gone", "signature": "lemma gone : True"},
+            },
+        }
+        steps = {step.name: step.signature for step in summary_from_state_payload(payload).steps}
+        self.assertEqual(steps["abs_step"], "lemma abs_step (x y : Int) : |x - y| = |y - x|")
+        self.assertEqual(steps["gone"], "lemma gone : True")
+        payload["version"] = 2
+        steps = {step.name: step.signature for step in summary_from_state_payload(payload).steps}
+        self.assertEqual(steps["abs_step"], "lemma abs_step (x y : Int) :")
+
+    async def test_current_signatures_are_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MasterProofStore(Path(tmp))
+            state = MasterProofState(
+                master_key="key",
+                theorem_id="t",
+                statement="abs",
+                root_name="abs_master",
+                root_signature="kept as saved",
+                scaffold_code=ABS_SCAFFOLD,
+            )
+            await store.save(state)
+            loaded = await store.load("key")
+        self.assertEqual(loaded.version, 2)
+        self.assertEqual(loaded.root_signature, "kept as saved")
 
 
 class MasterProofFeedbackWindowTests(unittest.IsolatedAsyncioTestCase):

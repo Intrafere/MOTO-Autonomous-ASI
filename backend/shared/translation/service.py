@@ -66,6 +66,7 @@ from typing import (
     FrozenSet,
     List,
     Mapping,
+    NoReturn,
     Optional,
     Sequence,
     Set,
@@ -225,6 +226,9 @@ STORED_FEEDBACK_MAX_CHARS = 2000
 STORED_REASONING_MAX_CHARS = 2000
 # A provider context rejection refits the prompt into this share of the rejected prompt.
 CONTEXT_RETRY_SHRINK = 0.85
+# A smaller retry prompt not fitted yet: only a role with a local fallback needs it
+# before the call, so the router knows whether the prompt is the smallest one.
+_NOT_FITTED = object()
 REPAIR_ASSISTANT_MAX_CHARS = 1500
 REASONING_EVENT_CHARS = 500
 FEEDBACK_EVENT_CHARS = 600
@@ -3493,6 +3497,13 @@ class TranslationService:
             raise _JobStopped()
         task_id = self._next_task_id("translation_sub")
         while True:
+            # The smaller refit a context rejection retries with; fitted before the call
+            # when the role has a local fallback, so the router knows whether this is
+            # the smallest prompt.
+            shrunk = min(available, int(fitted.tokens * CONTEXT_RETRY_SHRINK))
+            refitted = (
+                await asyncio.to_thread(fit, shrunk) if role.lm_studio_fallback_id else _NOT_FITTED
+            )
             try:
                 result = await self._complete(
                     job,
@@ -3501,11 +3512,13 @@ class TranslationService:
                     task_id=task_id,
                     messages=[{"role": "user", "content": fitted.prompt}],
                     temperature=0.0,
+                    context_shed_pending=refitted is not None,
                 )
                 break
             except _ContextRejected as rejected:
-                available = min(available, int(fitted.tokens * CONTEXT_RETRY_SHRINK))
-                refitted = await asyncio.to_thread(fit, available)
+                available = shrunk
+                if refitted is _NOT_FITTED:
+                    refitted = await asyncio.to_thread(fit, shrunk)
                 if refitted is None:
                     await self._enter_context_repair(role_id, error=rejected.error)
                     raise _JobStopped() from None
@@ -3602,6 +3615,15 @@ class TranslationService:
         while True:
             self._raise_if_stopped(job)
             task_id = self._next_task_id("translation_val")
+            # The smaller fit (still showing the edited units) a context rejection retries
+            # with; fitted before the call when the role has a local fallback, so the
+            # router knows whether this is the smallest prompt.
+            shrunk = min(available, int(fitted.tokens * CONTEXT_RETRY_SHRINK))
+            refitted = (
+                await asyncio.to_thread(fit, shrunk, edited)
+                if role.lm_studio_fallback_id
+                else _NOT_FITTED
+            )
             try:
                 result = await self._complete(
                     job,
@@ -3610,10 +3632,15 @@ class TranslationService:
                     task_id=task_id,
                     messages=[{"role": "user", "content": fitted.prompt}],
                     temperature=0.0,
+                    context_shed_pending=refitted is not None,
                 )
             except _ContextRejected as rejected:
-                available = min(available, int(fitted.tokens * CONTEXT_RETRY_SHRINK))
-                fitted = await self._fit_validator_prompt(fit, available, edited, error=rejected.error)
+                available = shrunk
+                if refitted is _NOT_FITTED:
+                    refitted = await asyncio.to_thread(fit, shrunk, edited)
+                if refitted is None:
+                    await self._validator_prompt_unfit(fit, available, edited, error=rejected.error)
+                fitted = refitted
                 continue
             job.validator_model = result.effective_model
             if result.truncated:
@@ -3647,7 +3674,6 @@ class TranslationService:
         fit: Callable[[int, Sequence[int]], Optional[_FittedPrompt]],
         available: int,
         edited: Sequence[int],
-        error: Optional[BaseException] = None,
     ) -> _FittedPrompt:
         """Fit the validator prompt showing the part and every unit the attempts edit.
 
@@ -3658,6 +3684,16 @@ class TranslationService:
         fitted = await asyncio.to_thread(fit, available, edited)
         if fitted is not None:
             return fitted
+        await self._validator_prompt_unfit(fit, available, edited)
+
+    async def _validator_prompt_unfit(
+        self,
+        fit: Callable[[int, Sequence[int]], Optional[_FittedPrompt]],
+        available: int,
+        edited: Sequence[int],
+        error: Optional[BaseException] = None,
+    ) -> NoReturn:
+        """The validator prompt cannot show the edited units within ``available``; always raises."""
         part_only = await asyncio.to_thread(fit, available, ()) if edited else None
         if part_only is not None:
             shown = part_only.shown or frozenset()
@@ -3745,8 +3781,11 @@ class TranslationService:
                 ]
             )
         attempts.append([{"role": "user", "content": f"{prompt}\n\n{repair_prompt}"}])
-        for messages in attempts:
-            if await asyncio.to_thread(_messages_tokens, messages) > available:
+        fits = await asyncio.to_thread(
+            lambda: [_messages_tokens(messages) <= available for messages in attempts]
+        )
+        for index, messages in enumerate(attempts):
+            if not fits[index]:
                 continue
             try:
                 result = await self._complete(
@@ -3756,6 +3795,8 @@ class TranslationService:
                     task_id=f"{task_id}_repair",
                     messages=messages,
                     temperature=0.0,
+                    # A later message set that fits is the smaller retry after a context rejection.
+                    context_shed_pending=any(fits[index + 1 :]),
                 )
             except _ContextRejected:
                 continue
@@ -3779,7 +3820,9 @@ class TranslationService:
         role: TranslationRoleConfig,
         messages: List[Dict[str, str]],
         temperature: float,
+        context_shed_pending: bool = False,
     ) -> _CallResult:
+        """``context_shed_pending`` is True when a context rejection would lead to a smaller retry."""
         with background_service_call(SERVICE_NAME):
             response = await api_client_manager.generate_completion(
                 task_id=task_id,
@@ -3790,6 +3833,7 @@ class TranslationService:
                 max_tokens=role.max_output_tokens,
                 _moto_disable_supercharge=True,
                 _moto_force_boost_mode="__none__",
+                _moto_context_shed_pending=context_shed_pending,
             )
         self._record_usage(response)
         choices = response.get("choices") if isinstance(response, dict) else None
@@ -3825,8 +3869,14 @@ class TranslationService:
         task_id: str,
         messages: List[Dict[str, str]],
         temperature: float,
+        context_shed_pending: bool = False,
     ) -> _CallResult:
-        """Call the model, recovering from provider failures until it succeeds or the job stops."""
+        """Call the model, recovering from provider failures until it succeeds or the job stops.
+
+        ``context_shed_pending`` is True when a context rejection of this call
+        would be retried with a smaller prompt, so the router raises it back
+        here instead of using the role's local fallback.
+        """
         while True:
             self._raise_if_stopped(job)
             reset_generation = get_provider_reset_generation()
@@ -3837,6 +3887,7 @@ class TranslationService:
                     role=role,
                     messages=messages,
                     temperature=temperature,
+                    context_shed_pending=context_shed_pending,
                 )
             except asyncio.CancelledError:
                 raise

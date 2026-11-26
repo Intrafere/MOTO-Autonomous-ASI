@@ -155,6 +155,28 @@ export function hasRecentActivityDuplicate(events = [], candidate = {}, limit = 
   );
 }
 
+/**
+ * Append the candidates whose identity is not already anywhere in ``events``.
+ *
+ * Used for recovery hydration, where a replayed row may be far older than the
+ * recent window ``hasRecentActivityDuplicate`` checks. One Set is built per
+ * call, so the whole feed is checked once rather than once per candidate.
+ * Returns ``events`` itself when nothing is new.
+ */
+export function appendUniqueActivityEvents(events = [], candidates = [], limit = Infinity) {
+  const identityOf = (event) => event?.activityIdentity || normalizeActivityEvent(event).activityIdentity;
+  const seen = new Set(events.map(identityOf));
+  const appended = [];
+  candidates.forEach((candidate) => {
+    const identity = identityOf(candidate);
+    if (identity && seen.has(identity)) return;
+    if (identity) seen.add(identity);
+    appended.push(candidate);
+  });
+  if (appended.length === 0) return events;
+  return [...events, ...appended].slice(-limit);
+}
+
 export function formatValidatorDecisionActivity(event = {}, options = {}) {
   const normalized = normalizeActivityEvent(event);
   const data = normalized.data;

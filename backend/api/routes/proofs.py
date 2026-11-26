@@ -697,7 +697,8 @@ def _build_master_proof_bundle(proof: dict, lean_code: str) -> MasterProofBundle
         novelty_tier=str(proof.get("novelty_tier") or "not_novel"),
         novelty_reasoning=str(proof.get("novelty_reasoning") or ""),
         master_proof=summary,
-        solved_template=build_solved_template(lean_code, summary),
+        # The export outlines every declaration one layer deep, with no budget.
+        solved_template=build_solved_template(lean_code, summary, budget_chars=0),
         steps=[
             MasterProofBundleStep(
                 **step.model_dump(),

@@ -1,5 +1,5 @@
 import ProofCompetitionBenchmarkReport from './components/autonomous/ProofCompetitionBenchmarkReport';
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import AggregatorInterface from './components/aggregator/AggregatorInterface';
 import AggregatorSettings from './components/aggregator/AggregatorSettings';
 import AggregatorLogs from './components/aggregator/AggregatorLogs';
@@ -148,6 +148,7 @@ import {
   shouldRecordWorkflowStoppedActivity,
 } from './utils/liveActivityPersistence';
 import {
+  appendUniqueActivityEvents,
   hasRecentActivityDuplicate,
   normalizeActivityEvent,
 } from './utils/activityNormalization';
@@ -469,6 +470,35 @@ export function getScopedProviderActivityFeed(notification = {}) {
   const workflowMode = String(notification.workflow_mode || '').toLowerCase();
   if (workflowMode === 'manual_proof_check') return getManualProofProviderActivityFeed(notification);
   return SCOPED_PROVIDER_ACTIVITY_FEEDS.has(workflowMode) ? workflowMode : '';
+}
+
+// The owning feed and normalized Live Activity row for a provider or
+// model-output notification, or null when no feed owns it.
+export function buildScopedProviderActivity(notification = {}) {
+  const feed = getScopedProviderActivityFeed(notification);
+  if (!feed) return null;
+  const event = normalizeActivityEvent({
+    event: notification.event_type || 'oauth_provider_error',
+    type: notification.event_type || 'oauth_provider_error',
+    timestamp: notification.created_at || notification._serverTimestamp || new Date().toISOString(),
+    message: ['provider_usage_limit_resumed', 'provider_cooldown_resumed'].includes(notification.event_type)
+      ? formatProviderUsageLimitResumedMessage(notification, notification.provider_label)
+      : notification.event_type === 'provider_retry_cooldown'
+        ? formatProviderRetryCooldownMessage(notification)
+      : notification.event_type === MODEL_OUTPUT_NORMALIZED_EVENT
+        ? formatModelOutputNormalizedMessage(notification)
+      : notification.event_type === VALIDATOR_BATCH_INTERRUPTED_EVENT
+        ? formatValidatorBatchInterruptedMessage(notification)
+      : OPERATIONAL_ACTIVITY_EVENTS.includes(notification.event_type)
+        ? formatModelOutputContractFailedMessage(notification)
+      : (
+        notification.reason === 'usage_limit_reached'
+          ? buildOAuthUsageLimitActivityMessage(notification, notification.provider_label)
+          : buildOAuthActivityMessage(notification, notification.provider_label)
+      ),
+    data: notification,
+  });
+  return { feed, event };
 }
 
 // The payload spreads before `message` so the route-identity-prefixed text wins.
@@ -988,42 +1018,40 @@ function App() {
   const [codexOAuthNotifications, setCodexOAuthNotifications] = useState([]);
   const [modelErrorNotifications, setModelErrorNotifications] = useState([]);
 
+  const providerActivitySetters = useMemo(() => ({
+    autonomous: setAutonomousActivity,
+    leanoj: setLeanojActivity,
+    aggregator: setAggregatorProviderActivity,
+    compiler: setCompilerProviderActivity,
+  }), []);
+
+  // Live provider events: dedupe against the recent window, as other live rows do.
   const addScopedProviderActivity = useCallback((notification = {}) => {
-    const feed = getScopedProviderActivityFeed(notification);
-    if (!feed) return;
-    const event = normalizeActivityEvent({
-      event: notification.event_type || 'oauth_provider_error',
-      type: notification.event_type || 'oauth_provider_error',
-      timestamp: notification.created_at || notification._serverTimestamp || new Date().toISOString(),
-      message: ['provider_usage_limit_resumed', 'provider_cooldown_resumed'].includes(notification.event_type)
-        ? formatProviderUsageLimitResumedMessage(notification, notification.provider_label)
-        : notification.event_type === 'provider_retry_cooldown'
-          ? formatProviderRetryCooldownMessage(notification)
-        : notification.event_type === MODEL_OUTPUT_NORMALIZED_EVENT
-          ? formatModelOutputNormalizedMessage(notification)
-        : notification.event_type === VALIDATOR_BATCH_INTERRUPTED_EVENT
-          ? formatValidatorBatchInterruptedMessage(notification)
-        : OPERATIONAL_ACTIVITY_EVENTS.includes(notification.event_type)
-          ? formatModelOutputContractFailedMessage(notification)
-        : (
-          notification.reason === 'usage_limit_reached'
-            ? buildOAuthUsageLimitActivityMessage(notification, notification.provider_label)
-            : buildOAuthActivityMessage(notification, notification.provider_label)
-        ),
-      data: notification,
-    });
-    const setFeed = {
-      autonomous: setAutonomousActivity,
-      leanoj: setLeanojActivity,
-      aggregator: setAggregatorProviderActivity,
-      compiler: setCompilerProviderActivity,
-    }[feed];
-    setFeed(previous => (
-      hasRecentActivityDuplicate(previous, event)
+    const scoped = buildScopedProviderActivity(notification);
+    if (!scoped) return;
+    providerActivitySetters[scoped.feed](previous => (
+      hasRecentActivityDuplicate(previous, scoped.event)
         ? previous
-        : [...previous, event].slice(-MAX_LIVE_ACTIVITY_EVENTS)
+        : [...previous, scoped.event].slice(-MAX_LIVE_ACTIVITY_EVENTS)
     ));
-  }, []);
+  }, [providerActivitySetters]);
+
+  // Recovery hydration replays stored rows that may be older than the recent
+  // window, so each feed is deduped as a whole, once per hydration.
+  const hydrateScopedProviderActivity = useCallback((notifications = []) => {
+    const eventsByFeed = {};
+    notifications.forEach((notification) => {
+      const scoped = buildScopedProviderActivity(notification);
+      if (!scoped) return;
+      if (!eventsByFeed[scoped.feed]) eventsByFeed[scoped.feed] = [];
+      eventsByFeed[scoped.feed].push(scoped.event);
+    });
+    Object.entries(eventsByFeed).forEach(([feed, events]) => {
+      providerActivitySetters[feed](previous => (
+        appendUniqueActivityEvents(previous, events, MAX_LIVE_ACTIVITY_EVENTS)
+      ));
+    });
+  }, [providerActivitySetters]);
 
   useEffect(() => {
     persistLiveActivity(AUTONOMOUS_LIVE_ACTIVITY_STORAGE_KEY, autonomousActivity);
@@ -1665,6 +1693,7 @@ function App() {
         if (cancelled) {
           return;
         }
+        const activityNotifications = [];
         (payload.notifications || []).forEach((notification) => {
           if (
             notification.reason === 'usage_limit_reached'
@@ -1676,7 +1705,7 @@ function App() {
             addModelErrorNotification(setModelErrorNotifications, notification);
             return;
           }
-          addScopedProviderActivity(notification);
+          activityNotifications.push(notification);
           if (['provider_usage_limit_resumed', 'provider_cooldown_resumed'].includes(notification.event_type)) {
             return;
           }
@@ -1689,6 +1718,7 @@ function App() {
             notification.provider || 'oauth',
           );
         });
+        hydrateScopedProviderActivity(activityNotifications);
       } catch (error) {
         console.warn('Failed to hydrate provider notifications:', error);
       }
@@ -1700,7 +1730,7 @@ function App() {
       cancelled = true;
       unsubscribe();
     };
-  }, [addScopedProviderActivity]);
+  }, [hydrateScopedProviderActivity]);
 
   // Autonomous WebSocket event listeners
   useEffect(() => {

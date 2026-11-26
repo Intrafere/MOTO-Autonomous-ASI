@@ -7,6 +7,18 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from backend.shared.master_proof_context import (
+    MASTER_PROOF_KIND,
+    PROOF_OUTLINE_NOTICE,
+    SEARCH_METADATA_PROOF_KIND,
+    SEARCH_METADATA_ROOT_NAME,
+    SEARCH_METADATA_STEP_NAMES,
+    entry_end_marker,
+    master_proof_outline_summary,
+    outline_start_line,
+    proof_outline_text,
+    register_proof,
+)
 from backend.shared.proof_search.models import ProofSearchCorpus, UnifiedProofSearchRecord
 
 
@@ -45,7 +57,7 @@ AssistantSelectionMode = Literal[
     "cached_oauth_cooldown",
     "deterministic_oauth_cooldown",
 ]
-ASSISTANT_PROOF_PACK_SCHEMA_VERSION = "moto.assistant_proof_pack.v3"
+ASSISTANT_PROOF_PACK_SCHEMA_VERSION = "moto.assistant_proof_pack.v4"
 
 
 def _now_iso() -> str:
@@ -172,6 +184,9 @@ class AssistantProofSupport(BaseModel):
     created_at: str = ""
     relevance_reason: str = ""
     transfer_hint: str = ""
+    proof_kind: str = "individual"
+    master_proof_root_name: str = ""
+    master_proof_step_names: list[str] = Field(default_factory=list)
     has_hydrated_code: bool = False
     lean_code: str = ""
     retrieval_lanes: list[str] = Field(default_factory=list)
@@ -238,6 +253,17 @@ class AssistantProofSupport(BaseModel):
             created_at=record.created_at,
             relevance_reason=relevance_reason,
             transfer_hint=transfer_hint,
+            proof_kind=(
+                MASTER_PROOF_KIND
+                if record.metadata.get(SEARCH_METADATA_PROOF_KIND) == MASTER_PROOF_KIND
+                else "individual"
+            ),
+            master_proof_root_name=str(record.metadata.get(SEARCH_METADATA_ROOT_NAME) or ""),
+            master_proof_step_names=[
+                str(name)
+                for name in (record.metadata.get(SEARCH_METADATA_STEP_NAMES) or [])
+                if str(name or "").strip()
+            ],
             has_hydrated_code=bool((record.lean_code or "").strip()),
             lean_code=record.lean_code or "",
             retrieval_lanes=[str(value) for value in lanes if str(value)],
@@ -248,6 +274,26 @@ class AssistantProofSupport(BaseModel):
             ],
             occurrence_total=int(record.metadata.get("assistant_occurrence_total") or len(occurrences)),
             occurrence_omitted=int(record.metadata.get("assistant_occurrence_omitted") or 0),
+        )
+
+    @property
+    def is_master_proof(self) -> bool:
+        return self.proof_kind == MASTER_PROOF_KIND
+
+    def outline(self) -> tuple[str, bool]:
+        """Return (text, is_outline): the proof's outline, or its full code when short.
+
+        A master proof's outline is its solved template.
+        """
+        return proof_outline_text(
+            self.lean_code or "",
+            theorem_name=self.master_proof_root_name if self.is_master_proof else self.theorem_name,
+            proof_kind=self.proof_kind,
+            summary=(
+                master_proof_outline_summary(self.master_proof_root_name, self.master_proof_step_names)
+                if self.is_master_proof
+                else None
+            ),
         )
 
     def metadata_only_dump(self) -> dict:
@@ -310,24 +356,52 @@ class AssistantProofPack(BaseModel):
     selection_reasoning: str = ""
     retrieval_observability: dict = Field(default_factory=dict)
 
-    def to_prompt_context(self, *, max_code_chars_per_result: int = 4000) -> str:
+    def to_prompt_context(
+        self,
+        *,
+        listing_only: bool = False,
+        retrieved_excerpts: str = "",
+        metadata_only: bool = False,
+    ) -> str:
         return self._to_prompt_context(
             heading="ASSISTANT RETRIEVED PROOF SUPPORT",
-            max_code_chars_per_result=max_code_chars_per_result,
+            listing_only=listing_only,
+            retrieved_excerpts=retrieved_excerpts,
+            metadata_only=metadata_only,
         )
 
-    def to_memory_prompt_context(self, *, max_code_chars_per_result: int = 2500) -> str:
+    def to_memory_prompt_context(self, *, listing_only: bool = False, retrieved_excerpts: str = "") -> str:
         return self._to_prompt_context(
             heading="ASSISTANT RETRIEVED MEMORY SUPPORT",
-            max_code_chars_per_result=max_code_chars_per_result,
+            listing_only=listing_only,
+            retrieved_excerpts=retrieved_excerpts,
         )
+
+    def retrieval_source_text(self) -> str:
+        """The supports' full Lean code, for moving this pack to retrieval."""
+        sections = [
+            f"Lean 4 code of {support.theorem_name or support.proof_id} "
+            f"({support.theorem_statement.strip()}):\n{support.lean_code.strip()}"
+            for support in self.results[:7]
+            if (support.lean_code or "").strip()
+        ]
+        return "\n\n".join(sections)
 
     def _to_prompt_context(
         self,
         *,
         heading: str,
-        max_code_chars_per_result: int,
+        listing_only: bool,
+        retrieved_excerpts: str,
+        metadata_only: bool = False,
     ) -> str:
+        """Render the pack.
+
+        Each support is shown as its outline (or its full code when short), or with
+        its code left out when ``listing_only`` is set. Code is never cut off; a
+        support whose code is hidden either way stays offered for expansion.
+        ``metadata_only`` shows no code and offers nothing.
+        """
         if not self.results:
             warning = " ".join(self.warnings).strip()
             support_label = "memory" if "MEMORY" in heading else "proof"
@@ -348,17 +422,42 @@ class AssistantProofPack(BaseModel):
                 "require the current work to become mathematical. Ignore unrelated records."
             ),
         ]
+        notice_index = len(lines)
+        offered = False
         for index, support in enumerate(self.results[:7], start=1):
-            lean_code = support.lean_code or ""
-            if len(lean_code) > max_code_chars_per_result:
-                lean_code = (
-                    lean_code[:max_code_chars_per_result]
-                    + "\n-- [assistant proof code truncated for prompt budget]"
-                )
+            lean_code = "" if metadata_only else (support.lean_code or "").strip()
+            handle = ""
+            if not lean_code:
+                code_lines = ["Lean code: [metadata-only support; use theorem/dependency shape only]"]
+            else:
+                text, is_outline = ("", True) if listing_only else support.outline()
+                if is_outline:
+                    # Hidden code is never cut off: the outline (or nothing, in a
+                    # listing) is shown and the proof stays offered for expansion.
+                    handle = register_proof(
+                        proof_id=support.proof_id,
+                        theorem_name=support.theorem_name,
+                        theorem_statement=support.theorem_statement,
+                        lean_code=lean_code,
+                        proof_kind=support.proof_kind,
+                    )
+                    code_lines = (
+                        ["Lean 4 code: hidden for the prompt budget."]
+                        if listing_only
+                        else [outline_start_line(handle), text]
+                    )
+                    code_lines.append(entry_end_marker(handle))
+                    offered = True
+                else:
+                    code_lines = ["Lean 4 Code:", text]
+            heading = f"{index}. {support.theorem_name or '[unnamed theorem]'}"
+            if handle:
+                kind_label = "MASTER PROOF, " if support.is_master_proof else ""
+                heading += f" ({kind_label}id {handle})"
             lines.extend(
                 [
                     "",
-                    f"{index}. {support.theorem_name or '[unnamed theorem]'}",
+                    heading,
                     f"Source: {support.corpus} {support.corpus_scope}".strip(),
                     f"Source kind: {support.source_kind}",
                     f"Proof ID: {support.proof_id}",
@@ -386,10 +485,20 @@ class AssistantProofPack(BaseModel):
                     f"Theorem statement hash: {support.theorem_statement_hash or '[none]'}",
                     f"Lean code hash: {support.lean_code_hash or '[none]'}",
                     f"Canonical URI: {support.canonical_uri or '[none]'}",
-                    "Lean code:",
-                    lean_code or "[metadata-only support; use theorem/dependency shape only]",
+                    *code_lines,
                 ]
             )
+        if retrieved_excerpts.strip():
+            lines.extend(
+                [
+                    "",
+                    "The Lean 4 code of these supports was moved to retrieval to fit the prompt. "
+                    "Most relevant excerpts:",
+                    retrieved_excerpts.strip(),
+                ]
+            )
+        if offered:
+            lines.insert(notice_index, PROOF_OUTLINE_NOTICE)
         if self.warnings:
             lines.extend(["", "Assistant warnings:", *[f"- {warning}" for warning in self.warnings]])
         return "\n".join(lines)

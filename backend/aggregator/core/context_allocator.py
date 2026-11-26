@@ -99,7 +99,7 @@ class ContextAllocator:
 
     @staticmethod
     def _note_droppable_direct_parts(direct_parts: List[str]) -> None:
-        """Record direct brainstorm and file context for master proof expansion.
+        """Record direct brainstorm and file context for proof expansion.
 
         If a model later expands a master proof, this context can make room for it.
         """
@@ -179,9 +179,10 @@ class ContextAllocator:
         1. User prompt (ALWAYS direct inject - added by prompt builder)
         2. JSON schema (ALWAYS direct inject - added by prompt builder)
         3. System prompt (ALWAYS direct inject - added by prompt builder)
-        4. Shared training → RAG if needed
-        5. Local training → RAG if needed
-        6. Caller-selected rejection logs remain direct or fail allocation
+        4. Caller-selected rejection logs are reserved first and remain direct
+           or fail allocation (optional blocks never crowd them out)
+        5. Shared training → RAG if needed
+        6. Local training → RAG if needed
         7. User files → RAG only if absolutely necessary
         
         Args:
@@ -243,6 +244,26 @@ class ContextAllocator:
         needs_local_training_rag = False
         needs_user_files_rag = False
         
+        # Rejection logs are corrective feedback and mandatory direct context.
+        # Reserve them before any optional block so shared/local training is
+        # offloaded to RAG instead of crowding the feedback out.  The caller may
+        # retry with a smaller newest suffix, but retained entries never enter
+        # RAG or get split/truncated.
+        rejection_log_formatted = ""
+        if rejection_log_content:
+            rejection_log_formatted = f"[REJECTION LOG]\n{rejection_log_content}"
+            rejection_log_tokens = count_tokens(rejection_log_formatted)
+            if rejection_log_tokens > remaining_tokens:
+                raise ContextAllocationError(
+                    "Submitter rejection feedback does not fit as mandatory direct context.",
+                    required_tokens=mandatory_tokens + rejection_log_tokens,
+                    available_tokens=available_tokens,
+                    context_window=ctx_window,
+                    output_reserve=max_output,
+                )
+            remaining_tokens -= rejection_log_tokens
+            logger.debug(f"Submitter: Rejection log reserved as direct context ({rejection_log_tokens} tokens)")
+
         # Priority 1: Shared training - direct-first. Do not reserve space for
         # RAG unless some content actually fails to fit.
         if shared_training_content:
@@ -268,25 +289,10 @@ class ContextAllocator:
                 needs_local_training_rag = True
                 logger.info(f"Submitter: Local training offloaded to RAG ({tokens} tokens > {remaining_tokens} available)")
         
-        # Priority 3: Rejection logs are corrective feedback.  The caller may
-        # retry with a smaller newest suffix, but retained entries never enter
-        # RAG or get split/truncated.
-        if rejection_log_content:
-            formatted = f"[REJECTION LOG]\n{rejection_log_content}"
-            tokens = count_tokens(formatted)
-            if tokens <= remaining_tokens:
-                direct_parts.append(formatted)
-                remaining_tokens -= tokens
-                logger.debug(f"Submitter: Rejection log direct injected ({tokens} tokens)")
-            else:
-                raise ContextAllocationError(
-                    "Submitter rejection feedback does not fit as mandatory direct context.",
-                    required_tokens=mandatory_tokens + tokens,
-                    available_tokens=available_tokens,
-                    context_window=ctx_window,
-                    output_reserve=max_output,
-                )
-        
+        # Priority 3: the already-reserved rejection log keeps its prompt position.
+        if rejection_log_formatted:
+            direct_parts.append(rejection_log_formatted)
+
         # Priority 4: User files - try direct injection first (LAST priority to offload)
         user_files_str = ""
         for filename, file_content in user_files_content.items():

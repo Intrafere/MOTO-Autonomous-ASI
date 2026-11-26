@@ -45,9 +45,9 @@ from backend.shared.path_safety import (
     validate_single_path_component,
 )
 from backend.shared.master_proof_context import (
-    MASTER_PROOF_LIST_NOTICE,
-    build_solved_template,
-    render_master_proof_entry,
+    PROOF_OUTLINE_NOTICE,
+    proof_outline_text,
+    render_proof_entry,
     summary_from_state_payload,
 )
 from backend.shared.proof_identity import canonical_proof_identity
@@ -721,22 +721,26 @@ class ProofDatabase:
             MasterProofSummary.model_validate(summary) if isinstance(summary, dict) else None,
         )
 
-    def _warm_master_proof_templates_sync(self, records: Optional[List[Dict[str, Any]]] = None) -> None:
-        """Build solved templates ahead of prompt assembly.
+    def _warm_proof_outlines_sync(self, records: Optional[List[Dict[str, Any]]] = None) -> None:
+        """Build proof outlines ahead of prompt assembly.
 
-        Parsing a large master proof takes a noticeable fraction of a second. Doing
-        it here, off the event loop, means the first prompt that lists the proof
-        only reads the cached template.
+        Parsing a large proof takes a noticeable fraction of a second. Doing it
+        here, off the event loop, means the first prompt that lists the proof only
+        reads the cached outline.
         """
         if records is None:
             records = self._index_data.get("proofs", []) if self._index_data else []
         for record in records:
-            if record.get("proof_kind") != "master_proof":
-                continue
             try:
-                build_solved_template(*self._master_template_inputs(record))
+                lean_code, summary = self._master_template_inputs(record)
+                proof_outline_text(
+                    lean_code,
+                    theorem_name=str(record.get("theorem_name") or ""),
+                    proof_kind=str(record.get("proof_kind") or ""),
+                    summary=summary,
+                )
             except Exception as exc:
-                logger.debug("Could not prepare a master proof template: %s", type(exc).__name__)
+                logger.debug("Could not prepare a proof outline: %s", type(exc).__name__)
 
     async def initialize(self) -> None:
         """Ensure storage exists and load the index."""
@@ -823,7 +827,7 @@ class ProofDatabase:
         self._rebuild_reverse_indexes()
         if reconciled or metadata_changed or linked:
             await self._save_index()
-        await asyncio.to_thread(self._warm_master_proof_templates_sync)
+        await asyncio.to_thread(self._warm_proof_outlines_sync)
 
     def _ensure_index_loaded_sync(self) -> None:
         if self._index_data is not None:
@@ -1056,8 +1060,7 @@ class ProofDatabase:
             await self._increment_proof_set_revision()
             self._rebuild_reverse_indexes()
             await self._save_index()
-            if stored_record.proof_kind == "master_proof":
-                await asyncio.to_thread(self._warm_master_proof_templates_sync, [serialized])
+            await asyncio.to_thread(self._warm_proof_outlines_sync, [serialized])
             return stored_record
 
     async def add_proof_if_absent(self, record: ProofRecord) -> tuple[ProofRecord, bool]:
@@ -2454,19 +2457,25 @@ class ProofDatabase:
         ]
         rendered_count = 0
         notice_index = len(lines) - 1
-        master_rendered = False
+        outline_rendered = False
 
-        def master_entry(record: Dict[str, Any], heading: str, source_line: str = "") -> List[str]:
+        def proof_entry(record: Dict[str, Any], heading: str, source_line: str = "") -> List[str]:
+            # Each proof is shown as its outline (a master proof as its solved
+            # template) and offered for expansion, or in full when short.
+            nonlocal outline_rendered
             lean_code, summary = self._master_template_inputs(record)
-            return render_master_proof_entry(
+            entry, offered = render_proof_entry(
                 heading=heading,
                 proof_id=str(record.get("proof_id") or ""),
                 theorem_name=str(record.get("theorem_name") or ""),
                 theorem_statement=str(record.get("theorem_statement") or ""),
                 lean_code=lean_code,
+                proof_kind=str(record.get("proof_kind") or ""),
                 summary=summary,
                 source_line=source_line,
             )
+            outline_rendered = outline_rendered or offered
+            return entry
 
         for index, proof in enumerate(novel_proofs, start=1):
             tier = proof.get("novelty_tier", "")
@@ -2497,47 +2506,23 @@ class ProofDatabase:
                     ]
                 )
                 for member in members:
-                    if member.get("proof_kind") == "master_proof":
-                        lines.extend(
-                            master_entry(member, f"GROUP MEMBER {member.get('proof_id', '')}")
-                        )
-                        master_rendered = True
-                        continue
-                    lines.extend(
-                        [
-                            f"GROUP MEMBER {member.get('proof_id', '')}: {str(member.get('theorem_statement') or '').strip()}",
-                            "Lean 4 Code:",
-                            str(member.get("lean_code") or "").strip(),
-                        ]
-                    )
+                    lines.extend(proof_entry(member, f"GROUP MEMBER {member.get('proof_id', '')}"))
                 lines.append("---")
                 rendered_count += 1
-            elif proof.get("proof_kind") == "master_proof":
+            else:
                 lines.extend(
-                    master_entry(
+                    proof_entry(
                         proof,
                         f"PROOF {index} [{tier_label}]",
                         f"Source: {proof.get('source_type', '')} {proof.get('source_id', '')}".strip(),
                     )
                 )
                 lines.append("---")
-                master_rendered = True
-                rendered_count += 1
-            else:
-                lines.extend(
-                    [
-                        f"PROOF {index} [{tier_label}]: {proof.get('theorem_statement', '').strip()}",
-                        f"Source: {proof.get('source_type', '')} {proof.get('source_id', '')}".strip(),
-                        "Lean 4 Code:",
-                        proof.get("lean_code", "").strip(),
-                        "---",
-                    ]
-                )
                 rendered_count += 1
         if rendered_count == 0:
             return ""
-        if master_rendered:
-            lines.insert(notice_index, MASTER_PROOF_LIST_NOTICE)
+        if outline_rendered:
+            lines.insert(notice_index, PROOF_OUTLINE_NOTICE)
         lines.append("=== END VERIFIED PROOFS ===")
         return "\n".join(lines)
 

@@ -21,6 +21,7 @@ import httpx
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.oauth_pkce import generate_pkce_pair
 from backend.shared.openrouter_client import sanitize_provider_error_text
+from backend.shared.provider_http import build_provider_async_client
 from backend.shared.provider_recovery.runtime import assured_retry_wait
 from backend.shared.secret_store import (
     SecretStoreError,
@@ -139,8 +140,7 @@ class XAIGrokClient:
 
     def __init__(self) -> None:
         self._refresh_lock = asyncio.Lock()
-        self.client = httpx.AsyncClient(
-            timeout=None,
+        self.client = build_provider_async_client(
             limits=httpx.Limits(
                 max_keepalive_connections=20,
                 max_connections=50,
@@ -401,6 +401,16 @@ class XAIGrokClient:
     def _retry_delay(cls, retry_index: int) -> float:
         return min(cls.RETRY_MAX_DELAY, cls.RETRY_DELAY * (2 ** max(0, retry_index)))
 
+    async def _request_once(self, method: str, url: str, *, context: str, **kwargs) -> httpx.Response:
+        """Send one OAuth/catalog request; a network failure becomes a transient request error."""
+        try:
+            return await getattr(self.client, method.lower())(url, **kwargs)
+        except httpx.TransportError as exc:
+            error_detail = sanitize_provider_error_text(str(exc) or repr(exc))
+            raise XAIGrokRequestError(
+                f"xAI Grok connection failed during {context}: [{type(exc).__name__}] {error_detail}"
+            ) from exc
+
     @xai_grok_credential_mutation
     async def exchange_code(
         self,
@@ -428,8 +438,10 @@ class XAIGrokClient:
             data["code_challenge"] = code_challenge
             data["code_challenge_method"] = "S256"
 
-        response = await self.client.post(
+        response = await self._request_once(
+            "POST",
             self.TOKEN_URL,
+            context="OAuth code exchange",
             data=data,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -450,8 +462,10 @@ class XAIGrokClient:
         if not refresh_token:
             raise XAIGrokAuthError("xAI Grok refresh token is missing.")
 
-        response = await self.client.post(
+        response = await self._request_once(
+            "POST",
             self.TOKEN_URL,
+            context="OAuth token refresh",
             data={
                 "client_id": self.CLIENT_ID,
                 "grant_type": "refresh_token",
@@ -459,6 +473,11 @@ class XAIGrokClient:
             },
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
+        if response.status_code in self.TRANSIENT_STATUS_CODES:
+            raise XAIGrokRequestError(
+                "xAI Grok connection failed during OAuth token refresh: "
+                f"HTTP {response.status_code}: {sanitize_provider_error_text(response.text)}"
+            )
         if response.status_code >= 400:
             raise XAIGrokAuthError(
                 f"xAI Grok token refresh failed: {sanitize_provider_error_text(response.text)}"
@@ -618,14 +637,18 @@ class XAIGrokClient:
     async def list_models(self) -> List[Dict[str, Any]]:
         """List Grok models available to the signed-in xAI account."""
         tokens = await self.get_valid_tokens()
-        response = await self.client.get(
+        response = await self._request_once(
+            "GET",
             f"{self.API_BASE_URL}/models",
+            context="model listing",
             headers=self._headers(tokens),
         )
         if response.status_code in {401, 403}:
             tokens = await self._recover_tokens_after_auth_failure(tokens, context="model listing")
-            response = await self.client.get(
+            response = await self._request_once(
+                "GET",
                 f"{self.API_BASE_URL}/models",
+                context="model listing",
                 headers=self._headers(tokens),
             )
         if response.status_code >= 400:

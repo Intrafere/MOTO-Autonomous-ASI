@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
+from backend.shared.master_proof_context import master_proof_search_metadata
 from backend.shared.proof_search.models import UnifiedProofSearchRecord
 from backend.shared.proof_identity import canonical_proof_identity
 from backend.shared.syntheticlib4_client import SyntheticLib4Client, syntheticlib4_client
@@ -74,6 +75,9 @@ def normalize_syntheticlib4_record(
             "canonical_identity_version": internal_identity.version,
             "canonical_theorem_statement_hash": internal_identity.theorem_statement_hash,
             "canonical_lean_code_hash": internal_identity.lean_code_hash if lean_code else "",
+            # Optional until the SyntheticLib record contract includes it: a record
+            # that declares itself a master proof is shown as its solved outline.
+            **master_proof_search_metadata(record.get("proof_kind"), record.get("master_proof")),
         },
     )
 

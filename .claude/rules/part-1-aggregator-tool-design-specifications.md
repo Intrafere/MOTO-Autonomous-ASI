@@ -42,7 +42,7 @@ Validator processes 1, 2, or 3 submissions simultaneously using batch-specific p
 
 **Validator-Distributed Database** — Accepted submissions (built by validator only; submitters have read-only access). Fresh cleared runs start blank; normal runs reload persisted accepted submissions. Distributed to all submitters on each acceptance.
 
-**Local Submitter Databases** — Per-submitter rejection log: last 5 rejections (validator summary ≤750 chars + submission preview ≤750 chars). Manual Aggregator files use `Summary_Of_Last_5_Validator_Rejections_For_Submitter_{N}.txt` and clear-all must erase them even after restart/no live submitters. Internal child aggregators must use scoped rejection-log files so topic/title/autonomous runs never feed stale feedback into manual runs or each other. Reset when a submitter reaches the configured consecutive-rejection threshold (default 15).
+**Local Submitter Databases** — Per-submitter rejection log: last 5 rejections (validator summary ≤750 chars + submission preview ≤750 chars). Manual Aggregator files use `Summary_Of_Last_5_Validator_Rejections_For_Submitter_{N}.txt` and clear-all must erase them even after restart/no live submitters. Internal child aggregators must use scoped rejection-log files so topic/title/autonomous runs never feed stale feedback into manual runs or each other. The log is never wiped by a rejection streak; only explicit clear/reset empties it.
 
 **User-facing validation activity**: Every semantic acceptance/rejection exposes the
 validator outcome and bounded safe reasoning/feedback with stable submission and route
@@ -66,9 +66,12 @@ decision is not a contract failure: it is published as `validator_batch_interrup
 
 **Feedback context fitting**: Durable local rejection history remains intact. Each
 submitter prompt starts with at most the newest five whole rejection entries and
-removes the oldest one at a time only as needed after complete-prompt token counting.
-The newest entry remains mandatory direct feedback; if it still does not fit, the
-normal context-overflow lifecycle stops the affected workflow.
+removes the oldest one at a time only as needed after complete-prompt token counting
+(including provider context rejection). Retained entries are reserved before optional
+shared/local training, which offloads to RAG first, and the Creativity Emphasis block
+is skipped before any entry is removed. The newest entry remains mandatory direct
+feedback; if it still does not fit, the normal context-overflow lifecycle stops the
+affected workflow.
 
 **Upload/path enforcement**: Server-side validation allows `.txt` and `.lean` text uploads only, 5 MB max, UTF-8/non-empty content, filename sanitization, path traversal rejection, and delete-by-logical-filename cleanup. Upload responses return logical filenames, not absolute host paths. Public Aggregator starts resolve `uploaded_files` only under `user_uploads`; internal autonomous reference-paper context may opt into trusted data-root file references via an explicit coordinator flag.
 

@@ -3,73 +3,53 @@ import packageInfo from '../../package.json';
 export const BUNDLED_VERSION = packageInfo.version;
 export const MOTO_GITHUB_URL = 'https://github.com/Intrafere/MOTO-Autonomous-ASI';
 export const releaseNotes = {
-  '1.1.11': {
-    summary: 'Introducing Master Proofs: MOTO can now plan a large theorem as a Lean 4 scaffold and prove it lemma by lemma. Plus a new moto command that lets you and AI agents run MOTO from any terminal, or hand it a hard question to think about.',
+  '1.1.12': {
+    summary: 'A reliability release: long runs recover better from dropped connections, long prompts, and provider limits, brainstorm submitters keep their validator feedback, and several provider key and sign-in problems are fixed.',
     sections: [
       {
-        title: 'New: Master Proofs',
+        title: 'Submitters keep their feedback',
         tone: 'feature',
-        graphic: 'master-proof',
-        intro: 'Until now, every proof target had to fit into five Lean 4 attempts, so the largest results were cut down to whatever piece could be proved in one go. **Master proofs let MOTO go after the whole theorem.**',
         items: [
-          'When a target is too large for a single attempt, proof discovery can now propose it as a **master proof**: a Lean 4 plan that states the full theorem and breaks it into smaller lemmas, each left open with a **sorry** placeholder. Lean checks that the plan fits together before any lemma is attempted.',
-          'The open lemmas are then worked on **in parallel**. Each one gets 15 Lean 4 attempts and sees the feedback from its earlier attempts.',
-          'A lemma that is still too hard can be **split again** into its own smaller lemmas, as many levels deep as it takes.',
-          'If the plan itself turns out to be wrong, a solver can propose a new one. The **Validator** must approve the change, and the master theorem itself can never be changed or weakened.',
-          'A master proof counts only when **Lean 4 accepts the complete proof with nothing left open**. If any lemma runs out of attempts, the master proof fails and its partial plan is kept on disk.',
-          'Master proofs are available in **Autonomous Research** proof checks and from every **Try to prove** button, alongside normal proofs. Follow each lemma in Live Activity.',
-          'Choose which proof types MOTO tries: the arrow beside **Mathematical Proofs** opens **Single-shot proofs**, **Master proofs**, and **Concurrent Proof Attempts**.',
+          'Aggregator and Autonomous brainstorm submitters no longer erase their rejection feedback after 15 rejections in a row. Each submitter keeps its **last five validator rejections**.',
+          'When a prompt runs short of room, MOTO leaves out the optional creativity prompt first, then the oldest rejections. The **most recent rejection is always kept**.',
+          'Accepted-submission memory now moves to retrieval before it can push that feedback out of the prompt.',
         ],
       },
       {
-        title: 'The moto command',
+        title: 'Prompts that are too long',
         items: [
-          'You and AI agents such as **OpenClaw** and **Claude Code** can now run MOTO from any terminal: launch it, connect providers, start and stop research, wait for results, read papers, proofs, and final answers, and follow live activity. Open a new terminal after your next launch and type **moto --help**.',
-          'Hand MOTO a hard question with **moto think**. It works on the question in depth, within a time limit you can set, while you or your agent carry on, then **moto think answer** returns the final answer or the best results so far.',
-          'Start commands reuse the model settings you last chose in the app, so set up once in the window and then drive MOTO from the terminal.',
-          'Every command has a **--json** mode for agents and never stops to ask a question; erasing progress needs **--yes**. Run **moto skill install** to give OpenClaw or Claude Code a ready-made skill for it.',
-          'The launcher adds the command to the end of your PATH, so your existing commands keep priority. If another program already uses the name **moto**, MOTO leaves it alone and installs **moto-asi** instead.',
+          'When a model rejects a prompt as too long and the role has a **local fallback model**, MOTO now first leaves out older feedback and optional context and resends to the same provider. The fallback is used only for the smallest prompt, and the role no longer stays on its fallback for the rest of the run.',
+          'Rigor theorem discovery and placement now leave out older feedback and retry when the prompt is too long, instead of stopping the attempt.',
         ],
       },
       {
-        title: 'More ways to run models',
+        title: 'Connections that hold up on long runs',
         items: [
-          '**vLLM**: add your own vLLM servers under **Inference Connectivity**. MOTO finds their models and context windows, can use their embedding models for research memory, and gives every role a **vLLM** button.',
-          '**Anthropic Claude** and **Amazon Bedrock**: add a Claude API key, or a Bedrock API key with your AWS region, in the OpenRouter/OAuth window to use their models in any role.',
+          'A model call whose network connection silently dies no longer waits forever. A dropped connection is now noticed within minutes and retried, while a model that is genuinely thinking for hours is never cut off. This covers OpenRouter, xAI Grok, Codex, the API-key providers, vLLM, and LM Studio.',
+          'The **possible hung model call** warning now repeats every 25 minutes for as long as a call is still running, instead of appearing once.',
+          'Old provider retry messages from an earlier run no longer reappear in Live Activity after a reconnect or restart.',
         ],
       },
       {
-        title: 'Supercharge for everyone',
+        title: 'Provider keys and sign-ins',
         items: [
-          '**Supercharge** is now available to all users. Check it on any role in Settings: that role writes 4 full answers in parallel, then a 5th call from the same model picks or combines the best of them into one final answer. It uses 5x the API calls for that role, so it is slower and costs more, but it can give noticeably stronger answers.',
-          'New silver pick under **Highlighted Models**: **Claude Haiku 5.5, Supercharged**. Low cost knowledge and a generous token allotment with a subscription make it a strong match for Supercharge. It replaces Grok 4.7.',
+          '**Anthropic Claude and Amazon Bedrock**: saving an API key no longer fails with "Connection error." on computers with an older **brotli** Python package, which is common with Anaconda and Miniconda.',
+          'When MOTO cannot connect to Claude, the error now states the underlying cause, such as a certificate, proxy, or DNS problem.',
+          '**OpenRouter**: a saved key is no longer thrown out at startup after one rejected check. MOTO asks for a new key only when OpenRouter itself rejects it twice in a row; a rejection from a proxy, VPN, or antivirus keeps the key.',
+          '**xAI Grok**: a brief network failure while refreshing your sign-in is now retried instead of asking you to sign in again.',
         ],
       },
       {
-        title: 'Token count checks',
+        title: 'OpenRouter free models',
         items: [
-          'MOTO now checks its estimate of each prompt\'s size against the token count your provider reports. If a model counts noticeably more, MOTO fits prompts for that model into a smaller budget so they stop overflowing its context window. A note under each role\'s **Context Window** shows the result.',
+          'OpenRouter\'s free-model daily limit is now a timed wait: MOTO waits for OpenRouter\'s reset time instead of retrying every model, and **Retry OpenRouter** clears the free-model cooldowns.',
+          'The **openrouter/free** auto-selector is now recognised as a free model, and a rate limit is never recorded as a writing rejection.',
         ],
       },
       {
-        title: 'Usage indicators',
+        title: 'Autonomous Research',
         items: [
-          'Settings that change how many model calls MOTO makes, such as Allowed Outputs, submitter counts, Supercharge, and the Skills And Enhancements toggles, now show a small **Low / Medium / High / Very high** meter. Hover it to see why. Levels compare MOTO features with each other; they are not exact costs.',
-        ],
-      },
-      {
-        title: 'Best free model',
-        items: [
-          'Our pick for the best free OpenRouter model is now **NVIDIA Nemotron 3.5 Lightning 1000K**, replacing NVIDIA Nemotron Ultra. It is free on OpenRouter with a 1 million token context window. Find it under **Highlighted Models** in Settings.',
-        ],
-      },
-      {
-        title: 'Fixes',
-        items: [
-          'Clearing the Single Paper Writer\'s paper, or running it in proofs-only mode, after an Autonomous Research run no longer empties your manual Aggregator database.',
-          'A provider error during a brainstorm\'s completion review no longer leaves that brainstorm\'s aggregator running in the background.',
-          'Ideas added to a brainstorm while its paper is being written now stay visible to the models when the brainstorm already has verified proofs.',
-          'Pressing **Start** again after the manual Aggregator stopped for an error now runs exactly one validator.',
+          'Stopping and restarting Autonomous Research during paper writing now continues the paper in progress instead of discarding it and starting title selection over.',
         ],
       },
     ],

@@ -225,7 +225,6 @@ class SystemConfig(BaseSettings):
     default_num_submitters: int = 3  # Default number of submitters
     max_submitters: int = 10  # Hard cap on submitters
     min_submitters: int = 1  # Minimum submitters
-    consecutive_rejection_reset_threshold: int = 15
     queue_overflow_threshold: int = 10
     per_submitter_queue_threshold: int = 4  # Pause an individual submitter when it already has more than this many submissions queued (fairness cap)
     max_model_concurrency_per_model: int = Field(

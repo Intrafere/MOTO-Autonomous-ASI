@@ -267,6 +267,7 @@ class WritingSubmitter:
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.0,
                     max_tokens=self.max_output_tokens,
+                    _moto_context_shed_pending=len(visible_entries) > 1,
                 )
                 return response, prompt
             except ProviderContextLengthError:
@@ -389,6 +390,7 @@ class WritingSubmitter:
                         messages=[{"role": "user", "content": prompt}],
                         temperature=0.0,
                         max_tokens=self.max_output_tokens,
+                        _moto_context_shed_pending=len(visible_slots) > 1,
                     )
                     break
                 except ProviderContextLengthError:
@@ -809,6 +811,7 @@ class WritingSubmitter:
                         llm_output, wolfram_calls, _message = await self._generate_completion_with_wolfram_tool(
                             task_id=task_id,
                             initial_prompt=prompt,
+                            context_shed_pending=len(visible_rejections) > 1,
                         )
                         break
                     except ProviderContextLengthError:
@@ -1180,6 +1183,7 @@ class WritingSubmitter:
         *,
         task_id: str,
         initial_prompt: str,
+        context_shed_pending: bool = False,
     ) -> tuple[str, List[Dict[str, Any]], Dict[str, Any]]:
         """Run the construction LLM call with the Wolfram tool attached.
 
@@ -1201,6 +1205,9 @@ class WritingSubmitter:
 
         Websocket events:
         - `compiler_wolfram_call` broadcast per call with redacted metadata.
+
+        ``context_shed_pending`` is forwarded on every turn: True when the
+        caller can still drop feedback and retry after a context rejection.
         """
         wolfram_enabled = _wolfram_tool_available()
 
@@ -1240,6 +1247,7 @@ class WritingSubmitter:
                 temperature=0.0,
                 max_tokens=system_config.compiler_writer_max_output_tokens,
                 tools=tools_param,
+                _moto_context_shed_pending=context_shed_pending,
             )
 
             if not response.get("choices") or not response["choices"][0].get("message"):
