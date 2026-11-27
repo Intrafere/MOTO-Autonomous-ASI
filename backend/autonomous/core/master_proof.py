@@ -151,7 +151,20 @@ class MasterProofStore:
                 atomic_write_text(lean_path, scaffold if scaffold.endswith("\n") else scaffold + "\n")
 
         async with self._lock:
-            await asyncio.to_thread(write)
+            # Cancelling a thread hand-off does not stop the thread, so a Stop during a
+            # save waits for the write to finish before the cancellation goes on.
+            pending = asyncio.ensure_future(asyncio.to_thread(write))
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                while not pending.done():
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                raise
 
 
 @dataclass

@@ -662,6 +662,38 @@ def _failed(attempt: int, size: int = 400) -> ProofAttemptFeedback:
     )
 
 
+class MasterProofStoreCancellationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_save_finishes_its_write_first(self):
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        real_write = master_proof_module.atomic_write_json
+
+        def slow_write(path, payload):
+            started.set()
+            release.wait(5)
+            real_write(path, payload)
+            finished.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MasterProofStore(Path(tmp))
+            state = MasterProofState(master_key="key", theorem_id="t", statement="s")
+            with patch.object(master_proof_module, "atomic_write_json", slow_write):
+                save = asyncio.create_task(store.save(state))
+                await asyncio.to_thread(started.wait, 5)
+                save.cancel()
+                await asyncio.sleep(0.05)
+                self.assertFalse(save.done())
+                release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await save
+            # Stop never returns while the write thread is still in the folder.
+            self.assertTrue(finished.is_set())
+            self.assertTrue((Path(tmp) / "master_proof_key.json").is_file())
+
+
 class MasterProofStateUpgradeTests(unittest.IsolatedAsyncioTestCase):
     async def test_version_one_signatures_are_upgraded_on_load(self):
         from backend.autonomous.core.master_proof import MasterProofNode
