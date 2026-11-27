@@ -50,6 +50,8 @@ export const releaseNotes = {
         title: 'Autonomous Research',
         items: [
           'Stopping and restarting Autonomous Research during paper writing now continues the paper in progress instead of discarding it and starting title selection over.',
+          'After a temporary provider error or busy free models, Autonomous Research now **continues where it paused** instead of starting a new topic, so a chosen topic, a paper in progress, or a Tier 3 step is no longer abandoned.',
+          'Each new brainstorm topic now starts its own counters, so leftover rejections from the previous topic no longer make it skip its completion reviews.',
         ],
       },
     ],

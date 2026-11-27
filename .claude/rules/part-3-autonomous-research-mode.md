@@ -1346,13 +1346,16 @@ source/run/generation and semantic classification before broadcast. Stable activ
 identity prevents WebSocket, status, and provider-recovery
 hydration from duplicating the same terminal or retry item.
 
-- After topic selection (starting brainstorm aggregation)
+- After topic selection, before pre-brainstorm reference selection (`paper_phase="reference_selection"`, which resume repeats for that topic), and again before brainstorm aggregation
 - Periodically during brainstorm aggregation (every 5 acceptances)
 - Before and after brainstorm proof verification (`paper_phase="brainstorm_proof_verification"` / `pre_paper_compilation`)
 - When transitioning to paper compilation
 - During paper writing phases (`body`, `conclusion`, `introduction`, `abstract`)
 - Before completed-paper proof verification (`paper_phase="paper_proof_verification"`)
+- After each counted paper, before the continuation decision (`paper_phase="brainstorm_continuation"`; resume asks the decision again rather than compiling a paper)
 - **During Tier 3 final answer generation phases**
+
+Start and the return to research after Tier 3 `no_answer_known` run one shared research loop. A retryable provider failure or all-free-models exhaustion that reaches it is waited out, then the loop continues from this saved checkpoint exactly as Start would, never by starting a new topic cycle that abandons the selected topic, paper, or Tier 3 step. Selecting a topic (new or continued) resets every per-brainstorm counter; a continued topic keeps its acceptances and its every-interval review cadence.
 
 On **clean stop** (user-initiated via stop button), this file is preserved for pause/resume. Only `clear_all_data()` should clear workflow state. `clear_all_data()` preserves completed session files for history, marks existing sessions non-resumable/history-only, clears pending child-aggregator queue state, and resets live memory path bindings so the next Start creates a fresh session. `_save_workflow_state()` must preserve a previous `paper_phase` only when that phase is valid for the tier being saved; explicit `phase=None` clears it, and Tier 1 exploration saves must not inherit stale proof/paper phases.
 

@@ -295,6 +295,8 @@ _TIER2_RESUME_PHASES = {
     "brainstorm_proof_verification",
     "paper_proof_verification",
     "paper_title_exploration",
+    # A paper finished; the write-another-or-move-on decision comes next.
+    "brainstorm_continuation",
 }
 
 
@@ -308,6 +310,8 @@ def _brainstorm_rejection_handoff_allowed(
     )
 _TIER1_RESUME_PHASES = {
     "topic_exploration",
+    # A topic was chosen; its pre-brainstorm reference selection comes next.
+    "reference_selection",
 }
 
 class AutonomousCoordinator:
@@ -3247,6 +3251,14 @@ class AutonomousCoordinator:
             phase = None
             normalized["paper_phase"] = None
 
+        if (
+            phase in {"reference_selection", "brainstorm_continuation"}
+            and not normalized.get("current_topic_id")
+        ):
+            # Both phases continue a chosen topic; without one, start a new cycle.
+            phase = "topic_exploration"
+            normalized["paper_phase"] = phase
+
         if phase == "topic_exploration":
             if normalized.get("current_topic_id"):
                 normalized["paper_phase"] = None
@@ -3307,7 +3319,53 @@ class AutonomousCoordinator:
             tier="tier1_aggregation",
             phase="topic_exploration",
         )
-    
+
+    async def _select_brainstorm_references(self) -> None:
+        """Choose the pre-brainstorm references for the topic just selected.
+
+        The ``reference_selection`` checkpoint is saved first, so a provider
+        pause or a restart during selection repeats it for this same topic
+        instead of leaving the topic without a brainstorm.
+        """
+        self._state.current_tier = "tier1_aggregation"
+        self._resume_paper_phase = "reference_selection"
+        await self._save_workflow_state(
+            tier="tier1_aggregation",
+            phase="reference_selection",
+        )
+        # Paper-enabled runs keep today's paper-reference behavior; proof-only
+        # runs use prior brainstorms instead.
+        self._current_reference_papers = []
+        self._current_reference_brainstorms = []
+        if self._allow_research_papers:
+            self._current_reference_papers = await self._pre_brainstorm_reference_selection()
+            logger.info(f"Selected {len(self._current_reference_papers)} reference papers for brainstorm")
+        else:
+            self._current_reference_brainstorms = await self._pre_brainstorm_reference_brainstorm_selection()
+            logger.info(f"Selected {len(self._current_reference_brainstorms)} reference brainstorms for brainstorm")
+
+        if self._stop_event.is_set():
+            return
+        # Topic and references are chosen: the brainstorm itself comes next.
+        await self._save_workflow_state(tier="tier1_aggregation", phase=None)
+
+    async def _record_brainstorm_paper_done(self) -> None:
+        """Count a finished paper for this brainstorm and checkpoint what follows.
+
+        The ``brainstorm_continuation`` checkpoint makes a provider pause or a
+        restart ask again whether to write another paper, instead of compiling
+        one without that decision.
+        """
+        self._brainstorm_paper_count += 1
+        if self._last_completed_paper_id:
+            self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
+        self._state.current_tier = "tier2_paper_writing"
+        await self._save_workflow_state(
+            tier="tier2_paper_writing",
+            phase="brainstorm_continuation",
+        )
+        await self._check_paper_redundancy()
+
     async def _save_workflow_state(self, tier: str = None, phase: Any = _WORKFLOW_PHASE_UNSET) -> None:
         """Save current workflow state for crash recovery."""
         if phase is None:
@@ -4067,825 +4125,7 @@ class AutonomousCoordinator:
                 not resume_state or self._proof_framing_unresolved
             )
 
-            # Main research loop
-            while self._running and not self._stop_event.is_set():
-              try:
-                if self._proof_framing_gate_pending:
-                    await self._run_proof_framing_gate()
-                    if self._stop_event.is_set():
-                        break
-
-                if await self._direct_answer_due(resume_state):
-                    # The exploration finished on its own: answer the question and end.
-                    await self._finish_exploration_with_direct_answer()
-                    break
-
-                # Check if resuming from interrupted state (CHECK THIS FIRST)
-                if resume_state:
-                    resume_tier = resume_state.get("current_tier")
-                    resume_topic = resume_state.get("current_topic_id")
-                    resume_paper = resume_state.get("current_paper_id")
-                    
-                    logger.info(f"Resuming from interrupted workflow: tier={resume_tier}, "
-                               f"topic={resume_topic}, paper={resume_paper}")
-                    
-                    await self._broadcast("auto_research_resumed", {
-                        "tier": resume_tier,
-                        "topic_id": resume_topic,
-                        "paper_id": resume_paper
-                    })
-                    
-                    # DEFENSIVE: Check for Tier 3 state mismatch
-                    # If tier says "tier2_paper_writing" but tier3_phase is set, this was actually Tier 3
-                    if resume_tier == "tier2_paper_writing" and resume_state.get("tier3_phase"):
-                        logger.warning(
-                            f"⚠️ DETECTED TIER 3 STATE MISMATCH: "
-                            f"tier={resume_tier} but tier3_phase={resume_state.get('tier3_phase')}. "
-                            f"Correcting to tier3_final_answer for proper resume."
-                        )
-                        resume_tier = "tier3_final_answer"
-
-                    if resume_state.get("paper_phase") == "topic_exploration":
-                        logger.info("Resuming topic exploration phase (restarting fresh)")
-                        resume_state = None
-                        self._resume_paper_phase = None
-                        self._current_topic_id = None
-                        self._current_paper_id = None
-                        self._current_paper_title = None
-
-                        candidate_questions = await self._topic_exploration_phase()
-
-                        if self._stop_event.is_set():
-                            break
-
-                        if not candidate_questions.strip():
-                            logger.warning("Topic exploration produced no validated candidates; restarting exploration")
-                            continue
-
-                        topic_result = await self._topic_selection_loop(candidate_questions)
-
-                        if self._stop_event.is_set():
-                            break
-
-                        if not topic_result:
-                            logger.warning("Topic selection ended without selecting a topic; restarting topic exploration")
-                            continue
-
-                        self._current_reference_papers = []
-                        self._current_reference_brainstorms = []
-                        if self._allow_research_papers:
-                            self._current_reference_papers = await self._pre_brainstorm_reference_selection()
-                        else:
-                            self._current_reference_brainstorms = await self._pre_brainstorm_reference_brainstorm_selection()
-
-                        if self._stop_event.is_set():
-                            break
-
-                        await self._save_workflow_state(tier="tier1_aggregation", phase=None)
-
-                        write_paper = await self._brainstorm_aggregation_loop()
-
-                        if self._stop_event.is_set():
-                            break
-
-                        if write_paper:
-                            if not self._allow_research_papers:
-                                await self._handle_papers_disabled_after_brainstorm()
-                                continue
-
-                            while not self._stop_event.is_set():
-                                if await self._paper_compilation_workflow():
-                                    break
-                                if self._brainstorm_missing_during_paper:
-                                    break
-                                await api_client_manager.emit_and_wait_for_retry(
-                                    {
-                                        "provider": "unknown",
-                                        "provider_label": "Autonomous paper compiler",
-                                        "role_id": "autonomous_paper_compiler",
-                                        "retry_attempt": 1,
-                                        "retry_after_seconds": 5,
-                                        "reason": "paper_compilation_retry",
-                                    },
-                                    role_id="autonomous_paper_compiler",
-                                    should_stop=self._stop_event.is_set,
-                                )
-
-                            if self._stop_event.is_set():
-                                break
-
-                            if self._brainstorm_missing_during_paper:
-                                self._brainstorm_missing_during_paper = False
-                                continue
-
-                            self._brainstorm_paper_count += 1
-                            if self._last_completed_paper_id:
-                                self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                            await self._check_paper_redundancy()
-
-                            while (self._brainstorm_paper_count < 3
-                                   and not self._stop_event.is_set()):
-                                cont_decision = await self._brainstorm_continuation_decision()
-                                if cont_decision != "write_another_paper":
-                                    break
-                                self._current_paper_tracker = PaperModelTracker(
-                                    user_prompt=self._user_research_prompt,
-                                    paper_title=""
-                                )
-                                next_ok = False
-                                while not self._stop_event.is_set():
-                                    next_ok = await self._paper_compilation_workflow(skip_reference_selection=True)
-                                    if next_ok or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
-                                        break
-                                    await api_client_manager.emit_and_wait_for_retry(
-                                        {
-                                            "provider": "unknown",
-                                            "provider_label": "Autonomous paper compiler",
-                                            "role_id": "autonomous_paper_compiler",
-                                            "retry_attempt": self._brainstorm_paper_count + 1,
-                                            "retry_after_seconds": 5,
-                                            "reason": "paper_compilation_retry",
-                                        },
-                                        role_id="autonomous_paper_compiler",
-                                        should_stop=self._stop_event.is_set,
-                                    )
-                                if self._brainstorm_missing_during_paper:
-                                    break
-                                if not next_ok or self._stop_event.is_set():
-                                    break
-                                self._brainstorm_paper_count += 1
-                                if self._last_completed_paper_id:
-                                    self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                                await self._check_paper_redundancy()
-
-                            if self._brainstorm_missing_during_paper:
-                                self._brainstorm_missing_during_paper = False
-                                continue
-
-                            self._brainstorm_paper_count = 0
-                            self._current_brainstorm_paper_ids = []
-                            self._last_completed_paper_id = None
-
-                        continue
-
-                    if resume_tier == "tier2_paper_writing" and resume_topic:
-                        # If the user deleted the brainstorm while a paper was paused,
-                        # the saved paper-writing resume point is no longer valid.
-                        metadata = await brainstorm_memory.get_metadata(resume_topic)
-                        brainstorm_db_path = brainstorm_memory.get_database_path(resume_topic)
-                        if metadata is None or not os.path.exists(brainstorm_db_path):
-                            await self._clear_stale_paper_writing_state(
-                                resume_topic,
-                                "saved Tier 2 resume references a deleted brainstorm",
-                                paper_id=resume_paper,
-                                mark_missing=False
-                            )
-                            resume_state = None
-                            continue
-
-                        # Resume paper writing - skip to compilation
-                        # CRITICAL: Restore paper_id so compilation workflow knows to resume
-                        self._current_topic_id = resume_topic
-                        self._current_paper_id = resume_paper  # FIX: Restore paper_id
-                        await self._recover_brainstorm_acceptance_count(resume_topic)
-
-                        if resume_paper and resume_state.get("paper_phase") != "paper_proof_verification":
-                            resume_paper_metadata = await paper_library.get_metadata(resume_paper)
-                            if resume_paper_metadata and resume_paper_metadata.status == "complete":
-                                if await paper_library.is_paper_complete(resume_paper):
-                                    logger.info(
-                                        "Recovered completed paper %s from stale Tier 2 resume state; "
-                                        "running paper proof checkpoint instead of recompiling.",
-                                        resume_paper,
-                                    )
-                                    resume_state["paper_phase"] = "paper_proof_verification"
-                            elif resume_paper and resume_paper_metadata is None:
-                                resume_title = (
-                                    resume_state.get("current_paper_title")
-                                    or self._current_paper_title
-                                )
-                                if await self._unregistered_paper_is_resumable(
-                                    resume_paper,
-                                    resume_topic,
-                                    resume_title,
-                                    resume_state.get("paper_phase"),
-                                ):
-                                    logger.info(
-                                        "Resuming in-progress paper %s from workflow state "
-                                        "(not yet saved to the paper library)",
-                                        resume_paper,
-                                    )
-                                    self._current_paper_title = resume_title
-                                    self._resume_paper_phase = await self._unregistered_paper_section_phase(
-                                        resume_state.get("paper_phase")
-                                    )
-                                    resume_state["paper_phase"] = self._resume_paper_phase
-                                else:
-                                    logger.warning(
-                                        "Ignoring stale current_paper_id %s during resume: metadata missing",
-                                        resume_paper,
-                                    )
-                                    self._current_paper_id = None
-                                    resume_paper = None
-
-                        paper_resume_completed = False
-                        if (
-                            resume_state.get("paper_phase") == "paper_proof_verification"
-                            and resume_paper
-                            and self._proof_outputs_enabled()
-                        ):
-                            logger.info(
-                                "Resuming paper proof verification before continuing: %s",
-                                resume_paper,
-                            )
-                            paper_metadata = await paper_library.get_metadata(resume_paper)
-                            paper_content = await paper_library.get_paper_content(
-                                resume_paper,
-                                strip_proofs=True,
-                            )
-                            if paper_metadata and paper_content:
-                                self._current_paper_title = paper_metadata.title
-                                self._current_reference_papers = paper_metadata.referenced_papers or self._current_reference_papers
-                                proof_status = await self._run_completed_paper_proof_checks(
-                                    paper_id=resume_paper,
-                                    title=paper_metadata.title,
-                                    content=paper_content,
-                                    source_brainstorm_ids=paper_metadata.source_brainstorm_ids,
-                                )
-                                if proof_status != "complete":
-                                    if proof_status == "error_preserved" and not self._stop_event.is_set():
-                                        self._stop_event.set()
-                                    break
-                                if self._stop_event.is_set():
-                                    break
-                                await self._schedule_auto_paper_critique_if_missing(
-                                    paper_id=resume_paper,
-                                    paper_title=paper_metadata.title,
-                                )
-                                self._last_completed_paper_id = resume_paper
-                                self._current_paper_id = None
-                                self._current_paper_title = None
-                                self._current_paper_tracker = None
-                                self._resume_paper_phase = None
-                                await self._save_workflow_state(tier=None, phase=None)
-                                paper_resume_completed = True
-                            else:
-                                logger.warning(
-                                    "Cannot resume paper proof verification for %s; saved paper metadata/content is missing",
-                                    resume_paper,
-                                )
-                                self._current_paper_id = None
-
-                        if resume_state.get("paper_phase") == "brainstorm_proof_verification":
-                            logger.info(
-                                "Resuming brainstorm proof verification before paper compilation: %s",
-                                resume_topic,
-                            )
-                            self._resume_paper_phase = None
-                            proof_status = await self._run_brainstorm_completion_proofs()
-                            if self._stop_event.is_set() or proof_status != "complete":
-                                break
-
-                        resume_state = None  # Clear resume state before retry loop
-
-                        if not self._allow_research_papers:
-                            logger.info("Research paper output disabled; skipping resumed Tier 2 paper compilation")
-                            await self._handle_papers_disabled_after_brainstorm()
-                            continue
-
-                        # A resumed brainstorm MUST produce a paper - retry until success or stop
-                        _resume_paper_attempt = 0
-                        if not paper_resume_completed:
-                            while not self._stop_event.is_set():
-                                _resume_paper_attempt += 1
-                                if _resume_paper_attempt > 1:
-                                    logger.warning(
-                                        f"Resume paper compilation attempt {_resume_paper_attempt} "
-                                        f"for brainstorm {self._current_topic_id} - retrying..."
-                                    )
-                                    await api_client_manager.emit_and_wait_for_retry(
-                                        {
-                                            "provider": "unknown",
-                                            "provider_label": "Autonomous paper compiler",
-                                            "role_id": "autonomous_paper_compiler",
-                                            "retry_attempt": _resume_paper_attempt,
-                                            "retry_after_seconds": 5,
-                                            "reason": "paper_compilation_retry",
-                                        },
-                                        role_id="autonomous_paper_compiler",
-                                        should_stop=self._stop_event.is_set,
-                                    )
-                                if await self._paper_compilation_workflow(
-                                    emit_resume_event=(_resume_paper_attempt == 1)
-                                ):
-                                    break
-                                if self._brainstorm_missing_during_paper:
-                                    break
-
-                        if self._brainstorm_missing_during_paper:
-                            self._brainstorm_missing_during_paper = False
-                            continue
-
-                        if not self._stop_event.is_set():
-                            self._brainstorm_paper_count += 1
-                            if self._last_completed_paper_id:
-                                self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                            await self._check_paper_redundancy()
-                            
-                            # Continuation loop for resumed tier2 paper
-                            while (self._brainstorm_paper_count < 3
-                                   and not self._stop_event.is_set()):
-                                cont_decision = await self._brainstorm_continuation_decision()
-                                if cont_decision != "write_another_paper":
-                                    break
-                                logger.info(f"Writing paper {self._brainstorm_paper_count + 1}/3 from resumed brainstorm {self._current_topic_id}")
-                                self._current_paper_tracker = PaperModelTracker(
-                                    user_prompt=self._user_research_prompt,
-                                    paper_title=""
-                                )
-                                next_ok = False
-                                while not self._stop_event.is_set():
-                                    next_ok = await self._paper_compilation_workflow(skip_reference_selection=True)
-                                    if next_ok or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
-                                        break
-                                    await api_client_manager.emit_and_wait_for_retry(
-                                        {
-                                            "provider": "unknown",
-                                            "provider_label": "Autonomous paper compiler",
-                                            "role_id": "autonomous_paper_compiler",
-                                            "retry_attempt": self._brainstorm_paper_count + 1,
-                                            "retry_after_seconds": 5,
-                                            "reason": "paper_compilation_retry",
-                                        },
-                                        role_id="autonomous_paper_compiler",
-                                        should_stop=self._stop_event.is_set,
-                                    )
-                                if self._brainstorm_missing_during_paper:
-                                    break
-                                if not next_ok or self._stop_event.is_set():
-                                    break
-                                self._brainstorm_paper_count += 1
-                                if self._last_completed_paper_id:
-                                    self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                                await self._check_paper_redundancy()
-                            
-                            if self._brainstorm_missing_during_paper:
-                                self._brainstorm_missing_during_paper = False
-                                continue
-
-                            self._brainstorm_paper_count = 0
-                            self._current_brainstorm_paper_ids = []
-                            self._last_completed_paper_id = None
-
-                        continue
-                    elif resume_tier == "tier1_aggregation" and resume_topic:
-                        # Resume brainstorm aggregation
-                        self._current_topic_id = resume_topic
-                        
-                        # Verify topic still exists; if missing, clear resume state
-                        metadata = await brainstorm_memory.get_metadata(resume_topic)
-                        if metadata is None:
-                            logger.warning(f"Resume state references missing brainstorm {resume_topic}; clearing resume state")
-                            self._current_topic_id = None
-                            await self._save_workflow_state(tier="tier1_aggregation")
-                            resume_state = None
-                            continue
-                        await self._recover_brainstorm_acceptance_count(resume_topic)
-                        if metadata.status == "complete":
-                            if metadata.papers_generated:
-                                logger.info(
-                                    "Completed brainstorm %s already has generated paper(s); "
-                                    "starting a fresh topic exploration instead of replaying proof/paper handoff.",
-                                    resume_topic,
-                                )
-                                self._current_topic_id = None
-                                self._current_paper_id = None
-                                self._current_paper_title = None
-                                self._current_reference_papers = []
-                                self._current_reference_brainstorms = []
-                                await self._save_workflow_state(
-                                    tier="tier1_aggregation",
-                                    phase="topic_exploration",
-                                )
-                                resume_state = {
-                                    **resume_state,
-                                    "current_tier": "tier1_aggregation",
-                                    "current_topic_id": None,
-                                    "current_paper_id": None,
-                                    "current_paper_title": None,
-                                    "paper_phase": "topic_exploration",
-                                }
-                                continue
-                            logger.info(
-                                "Recovered completed brainstorm %s from Tier 1 resume state; "
-                                "continuing at proof/paper handoff instead of aggregation.",
-                                resume_topic,
-                            )
-                            await self._save_workflow_state(
-                                tier="tier2_paper_writing",
-                                phase="brainstorm_proof_verification",
-                            )
-                            resume_state = {
-                                **resume_state,
-                                "current_tier": "tier2_paper_writing",
-                                "paper_phase": "brainstorm_proof_verification",
-                                "acceptance_count": self._acceptance_count,
-                            }
-                            continue
-                        
-                        write_paper = await self._brainstorm_aggregation_loop()
-                        resume_state = None  # Clear resume state after handling
-                        
-                        if self._stop_event.is_set():
-                            break
-                        
-                        if write_paper:
-                            if not self._allow_research_papers:
-                                await self._handle_papers_disabled_after_brainstorm()
-                                continue
-
-                            # A completed brainstorm MUST produce a paper - retry until success or stop
-                            _resume_paper_attempt = 0
-                            while not self._stop_event.is_set():
-                                _resume_paper_attempt += 1
-                                if _resume_paper_attempt > 1:
-                                    logger.warning(
-                                        f"Resume paper compilation attempt {_resume_paper_attempt} "
-                                        f"for brainstorm {self._current_topic_id} - retrying..."
-                                    )
-                                    await api_client_manager.emit_and_wait_for_retry(
-                                        {
-                                            "provider": "unknown",
-                                            "provider_label": "Autonomous paper compiler",
-                                            "role_id": "autonomous_paper_compiler",
-                                            "retry_attempt": _resume_paper_attempt,
-                                            "retry_after_seconds": 5,
-                                            "reason": "paper_compilation_retry",
-                                        },
-                                        role_id="autonomous_paper_compiler",
-                                        should_stop=self._stop_event.is_set,
-                                    )
-                                if await self._paper_compilation_workflow():
-                                    break
-                                if self._brainstorm_missing_during_paper:
-                                    break
-
-                            if self._stop_event.is_set():
-                                break
-
-                            if self._brainstorm_missing_during_paper:
-                                self._brainstorm_missing_during_paper = False
-                                continue
-
-                            self._brainstorm_paper_count += 1
-                            if self._last_completed_paper_id:
-                                self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                            await self._check_paper_redundancy()
-                            
-                            # Continuation loop for resumed brainstorm
-                            while (self._brainstorm_paper_count < 3
-                                   and not self._stop_event.is_set()):
-                                cont_decision = await self._brainstorm_continuation_decision()
-                                if cont_decision != "write_another_paper":
-                                    break
-                                logger.info(f"Writing paper {self._brainstorm_paper_count + 1}/3 from resumed brainstorm {self._current_topic_id}")
-                                self._current_paper_tracker = PaperModelTracker(
-                                    user_prompt=self._user_research_prompt,
-                                    paper_title=""
-                                )
-                                next_ok = False
-                                while not self._stop_event.is_set():
-                                    next_ok = await self._paper_compilation_workflow(skip_reference_selection=True)
-                                    if next_ok or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
-                                        break
-                                    await api_client_manager.emit_and_wait_for_retry(
-                                        {
-                                            "provider": "unknown",
-                                            "provider_label": "Autonomous paper compiler",
-                                            "role_id": "autonomous_paper_compiler",
-                                            "retry_attempt": self._brainstorm_paper_count + 1,
-                                            "retry_after_seconds": 5,
-                                            "reason": "paper_compilation_retry",
-                                        },
-                                        role_id="autonomous_paper_compiler",
-                                        should_stop=self._stop_event.is_set,
-                                    )
-                                if self._brainstorm_missing_during_paper:
-                                    break
-                                if not next_ok or self._stop_event.is_set():
-                                    break
-                                self._brainstorm_paper_count += 1
-                                if self._last_completed_paper_id:
-                                    self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                                await self._check_paper_redundancy()
-                            
-                            if self._brainstorm_missing_during_paper:
-                                self._brainstorm_missing_during_paper = False
-                                continue
-
-                            self._brainstorm_paper_count = 0
-                            self._current_brainstorm_paper_ids = []
-                            self._last_completed_paper_id = None
-                        
-                        continue
-                    elif resume_tier == "tier3_final_answer":
-                        # Resume Tier 3 final answer generation only if tier3 is enabled
-                        if not self._tier3_enabled:
-                            logger.info("Tier 3 disabled — skipping Tier 3 resume, returning to topic selection")
-                            resume_state = None
-                            continue
-                        
-                        tier3_state = final_answer_memory.get_state()
-                        
-                        logger.info(f"Resuming Tier 3 final answer: format={tier3_state.answer_format}, "
-                                   f"status={tier3_state.status}, is_active={tier3_state.is_active}")
-                        
-                        if tier3_state and tier3_state.is_active:
-                            # Resume Tier 3 from saved state
-                            completed = await self._resume_tier3_workflow(tier3_state)
-                            resume_state = None  # Clear resume state after handling
-                            
-                            if completed:
-                                # Final answer complete - system should stop
-                                logger.info("Tier 3 resumed and completed - autonomous research complete")
-                                await self._broadcast("final_answer_complete", {
-                                    "resumed": True,
-                                    "format": tier3_state.answer_format
-                                })
-                                break
-                            else:
-                                # no_answer_known - continue research
-                                logger.info("Tier 3 resumed but needs more research - continuing")
-                                continue
-                        else:
-                            # Tier 3 state not active or invalid - start fresh
-                            logger.warning("Tier 3 state not active, starting fresh topic selection")
-                            resume_state = None
-                            continue
-                    else:
-                        # Unknown resume state, start fresh
-                        resume_state = None
-                
-                # CRITICAL: Check if there's an unsaved paper from previous topic
-                # Skip this check if we were resuming tier2 (paper is intentionally "unsaved" during resume)
-                if self._current_paper_id and not await self._is_paper_saved(self._current_paper_id):
-                    logger.warning(f"Unsaved paper detected: {self._current_paper_id}. Saving before starting new topic.")
-                    
-                    # Get current paper content
-                    current_paper = await compiler_paper_memory.get_paper()
-                    current_outline = await outline_memory.get_outline()
-                    
-                    if current_paper:
-                        # Save paper without marking as complete (it's still in progress)
-                        await self._handle_paper_completion(
-                            paper_id=self._current_paper_id,
-                            title=self._current_paper_title or "Untitled Paper",
-                            content=current_paper,
-                            outline=current_outline or "[Outline not available]",
-                            reference_paper_ids=getattr(self, '_current_reference_papers', []),
-                            mark_complete=False  # Keep paper state for resume
-                        )
-                        logger.info(f"Saved incomplete paper {self._current_paper_id} before topic switch")
-                
-                
-                # Check for forced immediate Tier 3 (skip_incomplete mode)
-                if self._force_tier3_immediate:
-                    logger.info("Forced Tier 3 (skip_incomplete): Triggering immediately")
-                    self._force_tier3_immediate = False  # Clear flag
-                    
-                    # Verify we have papers to work with
-                    all_papers = await paper_library.get_all_papers()
-                    if len(all_papers) > 0:
-                        completed = await self._tier3_final_answer_workflow()
-                        
-                        if completed:
-                            logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
-                            await self._broadcast("final_answer_complete", {
-                                "format": final_answer_memory.get_answer_format(),
-                                "status": final_answer_memory.get_state().status
-                            })
-                            break
-                        else:
-                            logger.info("Tier 3 returned no_answer_known - continuing research")
-                    else:
-                        logger.warning("Cannot run forced Tier 3: no completed papers")
-                
-                # Phase 0: Topic Exploration (mini-brainstorm of candidate questions)
-                candidate_questions = await self._topic_exploration_phase()
-                
-                if self._stop_event.is_set():
-                    break
-
-                if not candidate_questions.strip():
-                    logger.warning("Topic exploration produced no validated candidates; restarting exploration")
-                    continue
-                
-                # Phase 1: Topic selection (informed by exploration candidates)
-                topic_result = await self._topic_selection_loop(candidate_questions)
-                
-                if self._stop_event.is_set():
-                    break
-
-                if not topic_result:
-                    logger.warning("Topic selection ended without selecting a topic; restarting topic exploration")
-                    continue
-                
-                # Phase 1.5: Pre-brainstorm reference selection.
-                # Paper-enabled runs keep today's paper-reference behavior; proof-only
-                # runs use prior brainstorms instead.
-                self._current_reference_papers = []
-                self._current_reference_brainstorms = []
-                if self._allow_research_papers:
-                    self._current_reference_papers = await self._pre_brainstorm_reference_selection()
-                    logger.info(f"Selected {len(self._current_reference_papers)} reference papers for brainstorm")
-                else:
-                    self._current_reference_brainstorms = await self._pre_brainstorm_reference_brainstorm_selection()
-                    logger.info(f"Selected {len(self._current_reference_brainstorms)} reference brainstorms for brainstorm")
-                
-                if self._stop_event.is_set():
-                    break
-                
-                # Save workflow state after topic and reference selection
-                await self._save_workflow_state(tier="tier1_aggregation", phase=None)
-                
-                # Phase 2: Brainstorm aggregation (with reference papers)
-                write_paper = await self._brainstorm_aggregation_loop()
-                
-                if self._stop_event.is_set():
-                    break
-                
-                if not write_paper:
-                    # Continue with brainstorm, loop back
-                    continue
-
-                if not self._allow_research_papers:
-                    await self._handle_papers_disabled_after_brainstorm()
-                    continue
-                
-                # Phase 3: Paper compilation
-                # A completed brainstorm MUST produce a paper.
-                # Retry indefinitely until success or user stops - no skipping allowed.
-                await self._save_workflow_state(tier="tier2_paper_writing")
-
-                paper_success = False
-                _paper_attempt = 0
-                while not self._stop_event.is_set():
-                    _paper_attempt += 1
-                    if _paper_attempt > 1:
-                        logger.warning(
-                            f"Paper compilation attempt {_paper_attempt} for brainstorm "
-                            f"{self._current_topic_id} (previous attempt failed) - retrying..."
-                        )
-                        await api_client_manager.emit_and_wait_for_retry(
-                            {
-                                "provider": "unknown",
-                                "provider_label": "Autonomous paper compiler",
-                                "role_id": "autonomous_paper_compiler",
-                                "retry_attempt": _paper_attempt,
-                                "retry_after_seconds": 5,
-                                "reason": "paper_compilation_retry",
-                            },
-                            role_id="autonomous_paper_compiler",
-                            should_stop=self._stop_event.is_set,
-                        )
-
-                    paper_success = await self._paper_compilation_workflow()
-
-                    if paper_success or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
-                        break
-
-                if self._stop_event.is_set():
-                    break
-
-                if self._brainstorm_missing_during_paper:
-                    self._brainstorm_missing_during_paper = False
-                    continue
-
-                # Only check redundancy and log completion if paper was successful
-                if paper_success:
-                    self._brainstorm_paper_count += 1
-                    if self._last_completed_paper_id:
-                        self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                    
-                    await self._check_paper_redundancy()
-                    
-                    # Brainstorm multi-paper continuation loop (max 3 papers per brainstorm)
-                    while (self._brainstorm_paper_count < 3
-                           and not self._stop_event.is_set()):
-                        decision = await self._brainstorm_continuation_decision()
-                        if decision != "write_another_paper":
-                            break
-                        
-                        logger.info(f"Writing paper {self._brainstorm_paper_count + 1}/3 from brainstorm {self._current_topic_id}")
-                        self._current_paper_tracker = PaperModelTracker(
-                            user_prompt=self._user_research_prompt,
-                            paper_title=""
-                        )
-                        next_paper_success = False
-                        _next_attempt = 0
-                        while not self._stop_event.is_set():
-                            _next_attempt += 1
-                            if _next_attempt > 1:
-                                await api_client_manager.emit_and_wait_for_retry(
-                                    {
-                                        "provider": "unknown",
-                                        "provider_label": "Autonomous paper compiler",
-                                        "role_id": "autonomous_paper_compiler",
-                                        "retry_attempt": _next_attempt,
-                                        "retry_after_seconds": 5,
-                                        "reason": "paper_compilation_retry",
-                                    },
-                                    role_id="autonomous_paper_compiler",
-                                    should_stop=self._stop_event.is_set,
-                                )
-                            next_paper_success = await self._paper_compilation_workflow(
-                                skip_reference_selection=True
-                            )
-                            if next_paper_success or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
-                                break
-                        
-                        if self._brainstorm_missing_during_paper:
-                            break
-
-                        if not next_paper_success or self._stop_event.is_set():
-                            break
-                        
-                        self._brainstorm_paper_count += 1
-                        if self._last_completed_paper_id:
-                            self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                        await self._check_paper_redundancy()
-                    
-                    if self._brainstorm_missing_during_paper:
-                        self._brainstorm_missing_during_paper = False
-                        continue
-
-                    if self._brainstorm_paper_count >= 3:
-                        logger.info("Brainstorm paper limit reached (3/3)")
-                        await self._broadcast("brainstorm_paper_limit_reached", {
-                            "topic_id": self._current_topic_id,
-                            "paper_count": self._brainstorm_paper_count
-                        })
-                    
-                    self._brainstorm_paper_count = 0
-                    self._current_brainstorm_paper_ids = []
-                    self._last_completed_paper_id = None
-                    
-                    if self._stop_event.is_set():
-                        break
-                    
-                    if await self._should_trigger_tier3():
-                        logger.info("Tier 3 trigger: Attempting final answer generation")
-                        completed = await self._tier3_final_answer_workflow()
-                        
-                        if completed:
-                            logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
-                            await self._broadcast("final_answer_complete", {
-                                "format": final_answer_memory.get_answer_format(),
-                                "status": final_answer_memory.get_state().status
-                            })
-                            break
-                        else:
-                            logger.info("Tier 3: More research needed, returning to topic selection")
-                    
-                    logger.info("Brainstorm cycle complete, returning to topic selection")
-
-              except FreeModelExhaustedError as e:
-                # All free models exhausted after retries - wait briefly and retry
-                logger.warning(f"AutonomousCoordinator: all free models exhausted: {e}")
-                # The exhausted role is named only when the error carries it;
-                # otherwise the event stays at mode and role level.
-                exhausted_route = api_client_manager.route_identity_for_role(
-                    route_identity_from_error(e).get("role_id") or "autonomous",
-                    workflow_mode="autonomous",
-                    error=e,
-                    provider="openrouter",
-                )
-                exhausted_role = exhausted_route.get("role_id") or "autonomous"
-                await self._broadcast("free_models_exhausted", _merge_route_fields({
-                    "role_id": exhausted_role,
-                    "message": "All free models exhausted, waiting to retry",
-                }, exhausted_route))
-                await api_client_manager.emit_and_wait_for_retry(
-                    _merge_route_fields({
-                        "provider": "openrouter",
-                        "provider_label": "OpenRouter free models",
-                        "role_id": exhausted_role,
-                        "retry_after_seconds": 120,
-                        "reason": "free_models_exhausted",
-                    }, exhausted_route),
-                    role_id=exhausted_role,
-                    should_stop=self._stop_event.is_set,
-                    error=e,
-                )
-              except RetryableProviderError as e:
-                logger.warning("AutonomousCoordinator paused for retryable provider failure: %s", e)
-                await self._save_workflow_state()
-                await api_client_manager.wait_for_retryable_provider_error(
-                    e,
-                    role_id=e.role_id or "autonomous",
-                    should_stop=self._stop_event.is_set,
-                )
-                continue
+            await self._run_research_loop(resume_state)
 
         except ProviderRepairRequiredError as e:
             logger.error("AutonomousCoordinator stopped for provider repair: %s", e)
@@ -5249,6 +4489,835 @@ class AutonomousCoordinator:
                 "message": "Paper reset to outline creation. Will rebuild outline and paper from scratch."
             }
     
+    async def _run_research_loop(
+        self,
+        resume_state: Optional[Dict[str, Any]],
+        *,
+        fallback_role_id: str = "autonomous",
+    ) -> None:
+        """Run the Tier 1 -> Tier 2 -> Tier 3 research loop until it stops.
+
+        ``resume_state`` is the saved checkpoint to continue from, or ``None``
+        to start at topic exploration. Start and the return to research after
+        a Tier 3 ``no_answer_known`` both use this one loop.
+        """
+        while self._running and not self._stop_event.is_set():
+          try:
+            if self._proof_framing_gate_pending:
+                await self._run_proof_framing_gate()
+                if self._stop_event.is_set():
+                    break
+
+            if await self._direct_answer_due(resume_state):
+                # The exploration finished on its own: answer the question and end.
+                await self._finish_exploration_with_direct_answer()
+                break
+
+            # Check if resuming from interrupted state (CHECK THIS FIRST)
+            if resume_state:
+                resume_tier = resume_state.get("current_tier")
+                resume_topic = resume_state.get("current_topic_id")
+                resume_paper = resume_state.get("current_paper_id")
+
+                logger.info(f"Resuming from interrupted workflow: tier={resume_tier}, "
+                           f"topic={resume_topic}, paper={resume_paper}")
+
+                await self._broadcast("auto_research_resumed", {
+                    "tier": resume_tier,
+                    "topic_id": resume_topic,
+                    "paper_id": resume_paper
+                })
+
+                # DEFENSIVE: Check for Tier 3 state mismatch
+                # If tier says "tier2_paper_writing" but tier3_phase is set, this was actually Tier 3
+                if resume_tier == "tier2_paper_writing" and resume_state.get("tier3_phase"):
+                    logger.warning(
+                        f"⚠️ DETECTED TIER 3 STATE MISMATCH: "
+                        f"tier={resume_tier} but tier3_phase={resume_state.get('tier3_phase')}. "
+                        f"Correcting to tier3_final_answer for proper resume."
+                    )
+                    resume_tier = "tier3_final_answer"
+
+                if resume_state.get("paper_phase") == "topic_exploration":
+                    logger.info("Resuming topic exploration phase (restarting fresh)")
+                    resume_state = None
+                    self._resume_paper_phase = None
+                    self._current_topic_id = None
+                    self._current_paper_id = None
+                    self._current_paper_title = None
+
+                    candidate_questions = await self._topic_exploration_phase()
+
+                    if self._stop_event.is_set():
+                        break
+
+                    if not candidate_questions.strip():
+                        logger.warning("Topic exploration produced no validated candidates; restarting exploration")
+                        continue
+
+                    topic_result = await self._topic_selection_loop(candidate_questions)
+
+                    if self._stop_event.is_set():
+                        break
+
+                    if not topic_result:
+                        logger.warning("Topic selection ended without selecting a topic; restarting topic exploration")
+                        continue
+
+                    await self._select_brainstorm_references()
+
+                    if self._stop_event.is_set():
+                        break
+
+                    write_paper = await self._brainstorm_aggregation_loop()
+
+                    if self._stop_event.is_set():
+                        break
+
+                    if write_paper:
+                        if not self._allow_research_papers:
+                            await self._handle_papers_disabled_after_brainstorm()
+                            continue
+
+                        while not self._stop_event.is_set():
+                            if await self._paper_compilation_workflow():
+                                break
+                            if self._brainstorm_missing_during_paper:
+                                break
+                            await api_client_manager.emit_and_wait_for_retry(
+                                {
+                                    "provider": "unknown",
+                                    "provider_label": "Autonomous paper compiler",
+                                    "role_id": "autonomous_paper_compiler",
+                                    "retry_attempt": 1,
+                                    "retry_after_seconds": 5,
+                                    "reason": "paper_compilation_retry",
+                                },
+                                role_id="autonomous_paper_compiler",
+                                should_stop=self._stop_event.is_set,
+                            )
+
+                        if self._stop_event.is_set():
+                            break
+
+                        if self._brainstorm_missing_during_paper:
+                            self._brainstorm_missing_during_paper = False
+                            continue
+
+                        await self._record_brainstorm_paper_done()
+
+                        while (self._brainstorm_paper_count < 3
+                               and not self._stop_event.is_set()):
+                            cont_decision = await self._brainstorm_continuation_decision()
+                            if cont_decision != "write_another_paper":
+                                break
+                            self._current_paper_tracker = PaperModelTracker(
+                                user_prompt=self._user_research_prompt,
+                                paper_title=""
+                            )
+                            next_ok = False
+                            while not self._stop_event.is_set():
+                                next_ok = await self._paper_compilation_workflow(skip_reference_selection=True)
+                                if next_ok or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
+                                    break
+                                await api_client_manager.emit_and_wait_for_retry(
+                                    {
+                                        "provider": "unknown",
+                                        "provider_label": "Autonomous paper compiler",
+                                        "role_id": "autonomous_paper_compiler",
+                                        "retry_attempt": self._brainstorm_paper_count + 1,
+                                        "retry_after_seconds": 5,
+                                        "reason": "paper_compilation_retry",
+                                    },
+                                    role_id="autonomous_paper_compiler",
+                                    should_stop=self._stop_event.is_set,
+                                )
+                            if self._brainstorm_missing_during_paper:
+                                break
+                            if not next_ok or self._stop_event.is_set():
+                                break
+                            await self._record_brainstorm_paper_done()
+
+                        if self._brainstorm_missing_during_paper:
+                            self._brainstorm_missing_during_paper = False
+                            continue
+
+                        self._brainstorm_paper_count = 0
+                        self._current_brainstorm_paper_ids = []
+                        self._last_completed_paper_id = None
+
+                    continue
+
+                if resume_tier == "tier2_paper_writing" and resume_topic:
+                    # If the user deleted the brainstorm while a paper was paused,
+                    # the saved paper-writing resume point is no longer valid.
+                    metadata = await brainstorm_memory.get_metadata(resume_topic)
+                    brainstorm_db_path = brainstorm_memory.get_database_path(resume_topic)
+                    if metadata is None or not os.path.exists(brainstorm_db_path):
+                        await self._clear_stale_paper_writing_state(
+                            resume_topic,
+                            "saved Tier 2 resume references a deleted brainstorm",
+                            paper_id=resume_paper,
+                            mark_missing=False
+                        )
+                        resume_state = None
+                        continue
+
+                    # Resume paper writing - skip to compilation
+                    # CRITICAL: Restore paper_id so compilation workflow knows to resume
+                    self._current_topic_id = resume_topic
+                    self._current_paper_id = resume_paper  # FIX: Restore paper_id
+                    await self._recover_brainstorm_acceptance_count(resume_topic)
+
+                    if resume_paper and resume_state.get("paper_phase") != "paper_proof_verification":
+                        resume_paper_metadata = await paper_library.get_metadata(resume_paper)
+                        if resume_paper_metadata and resume_paper_metadata.status == "complete":
+                            if await paper_library.is_paper_complete(resume_paper):
+                                logger.info(
+                                    "Recovered completed paper %s from stale Tier 2 resume state; "
+                                    "running paper proof checkpoint instead of recompiling.",
+                                    resume_paper,
+                                )
+                                resume_state["paper_phase"] = "paper_proof_verification"
+                        elif resume_paper and resume_paper_metadata is None:
+                            resume_title = (
+                                resume_state.get("current_paper_title")
+                                or self._current_paper_title
+                            )
+                            if await self._unregistered_paper_is_resumable(
+                                resume_paper,
+                                resume_topic,
+                                resume_title,
+                                resume_state.get("paper_phase"),
+                            ):
+                                logger.info(
+                                    "Resuming in-progress paper %s from workflow state "
+                                    "(not yet saved to the paper library)",
+                                    resume_paper,
+                                )
+                                self._current_paper_title = resume_title
+                                self._resume_paper_phase = await self._unregistered_paper_section_phase(
+                                    resume_state.get("paper_phase")
+                                )
+                                resume_state["paper_phase"] = self._resume_paper_phase
+                            else:
+                                logger.warning(
+                                    "Ignoring stale current_paper_id %s during resume: metadata missing",
+                                    resume_paper,
+                                )
+                                self._current_paper_id = None
+                                resume_paper = None
+
+                    paper_resume_completed = False
+                    if (
+                        resume_state.get("paper_phase") == "paper_proof_verification"
+                        and resume_paper
+                        and self._proof_outputs_enabled()
+                    ):
+                        logger.info(
+                            "Resuming paper proof verification before continuing: %s",
+                            resume_paper,
+                        )
+                        paper_metadata = await paper_library.get_metadata(resume_paper)
+                        paper_content = await paper_library.get_paper_content(
+                            resume_paper,
+                            strip_proofs=True,
+                        )
+                        if paper_metadata and paper_content:
+                            self._current_paper_title = paper_metadata.title
+                            self._current_reference_papers = paper_metadata.referenced_papers or self._current_reference_papers
+                            proof_status = await self._run_completed_paper_proof_checks(
+                                paper_id=resume_paper,
+                                title=paper_metadata.title,
+                                content=paper_content,
+                                source_brainstorm_ids=paper_metadata.source_brainstorm_ids,
+                            )
+                            if proof_status != "complete":
+                                if proof_status == "error_preserved" and not self._stop_event.is_set():
+                                    self._stop_event.set()
+                                break
+                            if self._stop_event.is_set():
+                                break
+                            await self._schedule_auto_paper_critique_if_missing(
+                                paper_id=resume_paper,
+                                paper_title=paper_metadata.title,
+                            )
+                            self._last_completed_paper_id = resume_paper
+                            self._current_paper_id = None
+                            self._current_paper_title = None
+                            self._current_paper_tracker = None
+                            self._resume_paper_phase = None
+                            await self._save_workflow_state(tier=None, phase=None)
+                            paper_resume_completed = True
+                        else:
+                            logger.warning(
+                                "Cannot resume paper proof verification for %s; saved paper metadata/content is missing",
+                                resume_paper,
+                            )
+                            self._current_paper_id = None
+
+                    if resume_state.get("paper_phase") == "brainstorm_proof_verification":
+                        logger.info(
+                            "Resuming brainstorm proof verification before paper compilation: %s",
+                            resume_topic,
+                        )
+                        self._resume_paper_phase = None
+                        proof_status = await self._run_brainstorm_completion_proofs()
+                        if self._stop_event.is_set() or proof_status != "complete":
+                            break
+
+                    continuation_pending = (
+                        resume_state.get("paper_phase") == "brainstorm_continuation"
+                    )
+                    if continuation_pending:
+                        # This cycle's paper is already written; only the
+                        # write-another-or-move-on decision is left.
+                        logger.info(
+                            "Resuming brainstorm continuation decision for %s",
+                            resume_topic,
+                        )
+                        self._resume_paper_phase = None
+                        self._brainstorm_paper_count = max(
+                            self._brainstorm_paper_count,
+                            len(metadata.papers_generated or []),
+                        )
+
+                    resume_state = None  # Clear resume state before retry loop
+
+                    if not self._allow_research_papers:
+                        logger.info("Research paper output disabled; skipping resumed Tier 2 paper compilation")
+                        await self._handle_papers_disabled_after_brainstorm()
+                        continue
+
+                    # A resumed brainstorm MUST produce a paper - retry until success or stop
+                    _resume_paper_attempt = 0
+                    if not paper_resume_completed and not continuation_pending:
+                        while not self._stop_event.is_set():
+                            _resume_paper_attempt += 1
+                            if _resume_paper_attempt > 1:
+                                logger.warning(
+                                    f"Resume paper compilation attempt {_resume_paper_attempt} "
+                                    f"for brainstorm {self._current_topic_id} - retrying..."
+                                )
+                                await api_client_manager.emit_and_wait_for_retry(
+                                    {
+                                        "provider": "unknown",
+                                        "provider_label": "Autonomous paper compiler",
+                                        "role_id": "autonomous_paper_compiler",
+                                        "retry_attempt": _resume_paper_attempt,
+                                        "retry_after_seconds": 5,
+                                        "reason": "paper_compilation_retry",
+                                    },
+                                    role_id="autonomous_paper_compiler",
+                                    should_stop=self._stop_event.is_set,
+                                )
+                            if await self._paper_compilation_workflow(
+                                emit_resume_event=(_resume_paper_attempt == 1)
+                            ):
+                                break
+                            if self._brainstorm_missing_during_paper:
+                                break
+
+                    if self._brainstorm_missing_during_paper:
+                        self._brainstorm_missing_during_paper = False
+                        continue
+
+                    if not self._stop_event.is_set():
+                        if continuation_pending:
+                            # Counted before the pause; the redundancy check may not have run.
+                            await self._check_paper_redundancy()
+                        else:
+                            await self._record_brainstorm_paper_done()
+
+                        # Continuation loop for resumed tier2 paper
+                        while (self._brainstorm_paper_count < 3
+                               and not self._stop_event.is_set()):
+                            cont_decision = await self._brainstorm_continuation_decision()
+                            if cont_decision != "write_another_paper":
+                                break
+                            logger.info(f"Writing paper {self._brainstorm_paper_count + 1}/3 from resumed brainstorm {self._current_topic_id}")
+                            self._current_paper_tracker = PaperModelTracker(
+                                user_prompt=self._user_research_prompt,
+                                paper_title=""
+                            )
+                            next_ok = False
+                            while not self._stop_event.is_set():
+                                next_ok = await self._paper_compilation_workflow(skip_reference_selection=True)
+                                if next_ok or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
+                                    break
+                                await api_client_manager.emit_and_wait_for_retry(
+                                    {
+                                        "provider": "unknown",
+                                        "provider_label": "Autonomous paper compiler",
+                                        "role_id": "autonomous_paper_compiler",
+                                        "retry_attempt": self._brainstorm_paper_count + 1,
+                                        "retry_after_seconds": 5,
+                                        "reason": "paper_compilation_retry",
+                                    },
+                                    role_id="autonomous_paper_compiler",
+                                    should_stop=self._stop_event.is_set,
+                                )
+                            if self._brainstorm_missing_during_paper:
+                                break
+                            if not next_ok or self._stop_event.is_set():
+                                break
+                            await self._record_brainstorm_paper_done()
+
+                        if self._brainstorm_missing_during_paper:
+                            self._brainstorm_missing_during_paper = False
+                            continue
+
+                        self._brainstorm_paper_count = 0
+                        self._current_brainstorm_paper_ids = []
+                        self._last_completed_paper_id = None
+
+                    continue
+                elif resume_tier == "tier1_aggregation" and resume_topic:
+                    # Resume brainstorm aggregation
+                    self._current_topic_id = resume_topic
+
+                    # Verify topic still exists; if missing, clear resume state
+                    metadata = await brainstorm_memory.get_metadata(resume_topic)
+                    if metadata is None:
+                        logger.warning(f"Resume state references missing brainstorm {resume_topic}; clearing resume state")
+                        self._current_topic_id = None
+                        await self._save_workflow_state(tier="tier1_aggregation")
+                        resume_state = None
+                        continue
+                    await self._recover_brainstorm_acceptance_count(resume_topic)
+                    if metadata.status == "complete":
+                        if metadata.papers_generated:
+                            logger.info(
+                                "Completed brainstorm %s already has generated paper(s); "
+                                "starting a fresh topic exploration instead of replaying proof/paper handoff.",
+                                resume_topic,
+                            )
+                            self._current_topic_id = None
+                            self._current_paper_id = None
+                            self._current_paper_title = None
+                            self._current_reference_papers = []
+                            self._current_reference_brainstorms = []
+                            await self._save_workflow_state(
+                                tier="tier1_aggregation",
+                                phase="topic_exploration",
+                            )
+                            resume_state = {
+                                **resume_state,
+                                "current_tier": "tier1_aggregation",
+                                "current_topic_id": None,
+                                "current_paper_id": None,
+                                "current_paper_title": None,
+                                "paper_phase": "topic_exploration",
+                            }
+                            continue
+                        logger.info(
+                            "Recovered completed brainstorm %s from Tier 1 resume state; "
+                            "continuing at proof/paper handoff instead of aggregation.",
+                            resume_topic,
+                        )
+                        await self._save_workflow_state(
+                            tier="tier2_paper_writing",
+                            phase="brainstorm_proof_verification",
+                        )
+                        resume_state = {
+                            **resume_state,
+                            "current_tier": "tier2_paper_writing",
+                            "paper_phase": "brainstorm_proof_verification",
+                            "acceptance_count": self._acceptance_count,
+                        }
+                        continue
+
+                    if resume_state.get("paper_phase") == "reference_selection":
+                        logger.info(
+                            "Resuming pre-brainstorm reference selection for %s",
+                            resume_topic,
+                        )
+                        await self._select_brainstorm_references()
+                        if self._stop_event.is_set():
+                            break
+
+                    write_paper = await self._brainstorm_aggregation_loop()
+                    resume_state = None  # Clear resume state after handling
+
+                    if self._stop_event.is_set():
+                        break
+
+                    if write_paper:
+                        if not self._allow_research_papers:
+                            await self._handle_papers_disabled_after_brainstorm()
+                            continue
+
+                        # A completed brainstorm MUST produce a paper - retry until success or stop
+                        _resume_paper_attempt = 0
+                        while not self._stop_event.is_set():
+                            _resume_paper_attempt += 1
+                            if _resume_paper_attempt > 1:
+                                logger.warning(
+                                    f"Resume paper compilation attempt {_resume_paper_attempt} "
+                                    f"for brainstorm {self._current_topic_id} - retrying..."
+                                )
+                                await api_client_manager.emit_and_wait_for_retry(
+                                    {
+                                        "provider": "unknown",
+                                        "provider_label": "Autonomous paper compiler",
+                                        "role_id": "autonomous_paper_compiler",
+                                        "retry_attempt": _resume_paper_attempt,
+                                        "retry_after_seconds": 5,
+                                        "reason": "paper_compilation_retry",
+                                    },
+                                    role_id="autonomous_paper_compiler",
+                                    should_stop=self._stop_event.is_set,
+                                )
+                            if await self._paper_compilation_workflow():
+                                break
+                            if self._brainstorm_missing_during_paper:
+                                break
+
+                        if self._stop_event.is_set():
+                            break
+
+                        if self._brainstorm_missing_during_paper:
+                            self._brainstorm_missing_during_paper = False
+                            continue
+
+                        await self._record_brainstorm_paper_done()
+
+                        # Continuation loop for resumed brainstorm
+                        while (self._brainstorm_paper_count < 3
+                               and not self._stop_event.is_set()):
+                            cont_decision = await self._brainstorm_continuation_decision()
+                            if cont_decision != "write_another_paper":
+                                break
+                            logger.info(f"Writing paper {self._brainstorm_paper_count + 1}/3 from resumed brainstorm {self._current_topic_id}")
+                            self._current_paper_tracker = PaperModelTracker(
+                                user_prompt=self._user_research_prompt,
+                                paper_title=""
+                            )
+                            next_ok = False
+                            while not self._stop_event.is_set():
+                                next_ok = await self._paper_compilation_workflow(skip_reference_selection=True)
+                                if next_ok or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
+                                    break
+                                await api_client_manager.emit_and_wait_for_retry(
+                                    {
+                                        "provider": "unknown",
+                                        "provider_label": "Autonomous paper compiler",
+                                        "role_id": "autonomous_paper_compiler",
+                                        "retry_attempt": self._brainstorm_paper_count + 1,
+                                        "retry_after_seconds": 5,
+                                        "reason": "paper_compilation_retry",
+                                    },
+                                    role_id="autonomous_paper_compiler",
+                                    should_stop=self._stop_event.is_set,
+                                )
+                            if self._brainstorm_missing_during_paper:
+                                break
+                            if not next_ok or self._stop_event.is_set():
+                                break
+                            await self._record_brainstorm_paper_done()
+
+                        if self._brainstorm_missing_during_paper:
+                            self._brainstorm_missing_during_paper = False
+                            continue
+
+                        self._brainstorm_paper_count = 0
+                        self._current_brainstorm_paper_ids = []
+                        self._last_completed_paper_id = None
+
+                    continue
+                elif resume_tier == "tier3_final_answer":
+                    # Resume Tier 3 final answer generation only if tier3 is enabled
+                    if not self._tier3_enabled:
+                        logger.info("Tier 3 disabled — skipping Tier 3 resume, returning to topic selection")
+                        resume_state = None
+                        continue
+
+                    tier3_state = final_answer_memory.get_state()
+
+                    logger.info(f"Resuming Tier 3 final answer: format={tier3_state.answer_format}, "
+                               f"status={tier3_state.status}, is_active={tier3_state.is_active}")
+
+                    if tier3_state and tier3_state.is_active:
+                        # Resume Tier 3 from saved state
+                        completed = await self._resume_tier3_workflow(tier3_state)
+                        resume_state = None  # Clear resume state after handling
+
+                        if completed:
+                            # Final answer complete - system should stop
+                            logger.info("Tier 3 resumed and completed - autonomous research complete")
+                            await self._broadcast("final_answer_complete", {
+                                "resumed": True,
+                                "format": tier3_state.answer_format
+                            })
+                            break
+                        else:
+                            # no_answer_known - continue research
+                            logger.info("Tier 3 resumed but needs more research - continuing")
+                            continue
+                    else:
+                        # Tier 3 state not active or invalid - start fresh
+                        logger.warning("Tier 3 state not active, starting fresh topic selection")
+                        resume_state = None
+                        continue
+                else:
+                    # Unknown resume state, start fresh
+                    resume_state = None
+
+            # CRITICAL: Check if there's an unsaved paper from previous topic
+            # Skip this check if we were resuming tier2 (paper is intentionally "unsaved" during resume)
+            if self._current_paper_id and not await self._is_paper_saved(self._current_paper_id):
+                logger.warning(f"Unsaved paper detected: {self._current_paper_id}. Saving before starting new topic.")
+
+                # Get current paper content
+                current_paper = await compiler_paper_memory.get_paper()
+                current_outline = await outline_memory.get_outline()
+
+                if current_paper:
+                    # Save paper without marking as complete (it's still in progress)
+                    await self._handle_paper_completion(
+                        paper_id=self._current_paper_id,
+                        title=self._current_paper_title or "Untitled Paper",
+                        content=current_paper,
+                        outline=current_outline or "[Outline not available]",
+                        reference_paper_ids=getattr(self, '_current_reference_papers', []),
+                        mark_complete=False  # Keep paper state for resume
+                    )
+                    logger.info(f"Saved incomplete paper {self._current_paper_id} before topic switch")
+
+
+            # Check for forced immediate Tier 3 (skip_incomplete mode)
+            if self._force_tier3_immediate:
+                logger.info("Forced Tier 3 (skip_incomplete): Triggering immediately")
+                self._force_tier3_immediate = False  # Clear flag
+
+                # Verify we have papers to work with
+                all_papers = await paper_library.get_all_papers()
+                if len(all_papers) > 0:
+                    completed = await self._tier3_final_answer_workflow()
+
+                    if completed:
+                        logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
+                        await self._broadcast("final_answer_complete", {
+                            "format": final_answer_memory.get_answer_format(),
+                            "status": final_answer_memory.get_state().status
+                        })
+                        break
+                    else:
+                        logger.info("Tier 3 returned no_answer_known - continuing research")
+                else:
+                    logger.warning("Cannot run forced Tier 3: no completed papers")
+
+            # Phase 0: Topic Exploration (mini-brainstorm of candidate questions)
+            candidate_questions = await self._topic_exploration_phase()
+
+            if self._stop_event.is_set():
+                break
+
+            if not candidate_questions.strip():
+                logger.warning("Topic exploration produced no validated candidates; restarting exploration")
+                continue
+
+            # Phase 1: Topic selection (informed by exploration candidates)
+            topic_result = await self._topic_selection_loop(candidate_questions)
+
+            if self._stop_event.is_set():
+                break
+
+            if not topic_result:
+                logger.warning("Topic selection ended without selecting a topic; restarting topic exploration")
+                continue
+
+            # Phase 1.5: Pre-brainstorm reference selection.
+            await self._select_brainstorm_references()
+
+            if self._stop_event.is_set():
+                break
+
+            # Phase 2: Brainstorm aggregation (with reference papers)
+            write_paper = await self._brainstorm_aggregation_loop()
+
+            if self._stop_event.is_set():
+                break
+
+            if not write_paper:
+                # Continue with brainstorm, loop back
+                continue
+
+            if not self._allow_research_papers:
+                await self._handle_papers_disabled_after_brainstorm()
+                continue
+
+            # Phase 3: Paper compilation
+            # A completed brainstorm MUST produce a paper.
+            # Retry indefinitely until success or user stops - no skipping allowed.
+            await self._save_workflow_state(tier="tier2_paper_writing")
+
+            paper_success = False
+            _paper_attempt = 0
+            while not self._stop_event.is_set():
+                _paper_attempt += 1
+                if _paper_attempt > 1:
+                    logger.warning(
+                        f"Paper compilation attempt {_paper_attempt} for brainstorm "
+                        f"{self._current_topic_id} (previous attempt failed) - retrying..."
+                    )
+                    await api_client_manager.emit_and_wait_for_retry(
+                        {
+                            "provider": "unknown",
+                            "provider_label": "Autonomous paper compiler",
+                            "role_id": "autonomous_paper_compiler",
+                            "retry_attempt": _paper_attempt,
+                            "retry_after_seconds": 5,
+                            "reason": "paper_compilation_retry",
+                        },
+                        role_id="autonomous_paper_compiler",
+                        should_stop=self._stop_event.is_set,
+                    )
+
+                paper_success = await self._paper_compilation_workflow()
+
+                if paper_success or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
+                    break
+
+            if self._stop_event.is_set():
+                break
+
+            if self._brainstorm_missing_during_paper:
+                self._brainstorm_missing_during_paper = False
+                continue
+
+            # Only check redundancy and log completion if paper was successful
+            if paper_success:
+                await self._record_brainstorm_paper_done()
+
+                # Brainstorm multi-paper continuation loop (max 3 papers per brainstorm)
+                while (self._brainstorm_paper_count < 3
+                       and not self._stop_event.is_set()):
+                    decision = await self._brainstorm_continuation_decision()
+                    if decision != "write_another_paper":
+                        break
+
+                    logger.info(f"Writing paper {self._brainstorm_paper_count + 1}/3 from brainstorm {self._current_topic_id}")
+                    self._current_paper_tracker = PaperModelTracker(
+                        user_prompt=self._user_research_prompt,
+                        paper_title=""
+                    )
+                    next_paper_success = False
+                    _next_attempt = 0
+                    while not self._stop_event.is_set():
+                        _next_attempt += 1
+                        if _next_attempt > 1:
+                            await api_client_manager.emit_and_wait_for_retry(
+                                {
+                                    "provider": "unknown",
+                                    "provider_label": "Autonomous paper compiler",
+                                    "role_id": "autonomous_paper_compiler",
+                                    "retry_attempt": _next_attempt,
+                                    "retry_after_seconds": 5,
+                                    "reason": "paper_compilation_retry",
+                                },
+                                role_id="autonomous_paper_compiler",
+                                should_stop=self._stop_event.is_set,
+                            )
+                        next_paper_success = await self._paper_compilation_workflow(
+                            skip_reference_selection=True
+                        )
+                        if next_paper_success or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
+                            break
+
+                    if self._brainstorm_missing_during_paper:
+                        break
+
+                    if not next_paper_success or self._stop_event.is_set():
+                        break
+
+                    await self._record_brainstorm_paper_done()
+
+                if self._brainstorm_missing_during_paper:
+                    self._brainstorm_missing_during_paper = False
+                    continue
+
+                if self._brainstorm_paper_count >= 3:
+                    logger.info("Brainstorm paper limit reached (3/3)")
+                    await self._broadcast("brainstorm_paper_limit_reached", {
+                        "topic_id": self._current_topic_id,
+                        "paper_count": self._brainstorm_paper_count
+                    })
+
+                self._brainstorm_paper_count = 0
+                self._current_brainstorm_paper_ids = []
+                self._last_completed_paper_id = None
+
+                if self._stop_event.is_set():
+                    break
+
+                if await self._should_trigger_tier3():
+                    logger.info("Tier 3 trigger: Attempting final answer generation")
+                    completed = await self._tier3_final_answer_workflow()
+
+                    if completed:
+                        logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
+                        await self._broadcast("final_answer_complete", {
+                            "format": final_answer_memory.get_answer_format(),
+                            "status": final_answer_memory.get_state().status
+                        })
+                        break
+                    else:
+                        logger.info("Tier 3: More research needed, returning to topic selection")
+
+                logger.info("Brainstorm cycle complete, returning to topic selection")
+
+          except FreeModelExhaustedError as e:
+            # All free models exhausted after retries - wait briefly and retry
+            logger.warning(f"AutonomousCoordinator: all free models exhausted: {e}")
+            await self._save_workflow_state()
+            # The exhausted role is named only when the error carries it;
+            # otherwise the event stays at mode and role level.
+            exhausted_route = api_client_manager.route_identity_for_role(
+                route_identity_from_error(e).get("role_id") or fallback_role_id,
+                workflow_mode="autonomous",
+                error=e,
+                provider="openrouter",
+            )
+            exhausted_role = exhausted_route.get("role_id") or fallback_role_id
+            await self._broadcast("free_models_exhausted", _merge_route_fields({
+                "role_id": exhausted_role,
+                "message": "All free models exhausted, waiting to retry",
+            }, exhausted_route))
+            await api_client_manager.emit_and_wait_for_retry(
+                _merge_route_fields({
+                    "provider": "openrouter",
+                    "provider_label": "OpenRouter free models",
+                    "role_id": exhausted_role,
+                    "retry_after_seconds": 120,
+                    "reason": "free_models_exhausted",
+                }, exhausted_route),
+                role_id=exhausted_role,
+                should_stop=self._stop_event.is_set,
+                error=e,
+            )
+            resume_state = await self._resume_point_after_provider_pause()
+          except RetryableProviderError as e:
+            logger.warning("AutonomousCoordinator paused for retryable provider failure: %s", e)
+            await self._save_workflow_state()
+            await api_client_manager.wait_for_retryable_provider_error(
+                e,
+                role_id=e.role_id or fallback_role_id,
+                should_stop=self._stop_event.is_set,
+            )
+            resume_state = await self._resume_point_after_provider_pause()
+
+    async def _resume_point_after_provider_pause(self) -> Optional[Dict[str, Any]]:
+        """Return the saved checkpoint so the loop carries on where it paused.
+
+        The pause saved the workflow state first. Continuing from it keeps the
+        selected topic, the paper in progress or the Tier 3 step, instead of
+        abandoning them and starting a new topic cycle.
+        """
+        if self._stop_event.is_set():
+            return None
+        return await self._get_resume_point()
+
     async def _resume_research_loop_after_tier3(self) -> None:
         """
         Resume the main research loop after Tier 3 returns no_answer_known.
@@ -5268,247 +5337,7 @@ class AutonomousCoordinator:
         })
         
         try:
-            # Main research loop - same as in start() method
-            while self._running and not self._stop_event.is_set():
-              try:
-                # Check for forced immediate Tier 3 (skip_incomplete mode)
-                if self._force_tier3_immediate:
-                    logger.info("Forced Tier 3 (skip_incomplete): Triggering immediately")
-                    self._force_tier3_immediate = False  # Clear flag
-                    
-                    # Verify we have papers to work with
-                    all_papers = await paper_library.get_all_papers()
-                    if len(all_papers) > 0:
-                        completed = await self._tier3_final_answer_workflow()
-                        
-                        if completed:
-                            logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
-                            await self._broadcast("final_answer_complete", {
-                                "format": final_answer_memory.get_answer_format(),
-                                "status": final_answer_memory.get_state().status
-                            })
-                            break
-                        else:
-                            logger.info("Tier 3 returned no_answer_known - continuing research")
-                    else:
-                        logger.warning("Cannot run forced Tier 3: no completed papers")
-                
-                # Phase 0: Topic Exploration (mini-brainstorm of candidate questions)
-                candidate_questions = await self._topic_exploration_phase()
-                
-                if self._stop_event.is_set():
-                    break
-
-                if not candidate_questions.strip():
-                    logger.warning("Topic exploration produced no validated candidates; restarting exploration")
-                    continue
-                
-                # Phase 1: Topic selection (informed by exploration candidates)
-                topic_result = await self._topic_selection_loop(candidate_questions)
-                
-                if self._stop_event.is_set():
-                    break
-
-                if not topic_result:
-                    logger.warning("Topic selection ended without selecting a topic; restarting topic exploration")
-                    continue
-                
-                # Phase 1.5: Pre-brainstorm reference selection.
-                self._current_reference_papers = []
-                self._current_reference_brainstorms = []
-                if self._allow_research_papers:
-                    self._current_reference_papers = await self._pre_brainstorm_reference_selection()
-                    logger.info(f"Selected {len(self._current_reference_papers)} reference papers for brainstorm")
-                else:
-                    self._current_reference_brainstorms = await self._pre_brainstorm_reference_brainstorm_selection()
-                    logger.info(f"Selected {len(self._current_reference_brainstorms)} reference brainstorms for brainstorm")
-                
-                if self._stop_event.is_set():
-                    break
-                
-                # Save workflow state after topic and reference selection
-                await self._save_workflow_state(tier="tier1_aggregation", phase=None)
-                
-                # Phase 2: Brainstorm aggregation (with reference papers)
-                write_paper = await self._brainstorm_aggregation_loop()
-                
-                if self._stop_event.is_set():
-                    break
-                
-                if not write_paper:
-                    # Continue with brainstorm, loop back
-                    continue
-
-                if not self._allow_research_papers:
-                    await self._handle_papers_disabled_after_brainstorm()
-                    continue
-                
-                # Phase 3: Paper compilation
-                # A completed brainstorm MUST produce a paper.
-                # Retry indefinitely until success or user stops - no skipping allowed.
-                await self._save_workflow_state(tier="tier2_paper_writing")
-
-                paper_success = False
-                _paper_attempt = 0
-                while not self._stop_event.is_set():
-                    _paper_attempt += 1
-                    if _paper_attempt > 1:
-                        logger.warning(
-                            f"Paper compilation attempt {_paper_attempt} for brainstorm "
-                            f"{self._current_topic_id} (previous attempt failed) - retrying..."
-                        )
-                        await api_client_manager.emit_and_wait_for_retry(
-                            {
-                                "provider": "unknown",
-                                "provider_label": "Autonomous paper compiler",
-                                "role_id": "autonomous_paper_compiler",
-                                "retry_attempt": _paper_attempt,
-                                "retry_after_seconds": 5,
-                                "reason": "paper_compilation_retry",
-                            },
-                            role_id="autonomous_paper_compiler",
-                            should_stop=self._stop_event.is_set,
-                        )
-
-                    paper_success = await self._paper_compilation_workflow()
-
-                    if paper_success or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
-                        break
-
-                if self._stop_event.is_set():
-                    break
-
-                if self._brainstorm_missing_during_paper:
-                    self._brainstorm_missing_during_paper = False
-                    continue
-
-                # Only check redundancy and log completion if paper was successful
-                if paper_success:
-                    self._brainstorm_paper_count += 1
-                    if self._last_completed_paper_id:
-                        self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                    
-                    await self._check_paper_redundancy()
-                    
-                    # Brainstorm multi-paper continuation loop (max 3 papers per brainstorm)
-                    while (self._brainstorm_paper_count < 3
-                           and not self._stop_event.is_set()):
-                        decision = await self._brainstorm_continuation_decision()
-                        if decision != "write_another_paper":
-                            break
-                        
-                        logger.info(f"Writing paper {self._brainstorm_paper_count + 1}/3 from brainstorm {self._current_topic_id}")
-                        self._current_paper_tracker = PaperModelTracker(
-                            user_prompt=self._user_research_prompt,
-                            paper_title=""
-                        )
-                        next_paper_success = False
-                        _next_attempt = 0
-                        while not self._stop_event.is_set():
-                            _next_attempt += 1
-                            if _next_attempt > 1:
-                                await api_client_manager.emit_and_wait_for_retry(
-                                    {
-                                        "provider": "unknown",
-                                        "provider_label": "Autonomous paper compiler",
-                                        "role_id": "autonomous_paper_compiler",
-                                        "retry_attempt": _next_attempt,
-                                        "retry_after_seconds": 5,
-                                        "reason": "paper_compilation_retry",
-                                    },
-                                    role_id="autonomous_paper_compiler",
-                                    should_stop=self._stop_event.is_set,
-                                )
-                            next_paper_success = await self._paper_compilation_workflow(
-                                skip_reference_selection=True
-                            )
-                            if next_paper_success or self._stop_event.is_set() or self._brainstorm_missing_during_paper:
-                                break
-                        
-                        if self._brainstorm_missing_during_paper:
-                            break
-
-                        if not next_paper_success or self._stop_event.is_set():
-                            break
-                        
-                        self._brainstorm_paper_count += 1
-                        if self._last_completed_paper_id:
-                            self._current_brainstorm_paper_ids.append(self._last_completed_paper_id)
-                        await self._check_paper_redundancy()
-                    
-                    if self._brainstorm_missing_during_paper:
-                        self._brainstorm_missing_during_paper = False
-                        continue
-
-                    if self._brainstorm_paper_count >= 3:
-                        logger.info("Brainstorm paper limit reached (3/3)")
-                        await self._broadcast("brainstorm_paper_limit_reached", {
-                            "topic_id": self._current_topic_id,
-                            "paper_count": self._brainstorm_paper_count
-                        })
-                    
-                    self._brainstorm_paper_count = 0
-                    self._current_brainstorm_paper_ids = []
-                    self._last_completed_paper_id = None
-                    
-                    if self._stop_event.is_set():
-                        break
-                    
-                    if await self._should_trigger_tier3():
-                        logger.info("Tier 3 trigger: Attempting final answer generation")
-                        completed = await self._tier3_final_answer_workflow()
-                        
-                        if completed:
-                            logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
-                            await self._broadcast("final_answer_complete", {
-                                "format": final_answer_memory.get_answer_format(),
-                                "status": final_answer_memory.get_state().status
-                            })
-                            break
-                        else:
-                            logger.info("Tier 3: More research needed, returning to topic selection")
-                    
-                    logger.info("Brainstorm cycle complete, returning to topic selection")
-
-              except FreeModelExhaustedError as e:
-                # All free models exhausted after retries - wait briefly and retry
-                logger.warning(f"Resumed research: all free models exhausted: {e}")
-                # The exhausted role is named only when the error carries it;
-                # otherwise the event stays at mode and role level.
-                exhausted_route = api_client_manager.route_identity_for_role(
-                    route_identity_from_error(e).get("role_id") or "autonomous_resumed",
-                    workflow_mode="autonomous",
-                    error=e,
-                    provider="openrouter",
-                )
-                exhausted_role = exhausted_route.get("role_id") or "autonomous_resumed"
-                await self._broadcast("free_models_exhausted", _merge_route_fields({
-                    "role_id": exhausted_role,
-                    "message": "All free models exhausted, waiting to retry",
-                }, exhausted_route))
-                await api_client_manager.emit_and_wait_for_retry(
-                    _merge_route_fields({
-                        "provider": "openrouter",
-                        "provider_label": "OpenRouter free models",
-                        "role_id": exhausted_role,
-                        "retry_after_seconds": 120,
-                        "reason": "free_models_exhausted",
-                    }, exhausted_route),
-                    role_id=exhausted_role,
-                    should_stop=self._stop_event.is_set,
-                    error=e,
-                )
-              except RetryableProviderError as e:
-                logger.warning(
-                    "Resumed Autonomous research paused for retryable provider failure: %s",
-                    e,
-                )
-                await self._save_workflow_state()
-                await api_client_manager.wait_for_retryable_provider_error(
-                    e,
-                    role_id=e.role_id or "autonomous_resumed",
-                    should_stop=self._stop_event.is_set,
-                )
+            await self._run_research_loop(None, fallback_role_id="autonomous_resumed")
 
         except ProviderRepairRequiredError as e:
             logger.error("Resumed Autonomous research stopped for provider repair: %s", e)
@@ -5939,6 +5768,24 @@ class AutonomousCoordinator:
         
         return None
     
+    def _reset_brainstorm_counters(self, *, acceptance_count: int) -> None:
+        """Start the per-brainstorm counters for the topic just selected.
+
+        Nothing may carry over from the previous topic: a leftover rejection
+        count made a new brainstorm look like a resume, which kept the previous
+        topic's completion-review checkpoint and skipped this topic's reviews.
+        A continued topic keeps its accepted submissions, and its reviews stay
+        on the same every-interval cadence.
+        """
+        interval = max(1, int(system_config.autonomous_completion_review_interval))
+        self._acceptance_count = acceptance_count
+        self._rejection_count = 0
+        self._cleanup_removals = 0
+        self._consecutive_rejections = 0
+        self._exhaustion_signals = 0
+        self._last_completion_review_at = (acceptance_count // interval) * interval
+        self._brainstorm_hard_limit_triggered = False
+
     async def _execute_topic_selection(
         self, 
         submission: TopicSelectionSubmission
@@ -5960,8 +5807,7 @@ class AutonomousCoordinator:
                 await research_metadata.register_brainstorm(metadata)
                 
                 self._current_topic_id = topic_id
-                self._acceptance_count = 0
-                self._consecutive_rejections = 0
+                self._reset_brainstorm_counters(acceptance_count=0)
                 
                 logger.info(f"Created new brainstorm: {topic_id}")
                 return topic_id
@@ -5991,8 +5837,7 @@ class AutonomousCoordinator:
                     return None
                 
                 self._current_topic_id = topic_id
-                self._acceptance_count = metadata.submission_count
-                self._consecutive_rejections = 0
+                self._reset_brainstorm_counters(acceptance_count=metadata.submission_count)
                 
                 logger.info(f"Continuing brainstorm: {topic_id}")
                 return topic_id

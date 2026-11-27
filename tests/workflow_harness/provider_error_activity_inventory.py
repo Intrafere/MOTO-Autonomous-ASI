@@ -286,12 +286,9 @@ ACTIVITY_POLICIES: tuple[ActivityPolicy, ...] = (
     ),
     _policy(_AUTONOMOUS, "AutonomousCoordinator._broadcast_stopped_once", "asyncio.to_thread", "auto_research_stopped", ATTRIBUTED, "Model-error stop record names the terminal event's effective model and provider plus its typed route identity."),
     _policy(_AUTONOMOUS, "AutonomousCoordinator._broadcast_stopped_once", "_broadcast", "auto_research_stopped", ATTRIBUTED, "The model-error stop broadcast merges the attributed stored record; lifecycle-only stops are not provider-error activity."),
-    *_policies(_AUTONOMOUS, "AutonomousCoordinator.start", _EMIT, _RETRY, 8, EXEMPT, "Paper compilation retry after a failed child workflow; child provider errors publish their own attributed activity."),
-    _policy(_AUTONOMOUS, "AutonomousCoordinator.start", "_broadcast", "free_models_exhausted", ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE),
-    _policy(_AUTONOMOUS, "AutonomousCoordinator.start", _EMIT, _RETRY, ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE, occurrence=9),
-    *_policies(_AUTONOMOUS, "AutonomousCoordinator._resume_research_loop_after_tier3", _EMIT, _RETRY, 2, EXEMPT, "Paper compilation retry after a failed child workflow; child provider errors publish their own attributed activity."),
-    _policy(_AUTONOMOUS, "AutonomousCoordinator._resume_research_loop_after_tier3", "_broadcast", "free_models_exhausted", ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE),
-    _policy(_AUTONOMOUS, "AutonomousCoordinator._resume_research_loop_after_tier3", _EMIT, _RETRY, ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE, occurrence=3),
+    *_policies(_AUTONOMOUS, "AutonomousCoordinator._run_research_loop", _EMIT, _RETRY, 8, EXEMPT, "Paper compilation retry after a failed child workflow; child provider errors publish their own attributed activity."),
+    _policy(_AUTONOMOUS, "AutonomousCoordinator._run_research_loop", "_broadcast", "free_models_exhausted", ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE),
+    _policy(_AUTONOMOUS, "AutonomousCoordinator._run_research_loop", _EMIT, _RETRY, ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE, occurrence=9),
     *(
         _policy(_AUTONOMOUS, scope, "_mark_terminal_stop", "provider_repair_required", EXEMPT, "Terminal-reason literal, not a publication; the stop forwards the child Aggregator fatal payload attributed at Coordinator._handle_provider_repair_required.")
         for scope in (
