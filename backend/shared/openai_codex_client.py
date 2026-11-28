@@ -29,6 +29,7 @@ from backend.shared.secret_store import (
     store_openai_codex_oauth_tokens,
 )
 from backend.shared.credential_locks import codex_credential_mutation
+from backend.shared.provider_http import build_provider_async_client
 from backend.shared.provider_recovery.runtime import assured_retry_wait
 
 logger = logging.getLogger(__name__)
@@ -222,8 +223,7 @@ class OpenAICodexClient:
         self._model_reasoning_cache: Dict[str, Dict[str, Any]] = {}
         self._model_catalog_lock = asyncio.Lock()
         self._websocket_disabled_reason: Optional[str] = None
-        self.client = httpx.AsyncClient(
-            timeout=None,
+        self.client = build_provider_async_client(
             limits=httpx.Limits(
                 max_keepalive_connections=20,
                 max_connections=50,

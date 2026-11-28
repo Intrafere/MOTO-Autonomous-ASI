@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from backend.shared.lean_proof_integrity import strip_lean_comments_and_strings
+from backend.shared.lean_statement import find_statement_end
 
 _NAME = r"(?:[A-Za-z_][A-Za-z0-9_'.!?]*|«[^»]+»)"
 _MODIFIERS = (
@@ -59,15 +60,29 @@ def _normalize(text: str) -> str:
 
 
 def _signature(stripped_block: str) -> str:
-    """Return the declaration header up to its top-level ``:=`` or first ``|`` arm."""
+    """Return the theorem's statement: its header up to the body or proof arms."""
     match = re.search(r"\b(?:theorem|lemma)\b", stripped_block)
     if not match:
         return ""
     text = stripped_block[match.start():]
+    end, _ = find_statement_end(text)
+    return _normalize(text[:end])
+
+
+def legacy_signature(block: LeanBlock) -> str:
+    """The signature earlier builds stored for ``block``.
+
+    Those builds ended a statement at any line starting with ``|``, cutting a
+    statement whose line begins with an absolute value. Used only to recognize
+    signatures saved in master proof state so they can be upgraded.
+    """
+    stripped = strip_lean_comments_and_strings(block.text)
+    match = re.search(r"\b(?:theorem|lemma)\b", stripped)
+    if not match:
+        return ""
+    text = stripped[match.start():]
     depth = 0
-    index = 0
-    while index < len(text):
-        char = text[index]
+    for index, char in enumerate(text):
         if char in "([{⟨":
             depth += 1
         elif char in ")]}⟩":
@@ -77,8 +92,18 @@ def _signature(stripped_block: str) -> str:
                 return _normalize(text[:index])
             if char == "\n" and text[index + 1:].lstrip(" \t").startswith("|"):
                 return _normalize(text[:index])
-        index += 1
     return _normalize(text)
+
+
+def upgraded_signature(saved: str, block: Optional[LeanBlock]) -> str:
+    """Return ``block``'s current signature when ``saved`` is its old (legacy) form.
+
+    Otherwise ``saved`` is returned unchanged, so a signature that never matched
+    the declaration keeps failing the statement check as before.
+    """
+    if block is not None and saved and saved == legacy_signature(block):
+        return block.signature
+    return saved
 
 
 def _build_block(lines: list[str], start_line: int) -> LeanBlock:
@@ -105,6 +130,27 @@ def _build_block(lines: list[str], start_line: int) -> LeanBlock:
         start_line=start_line,
         end_line=start_line + len(lines) - 1,
     )
+
+
+def _comment_depth_after(line: str, depth: int) -> int:
+    """Block-comment nesting depth after one line, scanning left to right.
+
+    A ``--`` starts a line comment only outside block comments, so a ``--`` inside
+    ``/- a--b -/`` does not hide the comment's closing ``-/``.
+    """
+    index = 0
+    while index < len(line):
+        if depth == 0 and line.startswith("--", index):
+            break
+        if line.startswith("/-", index):
+            depth += 1
+            index += 2
+        elif depth and line.startswith("-/", index):
+            depth -= 1
+            index += 2
+        else:
+            index += 1
+    return depth
 
 
 def parse_blocks(code: str) -> list[LeanBlock]:
@@ -141,9 +187,7 @@ def parse_blocks(code: str) -> list[LeanBlock]:
         if not current:
             current_start = index
         current.append(line)
-        without_line_comment = re.sub(r"--.*$", "", line) if comment_depth == 0 else line
-        comment_depth += without_line_comment.count("/-") - without_line_comment.count("-/")
-        comment_depth = max(0, comment_depth)
+        comment_depth = _comment_depth_after(line, comment_depth)
     flush()
     return blocks
 

@@ -22,6 +22,7 @@ from unittest import IsolatedAsyncioTestCase, mock
 import httpx
 
 import backend.shared.api_client_manager as api_manager_module
+import backend.shared.free_model_manager as free_model_manager_module
 from backend.shared.api_client_manager import (
     APIClientManager,
     ProviderCooldownError,
@@ -166,6 +167,12 @@ class ProviderErrorRouteIdentityTests(IsolatedAsyncioTestCase):
         enter(mock.patch.object(system_config, "agent_conversation_memory_enabled", False))
         enter(mock.patch.dict(OpenRouterClient._rate_limited_models, clear=True))
         enter(mock.patch.dict(OpenRouterClient._model_semaphores, clear=True))
+        # openrouter/free is a free-tier route, so its 402 marks the real
+        # account-exhaustion flag; keep that and the daily window per test.
+        enter(mock.patch.object(OpenRouterClient, "_free_tier_resets_at", None))
+        enter(mock.patch.object(
+            free_model_manager_module.free_model_manager, "_account_credits_exhausted", False
+        ))
         self.free_models = mock.Mock(
             looping_enabled=False,
             auto_selector_enabled=False,

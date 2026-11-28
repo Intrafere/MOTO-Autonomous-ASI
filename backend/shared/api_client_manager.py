@@ -14,6 +14,7 @@ import logging
 import re
 import time
 import uuid
+from collections import OrderedDict
 from typing import Dict, Any, Awaitable, List, Optional, Callable, Tuple
 
 import httpx
@@ -27,6 +28,11 @@ from backend.shared.openrouter_client import (
     FreeModelExhaustedError,
     OpenRouterInvalidResponseError,
     OpenRouterNoEndpointsError,
+    OpenRouterRateLimitedError,
+    OpenRouterUsageLimitError,
+    OPENROUTER_FREE_TIER_LABEL,
+    is_openrouter_free_model,
+    openrouter_free_tier_resets_at,
     sanitize_provider_error_text,
 )
 from backend.shared.openai_codex_client import (
@@ -95,11 +101,17 @@ from backend.shared.proof_search.assistant_models import AssistantTargetSnapshot
 from backend.shared.response_extraction import drop_unfinished_thinking, extract_response_text
 from backend.shared.token_calibration import normalize_model_key, token_calibration
 from backend.shared.token_tracker import token_tracker
-from backend.shared.master_proof_context import withdraw_expansion_offers
+from backend.shared.master_proof_context import (
+    ASSISTANT_MEMORY_END,
+    ASSISTANT_MEMORY_START,
+    RETRIEVAL_EVIDENCE_TOKENS,
+    inline_full_proofs,
+)
 from backend.shared.master_proof_expansion import (
     ExpansionCall,
-    offers_master_proof_expansion,
-    resolve_master_proof_expansions,
+    offers_proof_expansion,
+    resolve_proof_expansions,
+    retrieve_context_evidence,
 )
 from backend.shared.utils import count_tokens
 from backend.shared.workflow_start_guard import workflow_start_guard
@@ -411,6 +423,25 @@ def _is_provider_context_length_error(error: Exception) -> bool:
     return is_provider_context_length_error(error) or is_provider_context_length_error(Exception(detail))
 
 
+def _raise_if_caller_sheds_context(
+    error: Exception,
+    *,
+    context_shed_pending: bool,
+    provider: str,
+    model: str,
+) -> bool:
+    """Return whether ``error`` is a context rejection, raising it to a caller that can shed.
+
+    A caller that can still shrink its prompt gets the rejection back before any
+    local fallback is used; the fallback is kept for the caller's smallest prompt.
+    """
+    if not _is_provider_context_length_error(error):
+        return False
+    if context_shed_pending:
+        raise _typed_provider_context_error(error, provider=provider, model=model) from error
+    return True
+
+
 def _typed_provider_context_error(
     error: Exception,
     *,
@@ -550,7 +581,20 @@ class APIClientManager:
         0.0, 0.1, 0.2, 0.3, 0.4,
         0.5, 0.6, 0.7, 0.8, 0.9,
     )
-    ASSISTANT_MEMORY_MAX_CODE_CHARS = 1200
+    # Below this many tokens of room, moving Assistant memory to retrieval is not tried.
+    ASSISTANT_MEMORY_MIN_RETRIEVAL_TOKENS = 300
+    # Assistant memory is optional: it never fills the last part of a role's budget,
+    # since MOTO's token count can run below the provider's.
+    ASSISTANT_MEMORY_MARGIN_RATIO = 0.05
+    ASSISTANT_MEMORY_MIN_MARGIN_TOKENS = 1000
+    # Moving Assistant memory to retrieval never holds up a role call longer than this.
+    ASSISTANT_MEMORY_RETRIEVAL_TIMEOUT_SECONDS = 30.0
+    ASSISTANT_MEMORY_RETRIEVAL_CACHE_LIMIT = 32
+    # A retrieval that gave nothing (or timed out) is not tried again for this long.
+    ASSISTANT_MEMORY_RETRIEVAL_FAILURE_SECONDS = 300.0
+    # Share of a role's budget a tool conversation's first message leaves free for
+    # its later tool turns when proofs are shown in full there.
+    TOOL_CONVERSATION_HEADROOM_RATIO = 0.25
     ASSISTANT_MEMORY_MAX_TARGET_CHARS = 8000
     ASSISTANT_MEMORY_SUMMARY_CHARS = 1800
     ASSISTANT_MEMORY_SECTION_BOUNDARIES = (
@@ -644,6 +688,10 @@ class APIClientManager:
         # Top-level workflow owners may suppress proof-only Assistant memory for
         # a run without changing the user's persisted Session History setting.
         self._assistant_memory_suppression_owners: set[str] = set()
+        # Retrieved Assistant excerpts by pack, reused while that pack is current.
+        self._assistant_retrieval_cache: "OrderedDict[tuple[str, str], tuple[int, str]]" = OrderedDict()
+        self._assistant_retrieval_lock = asyncio.Lock()
+        self._assistant_retrieval_failures: "OrderedDict[tuple[str, str], float]" = OrderedDict()
 
         # User-visible source of calls made by run-scoped roles (manual proof
         # checks), so their provider activity can be routed to the owning feed.
@@ -1726,40 +1774,65 @@ class APIClientManager:
         task_id: str = "",
         configured_host_provider: Optional[str] = None,
     ):
-        """Wrap an API call with a non-canceling watchdog (default 25 minutes).
+        """Wrap an API call with a non-canceling watchdog (default every 25 minutes).
 
+        The alert repeats every ``timeout_seconds`` for as long as the call is
+        still running; the call itself is never cancelled or timed out. A
+        non-positive interval alerts once, since repeating it would spin.
         ``provider`` is the display text the alert has always carried;
         ``provider_id`` and the route keywords only supply route identity.
         """
+        call_token = uuid.uuid4().hex[:12]
+
         async def _watchdog():
-            await asyncio.sleep(timeout_seconds)
-            minutes = timeout_seconds // 60
-            logger.warning(
-                "API call for role '%s' using %s via %s has been running for %s+ minutes - possible hung connection",
-                redact_log_text(role_id, 120),
-                redact_log_text(model, 160),
-                redact_log_text(provider, 120),
-                minutes,
-            )
-            fields = self.route_identity_for_role(
-                role_id,
-                model=model,
-                provider=provider_id,
-                route_kind=route_kind,
-                task_id=task_id,
-                configured_host_provider=configured_host_provider,
-            )
-            await self._broadcast("hung_connection_alert", _merge_route_fields({
-                "role_id": role_id,
-                "model": model,
-                "provider": provider,
-                "provider_label": fields.get("provider_label", ""),
-                "elapsed_minutes": minutes,
-                "message": (
-                    "The model may still be thinking; you can keep waiting or lower reasoning effort "
-                    "in Settings if this repeats."
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            alert_index = 0
+            while True:
+                alert_index += 1
+                elapsed_seconds = timeout_seconds * alert_index
+                await asyncio.sleep(max(0.0, started + elapsed_seconds - loop.time()))
+                minutes = max(0, elapsed_seconds) // 60
+                logger.warning(
+                    "API call for role '%s' using %s via %s has been running for %s+ minutes - possible hung connection",
+                    redact_log_text(role_id, 120),
+                    redact_log_text(model, 160),
+                    redact_log_text(provider, 120),
+                    minutes,
                 )
-            }, fields))
+                try:
+                    fields = self.route_identity_for_role(
+                        role_id,
+                        model=model,
+                        provider=provider_id,
+                        route_kind=route_kind,
+                        task_id=task_id,
+                        configured_host_provider=configured_host_provider,
+                    )
+                    # Each repeat carries its own event identity so feeds show it as a new row.
+                    await self._broadcast("hung_connection_alert", _merge_route_fields({
+                        "role_id": role_id,
+                        "model": model,
+                        "provider": provider,
+                        "provider_label": fields.get("provider_label", ""),
+                        "elapsed_minutes": minutes,
+                        "alert_index": alert_index,
+                        "event_id": f"hung_connection_alert:{call_token}:{alert_index}",
+                        "message": (
+                            f"This call has been running for {minutes}+ minutes. "
+                            "The model may still be thinking; you can keep waiting or lower reasoning effort "
+                            "in Settings if this repeats."
+                        )
+                    }, fields))
+                except Exception as exc:
+                    # One failed alert must not silence the later repeats for this call.
+                    logger.warning(
+                        "Hung-connection alert for role '%s' could not be published: %s",
+                        redact_log_text(role_id, 120),
+                        type(exc).__name__,
+                    )
+                if timeout_seconds <= 0:
+                    return
 
         watchdog_task = asyncio.create_task(_watchdog())
         try:
@@ -2538,10 +2611,15 @@ class APIClientManager:
     ) -> tuple[List[Dict[str, Any]], str]:
         """Append non-blocking Assistant memory to eligible non-validator calls.
 
-        Assistant memory is optional and last-drop. Validators, critique roles,
-        multi-turn tool-call protocol conversations, and retry conversations are
-        intentionally left untouched. Initial single-user messages may still
-        receive memory before tools are offered to the model.
+        Assistant memory is optional context and the first context to give way.
+        Its supports are shown as outlines (never cut off) when they fit. If not,
+        their Lean code is moved to retrieval and only the most relevant excerpts
+        are kept beside a listing of the supports; then the listing alone is
+        tried; then the block is left out. Hidden code stays offered for
+        expansion. Validators, critique roles, multi-turn tool-call protocol
+        conversations, and retry conversations are intentionally left untouched.
+        Initial single-user messages may still receive memory before tools are
+        offered to the model.
         """
         if (
             not system_config.agent_conversation_memory_enabled
@@ -2570,30 +2648,64 @@ class APIClientManager:
         )
         target_hash = assistant_proof_search_coordinator.submit_target(snapshot)
         pack = assistant_proof_search_coordinator.get_latest_pack(target_hash)
+        hydrate_pack_code = getattr(assistant_proof_search_coordinator, "hydrate_pack_code", None)
+        if hydrate_pack_code is not None:
+            pack = await hydrate_pack_code(pack)
         if not pack or not pack.results:
             return messages, ""
 
-        assistant_context = pack.to_memory_prompt_context(
-            max_code_chars_per_result=self.ASSISTANT_MEMORY_MAX_CODE_CHARS,
+        augmented_prompt = await self._fit_assistant_memory(
+            prompt, pack, role_config=role_config, max_tokens=max_tokens, role_id=role_id
         )
-        augmented_prompt = self._append_assistant_memory_block(prompt, assistant_context)
-        if not self._prompt_fits_role_budget(
-            augmented_prompt,
-            role_config=role_config,
-            explicit_max_tokens=max_tokens,
-            role_id=role_id,
-        ):
-            metadata_only_context = pack.to_memory_prompt_context(max_code_chars_per_result=0)
-            augmented_prompt = self._append_assistant_memory_block(prompt, metadata_only_context)
-            if not self._prompt_fits_role_budget(
-                augmented_prompt,
-                role_config=role_config,
-                explicit_max_tokens=max_tokens,
-                role_id=role_id,
-            ):
-                return messages, ""
-
+        if augmented_prompt is None:
+            return messages, ""
         return [{**messages[0], "content": augmented_prompt}], target_hash
+
+    async def _fit_assistant_memory(
+        self,
+        prompt: str,
+        pack: Any,
+        *,
+        role_config: ModelConfig,
+        max_tokens: Optional[int],
+        role_id: str,
+    ) -> Optional[str]:
+        """Return the prompt with the largest Assistant memory form that fits, or None."""
+        full_budget = self._role_input_budget(role_config, max_tokens, role_id)
+        if full_budget is None:
+            return None
+        budget = full_budget - max(
+            self.ASSISTANT_MEMORY_MIN_MARGIN_TOKENS,
+            int(full_budget * self.ASSISTANT_MEMORY_MARGIN_RATIO),
+        )
+
+        async def tokens(text: str) -> int:
+            # Counting large prompts is CPU work; keep it off the event loop.
+            return await asyncio.to_thread(count_tokens, text)
+
+        outlined = self._append_assistant_memory_block(
+            prompt, await asyncio.to_thread(pack.to_memory_prompt_context)
+        )
+        if await tokens(outlined) <= budget:
+            return outlined
+        listing = self._append_assistant_memory_block(
+            prompt, pack.to_memory_prompt_context(listing_only=True)
+        )
+        listing_tokens = await tokens(listing)
+        room = min(RETRIEVAL_EVIDENCE_TOKENS, budget - listing_tokens - 200)
+        source_text = pack.retrieval_source_text()
+        if room >= self.ASSISTANT_MEMORY_MIN_RETRIEVAL_TOKENS and source_text:
+            evidence = await self._assistant_memory_evidence(pack, source_text, room, tokens)
+            if evidence.strip():
+                retrieved = self._append_assistant_memory_block(
+                    prompt,
+                    pack.to_memory_prompt_context(listing_only=True, retrieved_excerpts=evidence),
+                )
+                if await tokens(retrieved) <= budget:
+                    return retrieved
+        if listing_tokens <= budget:
+            return listing
+        return None
 
     async def prewarm_assistant_memory_context(
         self,
@@ -2690,17 +2802,96 @@ class APIClientManager:
         run_id = await self._assistant_run_id_for_workflow(workflow_mode)
         return {"cache_scope": f"{role_id}\n{run_id}"}
 
+    async def _assistant_memory_evidence(
+        self,
+        pack: Any,
+        source_text: str,
+        room: int,
+        tokens: Callable[[str], Awaitable[int]],
+    ) -> str:
+        """Return retrieved excerpts of a pack's Lean code that fit ``room`` tokens.
+
+        Excerpts are reused for the same pack, retrievals run one at a time (so
+        parallel calls cannot crowd the shared index), and a slow retrieval gives
+        way to the listing instead of holding up the role call.
+        """
+        key = (str(pack.target_hash or ""), str(pack.created_at or ""))
+        failed_at = self._assistant_retrieval_failures.get(key)
+        if failed_at is not None and time.monotonic() - failed_at < self.ASSISTANT_MEMORY_RETRIEVAL_FAILURE_SECONDS:
+            return ""
+
+        async def retrieve() -> str:
+            async with self._assistant_retrieval_lock:
+                cached = self._assistant_retrieval_cache.get(key)
+                if cached is not None:
+                    cached_room, cached_evidence = cached
+                    if cached_room <= room or await tokens(cached_evidence) <= room:
+                        self._assistant_retrieval_cache.move_to_end(key)
+                        return cached_evidence
+                failed = self._assistant_retrieval_failures.get(key)
+                if failed is not None and time.monotonic() - failed < self.ASSISTANT_MEMORY_RETRIEVAL_FAILURE_SECONDS:
+                    return ""
+                query = (pack.query_summary or "").strip() or " ".join(
+                    support.theorem_statement for support in pack.results[:7]
+                )
+                evidence = await retrieve_context_evidence("assistant", source_text, room, query[:2000])
+                if evidence.strip():
+                    self._assistant_retrieval_cache[key] = (room, evidence)
+                    self._assistant_retrieval_cache.move_to_end(key)
+                    while len(self._assistant_retrieval_cache) > self.ASSISTANT_MEMORY_RETRIEVAL_CACHE_LIMIT:
+                        self._assistant_retrieval_cache.popitem(last=False)
+                else:
+                    self._note_assistant_retrieval_failure(key)
+                return evidence
+
+        try:
+            # The wait for other retrievals counts toward the limit too.
+            return await asyncio.wait_for(
+                retrieve(), timeout=self.ASSISTANT_MEMORY_RETRIEVAL_TIMEOUT_SECONDS
+            )
+        except asyncio.TimeoutError:
+            self._note_assistant_retrieval_failure(key)
+            logger.info("Assistant memory retrieval took too long; its listing is used instead")
+            return ""
+
+    def _note_assistant_retrieval_failure(self, key: tuple[str, str]) -> None:
+        self._assistant_retrieval_failures[key] = time.monotonic()
+        self._assistant_retrieval_failures.move_to_end(key)
+        while len(self._assistant_retrieval_failures) > self.ASSISTANT_MEMORY_RETRIEVAL_CACHE_LIMIT:
+            self._assistant_retrieval_failures.popitem(last=False)
+
     @staticmethod
     def _append_assistant_memory_block(prompt: str, assistant_context: str) -> str:
         return (
             f"{prompt}\n\n---\n\n"
-            "OPTIONAL ASSISTANT MEMORY CONTEXT:\n"
+            f"{ASSISTANT_MEMORY_START}\n"
             f"{assistant_context}\n\n"
             "Use the Assistant memory only when it is relevant. It is supporting context, "
             "not validator feedback, not a requirement to cite, and not a replacement for the user prompt. "
             "These proof supports cannot redirect or mathematically reinterpret the user objective, "
-            "and they do not require mathematics or formal proof."
+            f"{ASSISTANT_MEMORY_END}"
         )
+
+    def _role_input_budget(
+        self,
+        role_config: ModelConfig,
+        explicit_max_tokens: Optional[int],
+        role_id: str,
+    ) -> Optional[int]:
+        try:
+            effective_max_tokens = self._effective_max_tokens(
+                explicit_max_tokens,
+                role_config.max_output_tokens,
+                role_id,
+            )
+            return int(
+                rag_config.get_available_input_tokens(
+                    role_config.context_window,
+                    effective_max_tokens,
+                )
+            )
+        except Exception:
+            return None
 
     def _prompt_fits_role_budget(
         self,
@@ -2710,17 +2901,8 @@ class APIClientManager:
         explicit_max_tokens: Optional[int],
         role_id: str,
     ) -> bool:
-        try:
-            effective_max_tokens = self._effective_max_tokens(
-                explicit_max_tokens,
-                role_config.max_output_tokens,
-                role_id,
-            )
-            max_input_tokens = rag_config.get_available_input_tokens(
-                role_config.context_window,
-                effective_max_tokens,
-            )
-        except Exception:
+        max_input_tokens = self._role_input_budget(role_config, explicit_max_tokens, role_id)
+        if max_input_tokens is None:
             return False
         return count_tokens(prompt) <= max_input_tokens
     
@@ -2804,15 +2986,17 @@ class APIClientManager:
 
         supercharge_enabled = bool(getattr(role_config, "supercharge_enabled", False)) and not disable_supercharge
         uses_tools = bool(tools) or tool_choice is not None
-        if uses_tools and offers_master_proof_expansion(messages):
-            # Tool-call conversations keep their exact turns, so an expansion request
-            # could not be served. Do not offer one.
-            messages = [
-                {**message, "content": withdraw_expansion_offers(message["content"])}
-                if isinstance(message.get("content"), str)
-                else message
-                for message in messages
-            ]
+        # A conversation that already holds tool turns keeps its exact turns too,
+        # even on a final turn sent without tools.
+        tool_conversation = uses_tools or any(
+            message.get("role") == "tool" or message.get("tool_calls") for message in messages
+        )
+        if tool_conversation and offers_proof_expansion(messages):
+            # An expansion request could not be served here, so offered proofs are
+            # shown in full where they fit and every offer is closed.
+            messages = await self._inline_offered_proofs(
+                messages, role_config=role_config, max_tokens=max_tokens, role_id=role_id
+            )
 
         async def generate_once(call_messages: List[Dict[str, Any]]) -> Dict[str, Any]:
             return await self._generate_completion_once(
@@ -2830,7 +3014,7 @@ class APIClientManager:
 
         async def generate_answer(call_messages: List[Dict[str, Any]]) -> Dict[str, Any]:
             # Tool-call conversations need exact assistant/tool turn pairing, so keep them single-shot.
-            if not supercharge_enabled or uses_tools:
+            if not supercharge_enabled or tool_conversation:
                 return await generate_once(call_messages)
             return await self._generate_supercharged_completion(
                 task_id=task_id,
@@ -2844,10 +3028,10 @@ class APIClientManager:
             )
 
         response = await generate_answer(messages)
-        # A model shown a master proof's solved template may ask to view its hidden Lean
-        # code. Tool-call conversations keep their exact turns and are left alone.
-        if not uses_tools and offers_master_proof_expansion(messages):
-            response = await resolve_master_proof_expansions(
+        # A model shown a proof outline may ask to view its hidden Lean code.
+        # Tool-call conversations keep their exact turns and are left alone.
+        if not tool_conversation and offers_proof_expansion(messages):
+            response = await resolve_proof_expansions(
                 ExpansionCall(
                     task_id=task_id,
                     role_id=role_id,
@@ -2863,7 +3047,7 @@ class APIClientManager:
                     ),
                     response_text=self._response_text,
                     broadcast=self._broadcast,
-                    route_fields=self._master_proof_expansion_route_fields(
+                    route_fields=self._proof_expansion_route_fields(
                         role_id, model=model, task_id=task_id
                     ),
                 ),
@@ -2877,10 +3061,41 @@ class APIClientManager:
             )
         return response
 
-    def _master_proof_expansion_route_fields(
+    async def _inline_offered_proofs(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        role_config: ModelConfig,
+        max_tokens: Optional[int],
+        role_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Show offered proofs in full for a call that cannot expand them.
+
+        Each message is fitted on its own against the role budget less a share
+        kept free for later tool turns, so a message shows the same proofs the
+        same way on every turn it is sent.
+        """
+        updated = list(messages)
+        budget = self._role_input_budget(role_config, max_tokens, role_id)
+        limit = int(budget * (1 - self.TOOL_CONVERSATION_HEADROOM_RATIO)) if budget else 0
+
+        def fits(candidate: str) -> bool:
+            return limit > 0 and count_tokens(candidate) <= limit
+
+        for index, message in enumerate(updated):
+            content = message.get("content")
+            if not isinstance(content, str) or "[end of proof pf_" not in content:
+                continue
+
+            # Counting large prompts is CPU work; keep it off the event loop.
+            inlined = await asyncio.to_thread(inline_full_proofs, content, fits)
+            updated[index] = {**message, "content": inlined}
+        return updated
+
+    def _proof_expansion_route_fields(
         self, role_id: str, *, model: str, task_id: str
     ) -> Dict[str, str]:
-        """Route identity for master proof expansion activity; empty when unknown."""
+        """Route identity for proof expansion activity; empty when unknown."""
         try:
             fields = dict(self.route_identity_for_role(role_id, model=model, task_id=task_id))
         except Exception:
@@ -3126,6 +3341,10 @@ class APIClientManager:
         strict_boost = kwargs.pop("_moto_strict_boost", False)
         reasoning_effort_override = kwargs.pop("_moto_reasoning_effort_override", None)
         workflow_mode_hint = kwargs.pop("_moto_assistant_workflow_mode", None)
+        # True while the caller can still shrink this prompt (drop its oldest
+        # feedback or an optional block): a context rejection then goes back to
+        # the caller, and the local fallback is kept for its smallest prompt.
+        context_shed_pending = bool(kwargs.pop("_moto_context_shed_pending", False))
         requested_model = model
         async with self._state_lock:
             initial_role_config = self._role_model_configs.get(role_id)
@@ -3643,7 +3862,7 @@ class APIClientManager:
                 openrouter_provider = role_config.openrouter_provider
                 
                 # Account-wide free credit exhaustion pre-check
-                is_free = ":free" in openrouter_model.lower()
+                is_free = is_openrouter_free_model(openrouter_model)
                 if is_free and free_model_manager.is_account_exhausted():
                     if role_config.lm_studio_fallback_id:
                         logger.warning(
@@ -3676,10 +3895,20 @@ class APIClientManager:
                         )
                 
                 provider_info = f" via {openrouter_provider}" if openrouter_provider else ""
-                
+                # The daily free-tier window blocks every free route until its
+                # reset, so no request is sent while it is active.
+                free_tier_resets_at = (
+                    openrouter_free_tier_resets_at() if is_free else None
+                )
+
                 start_time = time.time()
-                
+
                 try:
+                    if free_tier_resets_at is not None:
+                        raise OpenRouterUsageLimitError(
+                            model=openrouter_model,
+                            resets_at=free_tier_resets_at,
+                        )
                     logger.debug(f"Role {role_id} using OpenRouter: {openrouter_model}{provider_info}")
                     result = await self._with_hung_connection_watchdog(
                         self._openrouter_client.generate_completion(
@@ -3779,9 +4008,42 @@ class APIClientManager:
                     # Track model usage for Tier 3
                     await self._track_model_usage(openrouter_model)
                     self._clear_retryable_provider_backoff("openrouter", role_id, openrouter_model)
-                    
+                    if is_free:
+                        await self._confirm_openrouter_free_tier_resumed(
+                            role_id=role_id,
+                            model=openrouter_model,
+                            task_id=task_id,
+                        )
+
                     return result
-                
+
+                except OpenRouterUsageLimitError as e:
+                    # Account-wide daily free-model limit: one provider cooldown
+                    # until the reported reset; rotation would hit the same limit.
+                    if free_tier_resets_at is None and self._autonomous_logger_callback:
+                        full_prompt = self._prompt_for_logging(messages)
+                        await self._autonomous_logger_callback(
+                            task_id=task_id,
+                            role_id=role_id,
+                            model=openrouter_model,
+                            provider="openrouter",
+                            prompt=full_prompt,
+                            response="",
+                            tokens_used=None,
+                            duration_ms=(time.time() - start_time) * 1000,
+                            success=False,
+                            error=f"Usage Limit: {str(e)}",
+                            phase=self._current_autonomous_phase
+                        )
+                    model = await self._route_openrouter_free_tier_limit(
+                        e,
+                        role_id=role_id,
+                        model=openrouter_model,
+                        fallback_model=role_config.lm_studio_fallback_id or "",
+                        task_id=task_id,
+                        configured_host_provider=openrouter_provider or "",
+                    )
+
                 except RateLimitError as e:
                     # Rate limit error - attempt free model rotation chain before fallback
                     duration_ms = (time.time() - start_time) * 1000
@@ -3841,7 +4103,23 @@ class APIClientManager:
                     if rotated_result is not None:
                         free_model_manager.clear_failed_models()  # Success - clear failures
                         return rotated_result
-                    
+
+                    rotation_free_tier_resets_at = openrouter_free_tier_resets_at()
+                    if rotation_free_tier_resets_at is not None:
+                        # A rotated route hit the daily free-tier limit: raises the
+                        # typed cooldown without a fallback, else uses the fallback.
+                        await self._route_openrouter_free_tier_limit(
+                            OpenRouterUsageLimitError(
+                                model=openrouter_model,
+                                resets_at=rotation_free_tier_resets_at,
+                            ),
+                            role_id=role_id,
+                            model=openrouter_model,
+                            fallback_model=role_config.lm_studio_fallback_id or "",
+                            task_id=task_id,
+                            configured_host_provider=openrouter_provider or "",
+                        )
+
                     # Rotation chain exhausted — try local fallback
                     if not role_config.lm_studio_fallback_id:
                         rotation_ran = (
@@ -4084,6 +4362,12 @@ class APIClientManager:
                             phase=self._current_autonomous_phase
                         )
                     
+                    _raise_if_caller_sheds_context(
+                        e,
+                        context_shed_pending=context_shed_pending,
+                        provider="openrouter",
+                        model=openrouter_model,
+                    )
                     # For non-credit errors, only fall back if fallback is configured
                     if role_config.lm_studio_fallback_id:
                         logger.error(
@@ -4381,11 +4665,18 @@ class APIClientManager:
                     )
                 if is_retryable_model_output_error(e):
                     raise
+                context_rejected = _raise_if_caller_sheds_context(
+                    e,
+                    context_shed_pending=context_shed_pending,
+                    provider=subscription_provider,
+                    model=subscription_model,
+                )
                 if role_config.lm_studio_fallback_id:
-                    # A rejected request setting belongs to this request shape, not to the
-                    # credential or account, and resetting fallbacks cannot fix it, so only
-                    # this call uses the fallback and later calls try the provider again.
-                    call_only = isinstance(e, SubscriptionParameterRejectedError)
+                    # A rejected request setting or an oversized prompt belongs to this
+                    # request, not to the credential or account, and resetting fallbacks
+                    # cannot fix it, so only this call uses the fallback and later calls
+                    # try the provider again.
+                    call_only = context_rejected or isinstance(e, SubscriptionParameterRejectedError)
                     if not call_only and not is_transient_model_call_error(e):
                         async with self._state_lock:
                             self._role_fallback_state[role_id] = "lm_studio"
@@ -4450,8 +4741,14 @@ class APIClientManager:
                     )
                 if is_retryable_model_output_error(e):
                     raise
+                context_rejected = _raise_if_caller_sheds_context(
+                    e,
+                    context_shed_pending=context_shed_pending,
+                    provider=subscription_provider,
+                    model=subscription_model,
+                )
                 if role_config.lm_studio_fallback_id:
-                    if (
+                    if not context_rejected and (
                         subscription_settings.generic_error_fallback == "permanent"
                         or not is_transient_model_call_error(e)
                     ):
@@ -4719,6 +5016,12 @@ class APIClientManager:
                         )
                     if is_retryable_model_output_error(e):
                         raise
+                    context_rejected = _raise_if_caller_sheds_context(
+                        e,
+                        context_shed_pending=context_shed_pending,
+                        provider="openai_codex_oauth",
+                        model=codex_model,
+                    )
                     if isinstance(e, OpenAICodexUntimedUsageLimitError):
                         if role_config.lm_studio_fallback_id:
                             async with self._state_lock:
@@ -4752,7 +5055,8 @@ class APIClientManager:
                             raise repair_error from e
                     elif role_config.lm_studio_fallback_id:
                         if not (
-                            is_transient_model_call_error(e)
+                            context_rejected
+                            or is_transient_model_call_error(e)
                             or _is_retryable_codex_completion_error(e)
                         ):
                             async with self._state_lock:
@@ -4817,9 +5121,16 @@ class APIClientManager:
                         )
                     if is_retryable_model_output_error(e):
                         raise
+                    context_rejected = _raise_if_caller_sheds_context(
+                        e,
+                        context_shed_pending=context_shed_pending,
+                        provider="openai_codex_oauth",
+                        model=codex_model,
+                    )
                     if role_config.lm_studio_fallback_id:
-                        async with self._state_lock:
-                            self._role_fallback_state[role_id] = "lm_studio"
+                        if not context_rejected:
+                            async with self._state_lock:
+                                self._role_fallback_state[role_id] = "lm_studio"
                         logger.warning(
                             "OpenAI Codex error for role '%s': %s; falling back to LM Studio model %s",
                             role_id,
@@ -5074,8 +5385,14 @@ class APIClientManager:
                     )
                 if is_retryable_model_output_error(e):
                     raise
+                context_rejected = _raise_if_caller_sheds_context(
+                    e,
+                    context_shed_pending=context_shed_pending,
+                    provider="xai_grok_oauth",
+                    model=xai_model,
+                )
                 if role_config.lm_studio_fallback_id:
-                    if not is_transient_model_call_error(e):
+                    if not (context_rejected or is_transient_model_call_error(e)):
                         async with self._state_lock:
                             self._role_fallback_state[role_id] = "lm_studio"
                     logger.warning(
@@ -5162,8 +5479,14 @@ class APIClientManager:
                     )
                 if is_retryable_model_output_error(e):
                     raise
+                context_rejected = _raise_if_caller_sheds_context(
+                    e,
+                    context_shed_pending=context_shed_pending,
+                    provider="xai_grok_oauth",
+                    model=xai_model,
+                )
                 if role_config.lm_studio_fallback_id:
-                    if not is_transient_model_call_error(e):
+                    if not (context_rejected or is_transient_model_call_error(e)):
                         async with self._state_lock:
                             self._role_fallback_state[role_id] = "lm_studio"
                     logger.warning(
@@ -5529,6 +5852,95 @@ class APIClientManager:
                 ),
             ) from e
 
+    async def _route_openrouter_free_tier_limit(
+        self,
+        error: OpenRouterUsageLimitError,
+        *,
+        role_id: str,
+        model: str,
+        fallback_model: str,
+        task_id: str = "",
+        configured_host_provider: str = "",
+    ) -> str:
+        """Enter the OpenRouter free-tier cooldown; return the local fallback or raise.
+
+        Without a fallback the typed ``ProviderCooldownError`` reaches the owning
+        workflow loop, which waits stop-aware until the reported reset.
+        """
+        cooldown_payload = self._mark_provider_cooldown(
+            error,
+            role_id=role_id,
+            model=model,
+            task_id=task_id,
+        )
+        if fallback_model:
+            await self._broadcast_provider_usage_limit(
+                cooldown_payload,
+                fallback_model=fallback_model,
+            )
+            logger.warning(
+                "OpenRouter daily free-model limit active for role '%s'; using local "
+                "fallback model %s until reset",
+                role_id,
+                fallback_model,
+            )
+            return fallback_model
+        await self._broadcast_provider_usage_limit(cooldown_payload)
+        raise ProviderCooldownError(
+            provider=error.provider,
+            provider_label=error.provider_label,
+            role_id=role_id,
+            model=model,
+            resets_at=cooldown_payload.get("cooldown_until") or error.resets_at,
+            resets_in_seconds=(
+                cooldown_payload.get("resets_in_seconds") or error.resets_in_seconds
+            ),
+            message=str(cooldown_payload.get("message") or str(error)),
+            route_kind="primary",
+            task_id=task_id,
+            configured_provider="openrouter",
+            configured_model=model,
+            configured_host_provider=configured_host_provider,
+        ) from error
+
+    async def _confirm_openrouter_free_tier_resumed(
+        self,
+        *,
+        role_id: str,
+        model: str,
+        task_id: str = "",
+    ) -> None:
+        """Record one resume activity after a free-tier call succeeds post-cooldown."""
+        self.get_provider_cooldown("openrouter")  # moves an elapsed window to recent
+        recent_cooldown = self._provider_recent_expired_cooldowns.get("openrouter")
+        if recent_cooldown is not None:
+            self._provider_resume_pending.setdefault(
+                ("openrouter", role_id, model),
+                {
+                    **recent_cooldown,
+                    "provider": "openrouter",
+                    "provider_label": OPENROUTER_FREE_TIER_LABEL,
+                    "role_id": role_id,
+                    "model": model,
+                    "workflow_mode": _retry_workflow_mode(role_id),
+                },
+            )
+        await self._confirm_provider_usage_limit_resumed(
+            provider="openrouter",
+            provider_label=OPENROUTER_FREE_TIER_LABEL,
+            role_id=role_id,
+            model=model,
+            task_id=task_id,
+        )
+
+    def _clear_openrouter_free_tier_cooldown(self) -> None:
+        """Forget the OpenRouter free-tier cooldown and its per-role notices."""
+        self._oauth_provider_cooldowns.pop("openrouter", None)
+        self._provider_recent_expired_cooldowns.pop("openrouter", None)
+        self._oauth_cooldown_notified = {
+            key for key in self._oauth_cooldown_notified if not key.startswith("openrouter:")
+        }
+
     async def _try_free_model_rotation(
         self,
         task_id: str,
@@ -5553,7 +5965,7 @@ class APIClientManager:
         If no route succeeds and the role has no local fallback, the last
         transient failure is raised as a route-identified retryable error.
         """
-        if not self._openrouter_client:
+        if not self._openrouter_client or openrouter_free_tier_resets_at() is not None:
             return None
         # (route-identified retryable error, the provider failure that caused it)
         last_transient_failure: Optional[tuple[Exception, BaseException]] = None
@@ -5636,7 +6048,21 @@ class APIClientManager:
                     if free_model_manager.is_account_exhausted():
                         free_model_manager.clear_account_exhaustion()
                     self._clear_retryable_provider_backoff("openrouter", role_id, alt_model)
+                    await self._confirm_openrouter_free_tier_resumed(
+                        role_id=role_id,
+                        model=alt_model,
+                        task_id=task_id,
+                    )
                     return result
+                except OpenRouterUsageLimitError as inner_e:
+                    # The daily limit is account-wide; every other free model
+                    # would fail the same way.
+                    logger.warning(
+                        "Rotated model %s hit the daily free-model limit; ending free model rotation: %s",
+                        alt_model,
+                        inner_e,
+                    )
+                    break
                 except RateLimitError:
                     free_model_manager.mark_model_failed(alt_model)
                     logger.warning(f"Rotated model {alt_model} also rate-limited, trying next")
@@ -5686,7 +6112,7 @@ class APIClientManager:
                         alt_model,
                         inner_e,
                     )
-                except (OpenRouterInvalidResponseError, ValueError) as inner_e:
+                except (OpenRouterInvalidResponseError, OpenRouterRateLimitedError, ValueError) as inner_e:
                     free_model_manager.mark_model_failed(alt_model)
                     logger.warning(
                         "Rotated model %s failed provider call, trying next: %s",
@@ -5694,8 +6120,12 @@ class APIClientManager:
                         inner_e,
                     )
 
-        # Step 2: Auto-Selector Backup — try openrouter/free
-        if free_model_manager.auto_selector_enabled:
+        # Step 2: Auto-Selector Backup — try openrouter/free (it shares the
+        # daily free-tier limit, so it is skipped while that window is active)
+        if (
+            free_model_manager.auto_selector_enabled
+            and openrouter_free_tier_resets_at() is None
+        ):
             auto_model = free_model_manager.AUTO_SELECTOR_MODEL
             logger.info(f"Trying auto-selector '{auto_model}' for role {role_id}")
             await self._broadcast("free_model_auto_selector_used", _merge_route_fields({
@@ -5763,6 +6193,11 @@ class APIClientManager:
                 if free_model_manager.is_account_exhausted():
                     free_model_manager.clear_account_exhaustion()
                 self._clear_retryable_provider_backoff("openrouter", role_id, auto_model)
+                await self._confirm_openrouter_free_tier_resumed(
+                    role_id=role_id,
+                    model=auto_model,
+                    task_id=task_id,
+                )
                 return result
             except ProviderContextLengthError as inner_e:
                 raise inner_e.with_route_context(
@@ -5791,6 +6226,30 @@ class APIClientManager:
                 )
             except (RateLimitError, CreditExhaustionError) as inner_e:
                 logger.warning(f"Auto-selector '{auto_model}' also failed: {inner_e}")
+            except (OpenRouterRateLimitedError, ValueError) as inner_e:
+                # No endpoint, invalid response or other typed provider failure:
+                # never escape the caller's RateLimitError handler untyped.
+                if is_transient_model_call_error(inner_e):
+                    last_transient_failure = (
+                        self._as_retryable_provider_error(
+                            provider="openrouter",
+                            provider_label="OpenRouter",
+                            role_id=role_id,
+                            model=auto_model,
+                            error=inner_e,
+                            route_kind="auto_selector",
+                            task_id=task_id,
+                            configured_provider=configured_provider,
+                            configured_model=configured_model,
+                            configured_host_provider="",
+                        ),
+                        inner_e,
+                    )
+                logger.warning(
+                    "Auto-selector '%s' failed provider call: %s",
+                    auto_model,
+                    inner_e,
+                )
 
         # With a local fallback the caller uses it; otherwise the last
         # transient route failure is retried by the workflow under its own route.
@@ -5863,6 +6322,7 @@ class APIClientManager:
         """
         reset_roles = {}
         async with self._state_lock:
+            self._clear_openrouter_free_tier_cooldown()
             for role_id, config in self._role_model_configs.items():
                 if config.provider == "openrouter" and self._role_fallback_state.get(role_id) == "lm_studio":
                     self._role_fallback_state[role_id] = "openrouter"

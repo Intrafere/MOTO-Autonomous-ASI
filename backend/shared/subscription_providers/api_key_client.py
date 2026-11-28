@@ -22,6 +22,7 @@ import httpx
 from backend.shared.chat_completion_stream import ChatCompletionStreamAccumulator, iter_sse_data
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.openrouter_client import sanitize_provider_error_text
+from backend.shared.provider_http import build_provider_async_client
 from backend.shared.provider_recovery.runtime import assured_retry_wait
 from backend.shared.secret_store import (
     SecretStoreError,
@@ -81,8 +82,7 @@ class SubscriptionApiKeyClient:
         self._messages_wire_instance: Any = None
         # model -> Chat Completions base URL that accepted it after the default refused.
         self._chat_base_urls: Dict[str, str] = {}
-        self.client = httpx.AsyncClient(
-            timeout=None,
+        self.client = build_provider_async_client(
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=50, keepalive_expiry=30.0),
         )
 

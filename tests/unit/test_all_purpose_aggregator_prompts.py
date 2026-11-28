@@ -1,6 +1,8 @@
 import pytest
 from unittest.mock import AsyncMock
 
+from backend.aggregator.core.context_allocator import ContextAllocationError
+
 from backend.aggregator.agents import submitter as submitter_module
 from backend.aggregator.agents.submitter import SubmitterAgent, _requires_lean_retry_schema
 from backend.shared.brainstorm_proof_gate import (
@@ -514,6 +516,121 @@ async def test_rejected_proof_gate_cannot_emit_ordinary_submission(monkeypatch) 
     assert submission is None
     proof_gate.assert_awaited_once()
     agent.local_memory.add_rejection.assert_awaited_once()
+    assert agent.state.consecutive_rejections == 1
+
+
+def _feedback_entries(count: int) -> tuple[dict, ...]:
+    return tuple(
+        {"validator_summary": f"reason-{index}", "submission_preview": f"body-{index}"}
+        for index in range(count)
+    )
+
+
+@pytest.mark.asyncio
+async def test_provider_context_rejection_drops_creativity_before_feedback(monkeypatch) -> None:
+    agent = SubmitterAgent(
+        submitter_id=1,
+        model_name="model-a",
+        user_prompt="Solve the target",
+        user_files_content={},
+        context_window=32_000,
+        max_output_tokens=2_000,
+    )
+    _patch_submitter_dependencies(monkeypatch, agent, [])
+    monkeypatch.setattr(agent, "_should_use_creativity_emphasis", lambda: True)
+    monkeypatch.setattr(
+        agent.local_memory, "get_rejection_entries", AsyncMock(return_value=_feedback_entries(2))
+    )
+    seen = []
+
+    async def allocate(**kwargs):
+        seen.append((CREATIVITY_EMPHASIS_BOOST_PROMPT in kwargs["system_prompt"], kwargs["rejection_log_content"]))
+        return {"direct": kwargs["rejection_log_content"], "rag_context": None}
+
+    monkeypatch.setattr(submitter_module.context_allocator, "allocate_submitter_context", allocate)
+    route = ProviderRouteIdentity(provider="test", model="model-a")
+    monkeypatch.setattr(
+        submitter_module.api_client_manager,
+        "generate_completion",
+        AsyncMock(
+            side_effect=[
+                ProviderContextLengthError("too large", route=route),
+                _completion('{"submission_type":"idea","submission":"A mechanism.","reasoning":"Direct."}'),
+            ]
+        ),
+    )
+
+    submission = await agent._generate_submission()
+
+    assert submission is not None
+    calls = submitter_module.api_client_manager.generate_completion.await_args_list
+    assert [call.kwargs["_moto_context_shed_pending"] for call in calls] == [True, True]
+    assert seen[0][0] is True
+    creative, feedback = seen[-1]
+    assert creative is False
+    assert "reason-0" in feedback and "reason-1" in feedback
+
+
+@pytest.mark.asyncio
+async def test_smallest_submitter_prompt_lets_the_router_use_its_fallback(monkeypatch) -> None:
+    agent = SubmitterAgent(
+        submitter_id=1,
+        model_name="model-a",
+        user_prompt="Solve the target",
+        user_files_content={},
+        context_window=32_000,
+        max_output_tokens=2_000,
+    )
+    _patch_submitter_dependencies(
+        monkeypatch,
+        agent,
+        [_completion('{"submission_type":"idea","submission":"A mechanism.","reasoning":"Direct."}')],
+    )
+    monkeypatch.setattr(
+        agent.local_memory, "get_rejection_entries", AsyncMock(return_value=_feedback_entries(1))
+    )
+
+    assert await agent._generate_submission() is not None
+    call = submitter_module.api_client_manager.generate_completion.await_args
+    assert call.kwargs["_moto_context_shed_pending"] is False
+
+
+@pytest.mark.asyncio
+async def test_allocation_overflow_drops_creativity_before_feedback(monkeypatch) -> None:
+    agent = SubmitterAgent(
+        submitter_id=1,
+        model_name="model-a",
+        user_prompt="Solve the target",
+        user_files_content={},
+        context_window=32_000,
+        max_output_tokens=2_000,
+    )
+    _patch_submitter_dependencies(
+        monkeypatch,
+        agent,
+        [_completion('{"submission_type":"idea","submission":"A mechanism.","reasoning":"Direct."}')],
+    )
+    monkeypatch.setattr(agent, "_should_use_creativity_emphasis", lambda: True)
+    monkeypatch.setattr(
+        agent.local_memory, "get_rejection_entries", AsyncMock(return_value=_feedback_entries(2))
+    )
+    seen = []
+
+    async def allocate(**kwargs):
+        creative = CREATIVITY_EMPHASIS_BOOST_PROMPT in kwargs["system_prompt"]
+        seen.append((creative, kwargs["rejection_log_content"]))
+        if creative:
+            raise ContextAllocationError("feedback does not fit", required_tokens=1)
+        return {"direct": kwargs["rejection_log_content"], "rag_context": None}
+
+    monkeypatch.setattr(submitter_module.context_allocator, "allocate_submitter_context", allocate)
+
+    submission = await agent._generate_submission()
+
+    assert submission is not None
+    assert len(seen) == 2
+    assert seen[-1][0] is False
+    assert "reason-0" in seen[-1][1] and "reason-1" in seen[-1][1]
 
 
 def test_creativity_emphasis_is_optional_rigorous_and_non_fabricating() -> None:

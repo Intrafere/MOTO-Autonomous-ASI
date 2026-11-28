@@ -407,6 +407,27 @@ class ClaudeApiRecoveryTests(ClaudeHarness):
         self.assertIn("not a problem with your Anthropic Claude API key", ctx.exception.terminal_guidance)
 
 
+class ClaudeApiConnectionFailureTests(ClaudeHarness):
+    async def test_key_check_connection_failure_names_the_underlying_cause(self) -> None:
+        def refuse(request: httpx.Request) -> httpx.Response:
+            raise OSError("[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+
+        self.use(refuse)
+        with self.assertRaises(SubscriptionRequestError) as ctx:
+            await self.client._messages_wire().list_models(self.client.base_url, self.key)
+        message = str(ctx.exception)
+        self.assertIn("Anthropic Claude connection failed after retries: Connection error.", message)
+        self.assertIn("CERTIFICATE_VERIFY_FAILED", message)
+        self.assertNotIn(self.key, message)
+
+
+class ClaudeApiTransferEncodingTests(ClaudeHarness):
+    async def test_requests_never_ask_for_brotli_replies(self) -> None:
+        self.use(lambda request: messages_response("ok"))
+        await self.complete()
+        self.assertEqual(self.requests[-1].headers["accept-encoding"], "gzip, deflate")
+
+
 class ClaudeApiModelListTests(ClaudeHarness):
     MODELS = {
         "data": [

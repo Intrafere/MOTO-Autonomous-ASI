@@ -15,44 +15,53 @@ afterEach(() => {
 
 describe('release highlights', () => {
   it('remembers acknowledgement independently for each version', () => {
-    expect(hasSeenRelease('1.1.10')).toBe(false);
-    markReleaseSeen('1.1.10');
-    expect(hasSeenRelease('1.1.10')).toBe(true);
     expect(hasSeenRelease('1.1.11')).toBe(false);
+    markReleaseSeen('1.1.11');
+    expect(hasSeenRelease('1.1.11')).toBe(true);
+    expect(hasSeenRelease('1.1.12')).toBe(false);
   });
 
   it('shows readable highlights, a safe GitHub link, and dismiss controls', () => {
     const onClose = vi.fn();
-    render(<WhatsNewModal version="1.1.11" onClose={onClose} />);
+    render(<WhatsNewModal version="1.1.12" onClose={onClose} />);
     expect(screen.getByRole('dialog').getAttribute('aria-modal')).toBe('true');
-    expect(screen.getByRole('heading', { name: 'What’s New with MOTO v1.1.11?' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'What’s New with MOTO v1.1.12?' })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Explore MOTO on GitHub/ }).getAttribute('href')).toBe(MOTO_GITHUB_URL);
     fireEvent.click(screen.getByRole('button', { name: 'Got it' }));
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it('leads 1.1.11 with master proofs, illustrates the scaffold accessibly, then the moto command and fixes', () => {
-    render(<WhatsNewModal version="1.1.11" onClose={() => {}} />);
+  it('leads 1.1.12 with kept submitter feedback, then recovery, provider, and research fixes', () => {
+    render(<WhatsNewModal version="1.1.12" onClose={() => {}} />);
     const headings = screen.getAllByRole('heading', { level: 3 });
     expect(headings.map((heading) => heading.textContent)).toEqual([
-      'New: Master Proofs',
-      'The moto command',
-      'More ways to run models',
-      'Supercharge for everyone',
-      'Token count checks',
-      'Usage indicators',
-      'Best free model',
-      'Fixes',
+      'Submitters keep their feedback',
+      'Prompts that are too long',
+      'Connections that hold up on long runs',
+      'Provider keys and sign-ins',
+      'OpenRouter free models',
+      'Autonomous Research',
     ]);
-    const headline = headings[0];
-    const feature = headline.closest('section');
+    const feature = headings[0].closest('section');
     expect(feature.className).toContain('whats-new-section--feature');
-    // The moto command is the secondary feature: no highlight and no illustration.
-    const secondary = headings[1].closest('section');
-    expect(secondary.className).not.toContain('whats-new-section--feature');
-    expect(within(secondary).queryByRole('figure')).toBeNull();
-    expect(within(secondary).getByText('moto-asi').tagName).toBe('STRONG');
-    expect(within(feature).getByText(/go after the whole theorem/).tagName).toBe('STRONG');
+    expect(within(feature).getByText('last five validator rejections').tagName).toBe('STRONG');
+    const providers = headings[3].closest('section');
+    expect(providers.className).not.toContain('whats-new-section--feature');
+    expect(within(providers).getByText('brotli').tagName).toBe('STRONG');
+    expect(document.getElementById('whats-new-summary').textContent).toMatch(/^A reliability release/);
+    expect(screen.queryByRole('figure')).toBeNull();
+    expect(screen.queryByText(/\*\*/)).toBeNull();
+    expect(screen.getByText("Stay tuned for SyntheticLib's imminent launch!")).toBeTruthy();
+    expect(releaseNotes['1.1.11']).toBeUndefined();
+  });
+
+  it('illustrates a master-proof feature section accessibly', () => {
+    releaseNotes[FIXTURE_VERSION] = {
+      summary: 'Fixture summary.',
+      sections: [{ title: 'Fixture feature', tone: 'feature', graphic: 'master-proof', items: ['Fixture item.'] }],
+    };
+    render(<WhatsNewModal version={FIXTURE_VERSION} onClose={() => {}} />);
+    const feature = screen.getByRole('heading', { level: 3 }).closest('section');
     const figure = within(feature).getByRole('figure', { name: /same Lean 4 proof system/ });
     expect(within(figure).getByText('Normal proof')).toBeTruthy();
     expect(within(figure).getByText('Master proof')).toBeTruthy();
@@ -62,11 +71,7 @@ describe('release highlights', () => {
     expect(within(steps).getAllByText('Lean 4 proof')).toHaveLength(3);
     expect(within(figure).getAllByText('Lean 4 proof')).toHaveLength(4);
     expect(within(figure).getAllByText('✓ Verified')).toHaveLength(2);
-    expect(document.getElementById('whats-new-summary').textContent).toMatch(/^Introducing Master Proofs/);
     expect(screen.getAllByRole('figure')).toHaveLength(1);
-    expect(screen.queryByText(/\*\*/)).toBeNull();
-    expect(screen.getByText("Stay tuned for SyntheticLib's imminent launch!")).toBeTruthy();
-    expect(releaseNotes['1.1.10']).toBeUndefined();
   });
 
   it('renders a section intro and ignores an unknown graphic name', () => {
@@ -112,7 +117,7 @@ describe('release highlights', () => {
     document.body.appendChild(trigger);
     trigger.focus();
     const onClose = vi.fn();
-    const { unmount } = render(<WhatsNewModal version="1.1.11" onClose={onClose} />);
+    const { unmount } = render(<WhatsNewModal version="1.1.12" onClose={onClose} />);
     const close = screen.getByRole('button', { name: "Close What's New" });
     expect(document.activeElement).toBe(close);
     fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
@@ -129,7 +134,7 @@ describe('release highlights', () => {
     const alreadyInert = document.createElement('div');
     alreadyInert.inert = true;
     document.body.append(background, alreadyInert);
-    const { unmount } = render(<WhatsNewModal version="1.1.11" onClose={() => {}} />);
+    const { unmount } = render(<WhatsNewModal version="1.1.12" onClose={() => {}} />);
     expect(background.inert).toBe(true);
     background.focus();
     expect(document.activeElement).toBe(screen.getByRole('button', { name: "Close What's New" }));
@@ -149,7 +154,7 @@ describe('release highlights', () => {
   it('does not show stale highlights for an unknown version', () => {
     render(<WhatsNewModal version="9.0.0" onClose={() => {}} />);
     expect(screen.queryByText('Manage more with fewer clicks')).toBeNull();
-    expect(screen.queryByText('New: Master Proofs')).toBeNull();
+    expect(screen.queryByText('Submitters keep their feedback')).toBeNull();
     expect(screen.getByText(/Visit the project on GitHub/)).toBeTruthy();
   });
 

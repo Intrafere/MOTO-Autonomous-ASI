@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
@@ -25,6 +26,14 @@ PROVIDER_NOTIFICATION_WORKFLOW_MODES = frozenset(
 # for the workflow notifications that page reloads recover.
 BACKGROUND_NOTIFICATION_WORKFLOW_MODE = "translation"
 MAX_BACKGROUND_PROVIDER_NOTIFICATIONS = 5
+# A retry wait belongs to the backend process that ran it: once that process is
+# gone the wait, and any process-local manual proof run it served, has nothing
+# to recover. Retry rows are stamped with this process's boot id in storage
+# only, and rows from an earlier process (or legacy rows without a stamp) are
+# dropped instead of being replayed into Live Activity on reconnect.
+RETRY_WAIT_EVENT_TYPE = "provider_retry_cooldown"
+_PROCESS_BOOT_ID_FIELD = "_process_boot_id"
+_PROCESS_BOOT_ID = uuid.uuid4().hex
 # Route identity fields stored right after ``model``. ``route_identity`` holds
 # the composed display prefix and must fit it byte-for-byte (composer cap 480).
 _ROUTE_IDENTITY_TEXT_LIMITS = (
@@ -95,6 +104,24 @@ def _write_payload(payload: dict[str, Any]) -> bool:
         return False
 
 
+def _is_retry_wait_notification(notification: dict[str, Any]) -> bool:
+    return RETRY_WAIT_EVENT_TYPE in (
+        notification.get("event_type"),
+        notification.get("legacy_event_type"),
+    )
+
+
+def _is_earlier_process_retry_wait(notification: dict[str, Any]) -> bool:
+    return (
+        _is_retry_wait_notification(notification)
+        and notification.get(_PROCESS_BOOT_ID_FIELD) != _PROCESS_BOOT_ID
+    )
+
+
+def _public_notification(notification: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in notification.items() if key != _PROCESS_BOOT_ID_FIELD}
+
+
 def _clean_notifications(notifications: list[Any]) -> list[dict[str, Any]]:
     now = time.time()
     cleaned: list[dict[str, Any]] = []
@@ -102,6 +129,8 @@ def _clean_notifications(notifications: list[Any]) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         if _notification_age_seconds(item, now) > PROVIDER_NOTIFICATION_TTL_SECONDS:
+            continue
+        if _is_earlier_process_retry_wait(item):
             continue
         if item.get("reason") == "usage_limit_reached":
             raw_cooldown_until = item.get("cooldown_until") or item.get("resets_at")
@@ -237,6 +266,10 @@ def record_provider_notification(event_type: str, payload: Dict[str, Any]) -> di
     if "plan_type" in payload:
         notification["plan_type"] = _safe_string(payload.get("plan_type"), 120)
 
+    stored_notification = dict(notification)
+    if _is_retry_wait_notification(stored_notification):
+        stored_notification[_PROCESS_BOOT_ID_FIELD] = _PROCESS_BOOT_ID
+
     with _store_lock:
         stored_payload = _read_payload()
         notifications = _clean_notifications(stored_payload.get("notifications") or [])
@@ -244,10 +277,10 @@ def record_provider_notification(event_type: str, payload: Dict[str, Any]) -> di
             item for item in notifications
             if item.get("notification_key") != notification_key and item.get("id") != notification_id
         ]
-        notifications.append(notification)
+        notifications.append(stored_notification)
         trimmed = _trim_notifications(notifications)
         # A background notification can be trimmed in the same write that adds it.
-        retained = any(item is notification for item in trimmed)
+        retained = any(item is stored_notification for item in trimmed)
         stored_payload["notifications"] = trimmed
         written = _write_payload(stored_payload)
         persisted = written and retained
@@ -270,11 +303,15 @@ def record_provider_notification(event_type: str, payload: Dict[str, Any]) -> di
 
 
 def list_provider_notifications() -> List[dict[str, Any]]:
-    """Return recent provider/OAuth notifications, newest last."""
+    """Return recent provider/OAuth notifications, newest last.
+
+    Retry-wait rows recorded by an earlier backend process are omitted (and
+    pruned from storage); every other notification is unchanged.
+    """
     with _store_lock:
         payload = _read_payload()
         notifications = _clean_notifications(payload.get("notifications") or [])
         if len(notifications) != len(payload.get("notifications") or []):
             payload["notifications"] = notifications
             _write_payload(payload)
-        return list(notifications)
+        return [_public_notification(item) for item in notifications]

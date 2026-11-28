@@ -244,7 +244,8 @@ def test_legacy_records_without_route_identity_still_load(temp_data_dir):
     legacy = {
         "id": "openrouter:aggregator_submitter_2:provider_error:vendor/test-free:free",
         "notification_key": "openrouter:aggregator_submitter_2:provider_error:vendor/test-free_free",
-        "event_type": "provider_retry_cooldown",
+        # Retry-wait rows are process-scoped, so a legacy durable row is used here.
+        "event_type": "oauth_provider_error",
         "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "provider": "openrouter",
         "provider_label": "OpenRouter",

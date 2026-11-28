@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import hashlib
 import logging
+from collections import OrderedDict
 from typing import Any, Awaitable, Callable, List, Optional, Tuple
 
 from backend.shared.api_client_manager import RetryableProviderError, api_client_manager
@@ -150,14 +151,32 @@ def _truncation_recovery_step(prior_attempts: List[ProofAttemptFeedback]) -> int
     return min(5, len(truncated) + 1) if truncated else 1
 
 
+async def _load_latest_assistant_pack_code() -> None:
+    """Load the latest Assistant pack's Lean code once, before the attempts reuse it."""
+    hydrate_latest_pack = getattr(assistant_proof_search_coordinator, "hydrate_latest_pack", None)
+    if hydrate_latest_pack is not None:
+        await hydrate_latest_pack()
+
+
+# Listing form (supports named, Lean code hidden but expandable) of each recently
+# rendered Assistant context, tried before the context is left out of a prompt.
+_ASSISTANT_LISTING_FORMS: "OrderedDict[str, str]" = OrderedDict()
+_ASSISTANT_LISTING_FORMS_LIMIT = 16
+
+
 def _latest_assistant_pack_for_lean_attempts() -> tuple[str, str, list[dict[str, Any]]]:
     """Reuse the latest Assistant proof context without refreshing during Lean attempts."""
     assistant_pack = assistant_proof_search_coordinator.get_latest_reusable_pack()
     if not assistant_pack or not assistant_pack.results:
         return "", "", []
+    context = assistant_pack.to_prompt_context()
+    _ASSISTANT_LISTING_FORMS[context] = assistant_pack.to_prompt_context(listing_only=True)
+    _ASSISTANT_LISTING_FORMS.move_to_end(context)
+    while len(_ASSISTANT_LISTING_FORMS) > _ASSISTANT_LISTING_FORMS_LIMIT:
+        _ASSISTANT_LISTING_FORMS.popitem(last=False)
     return (
         assistant_pack.target_hash,
-        assistant_pack.to_prompt_context(),
+        context,
         [support.model_dump(mode="json") for support in assistant_pack.results],
     )
 
@@ -427,6 +446,13 @@ class ProofFormalizationAgent:
             source_excerpt = source_excerpt[: max(len(source_excerpt) // 2, min_excerpt_length)]
             prompt = prompt_builder(source_excerpt=source_excerpt, **prompt_kwargs)
             prompt_tokens = count_tokens(prompt)
+        listing = _ASSISTANT_LISTING_FORMS.get(prompt_kwargs.get("retrieved_proofs_context") or "")
+        if prompt_tokens > max_input_tokens and listing:
+            # Assistant supports shown as a listing: their code is hidden but
+            # still offered for expansion.
+            prompt_kwargs["retrieved_proofs_context"] = listing
+            prompt = prompt_builder(source_excerpt=source_excerpt, **prompt_kwargs)
+            prompt_tokens = count_tokens(prompt)
         if (
             prompt_tokens > max_input_tokens
             and prompt_kwargs.get("retrieved_proofs_context")
@@ -435,6 +461,12 @@ class ProofFormalizationAgent:
             prompt_kwargs["retrieved_proofs_context"] = _PROOF_SEARCH_CONTEXT_OMITTED
             prompt = prompt_builder(source_excerpt=source_excerpt, **prompt_kwargs)
             prompt_tokens = count_tokens(prompt)
+        shown = prompt_kwargs.get("retrieved_proofs_context") or ""
+        # Whether the latest prompt showed the Assistant supports' outlines (and
+        # short supports' full code), not only their listing or nothing.
+        self._assistant_code_shown = bool(shown) and shown != _PROOF_SEARCH_CONTEXT_OMITTED and (
+            shown not in _ASSISTANT_LISTING_FORMS.values()
+        )
         prior_attempts = tuple(prompt_kwargs.get("prior_attempts") or ())
         if prior_attempts:
             fit = fit_prompt_with_feedback(
@@ -455,6 +487,7 @@ class ProofFormalizationAgent:
             try:
                 response = await api_client_manager.generate_completion(
                     messages=[{"role": "user", "content": prompt}],
+                    _moto_context_shed_pending=len(retained_attempts) > 1,
                     **completion_kwargs,
                 )
                 if self.completion_route_callback:
@@ -487,11 +520,25 @@ class ProofFormalizationAgent:
         because MOTO cannot prove the generated proof consumed an external proof
         as a whole dependency unless a later artifact/dependency extractor says so.
         """
+        from backend.shared.master_proof_context import proof_outline_text
+
+        if not getattr(self, "_assistant_code_shown", True):
+            # The prompt showed only the supports' listing, or left them out.
+            return
         used_proofs: list[dict[str, str]] = []
         for record in records:
             if record.get("corpus") != "syntheticlib4":
                 continue
-            if not str(record.get("lean_code") or "").strip():
+            code = str(record.get("lean_code") or "").strip()
+            if not code:
+                continue
+            _text, outlined = proof_outline_text(
+                code,
+                theorem_name=str(record.get("theorem_name") or ""),
+                proof_kind=str(record.get("proof_kind") or ""),
+            )
+            if outlined:
+                # Only its outline was shown; its full code never reached the model.
                 continue
             fingerprint = str(record.get("fingerprint") or record.get("proof_id") or "").strip()
             statement_hash = str(record.get("theorem_statement_hash") or "").strip()
@@ -799,6 +846,7 @@ class ProofFormalizationAgent:
             theorem_candidate.statement,
             source_content,
         )
+        await _load_latest_assistant_pack_code()
         assistant_target_hash, retrieved_proofs_context, retrieved_proof_records = (
             _latest_assistant_pack_for_lean_attempts()
         )
@@ -901,6 +949,7 @@ class ProofFormalizationAgent:
             theorem_candidate.statement,
             source_content,
         )
+        await _load_latest_assistant_pack_code()
         assistant_target_hash, retrieved_proofs_context, retrieved_proof_records = (
             _latest_assistant_pack_for_lean_attempts()
         )

@@ -556,6 +556,30 @@ def _error_fields(exc: Any) -> Tuple[Optional[int], str, str]:
     return status, error_type, message or str(getattr(exc, "message", "") or exc)
 
 
+def _connection_error_text(exc: BaseException) -> str:
+    """Describe a connection failure together with the underlying causes.
+
+    The SDK reports every transport failure as a bare "Connection error."; the reason
+    (DNS, TLS certificate, proxy, refused, timeout) lives in the exception chain.
+    """
+    parts: List[str] = []
+    seen: set = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen and len(parts) < 5:
+        seen.add(id(current))
+        text = str(current).strip()
+        if current is not exc:
+            text = f"{type(current).__name__}: {text}" if text else type(current).__name__
+        if text and not any(text in part for part in parts):
+            parts.append(text)
+        current = current.__cause__ or current.__context__
+    if not parts:
+        return repr(exc)
+    if len(parts) == 1:
+        return parts[0]
+    return f"{parts[0]} (cause: {'; '.join(parts[1:])})"
+
+
 class ClaudeMessagesWire:
     """Messages API transport for one ``SubscriptionApiKeyClient``."""
 
@@ -581,7 +605,9 @@ class ClaudeMessagesWire:
             max_retries=0,
             # Long thinking phases are expected; only connecting is bounded.
             timeout=anthropic.Timeout(None, connect=_CONNECT_TIMEOUT_SECONDS),
-            default_headers={"User-Agent": moto_user_agent()},
+            # Only stdlib encodings: the HTTP library offers Brotli whenever any `brotli`
+            # package imports, and cannot decode with releases older than 1.2.0.
+            default_headers={"User-Agent": moto_user_agent(), "Accept-Encoding": "gzip, deflate"},
             http_client=self._client.messages_http_client,
         )
 
@@ -676,7 +702,7 @@ class ClaudeMessagesWire:
                 async for info in sdk.models.list(limit=100):
                     traits_by_id[str(info.id)] = self._traits_from_model_info(info)
             except (anthropic.APIConnectionError, httpx2.TransportError) as exc:
-                detail = client._detail(str(exc) or repr(exc))
+                detail = client._detail(_connection_error_text(exc))
                 if attempt >= max_retries - 1:
                     raise client._request_failed(detail) from exc
                 await client._wait_before_retry(
@@ -857,7 +883,7 @@ class ClaudeMessagesWire:
                 async with stream_manager as stream:
                     message = await stream.get_final_message()
             except (anthropic.APIConnectionError, httpx2.TransportError) as exc:
-                detail = client._detail(str(exc) or repr(exc))
+                detail = client._detail(_connection_error_text(exc))
                 if attempt >= max_retries - 1:
                     raise client._request_failed(detail) from exc
                 wait = {

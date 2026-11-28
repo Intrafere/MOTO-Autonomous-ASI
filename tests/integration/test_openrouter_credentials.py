@@ -10,6 +10,15 @@ from backend.shared.models import BoostConfig
 from backend.shared.openrouter_client import OpenRouterClient
 
 
+def _openrouter_rejection(status: int) -> httpx.HTTPStatusError:
+    """A 401/403 shaped like OpenRouter's own JSON error reply."""
+    return httpx.HTTPStatusError(
+        "rejected",
+        request=httpx.Request("GET", "https://openrouter.ai/api/v1/key"),
+        response=httpx.Response(status, json={"error": {"message": "User not found.", "code": status}}),
+    )
+
+
 class OpenRouterCredentialTests(IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.previous_key = rag_config.openrouter_api_key
@@ -79,19 +88,48 @@ class OpenRouterCredentialTests(IsolatedAsyncioTestCase):
 
     async def test_restored_invalid_key_is_reported_without_exposure(self) -> None:
         rag_config.openrouter_api_key = "stored-secret"
-        rejected = httpx.HTTPStatusError(
-            "unauthorized",
-            request=httpx.Request("GET", "https://openrouter.ai/api/v1/key"),
-            response=httpx.Response(401),
-        )
         with mock.patch.object(
             openrouter_route,
             "_validate_openrouter_key",
-            mock.AsyncMock(side_effect=rejected),
-        ):
-            result = await openrouter_route.validate_current_api_key()
+            mock.AsyncMock(side_effect=_openrouter_rejection(401)),
+        ) as validate:
+            with self.assertLogs(openrouter_route.logger, level="WARNING") as logs:
+                result = await openrouter_route.validate_current_api_key()
+        self.assertEqual(validate.await_count, 2)
         self.assertEqual(result["validation_state"], "invalid")
         self.assertNotIn("stored-secret", str(result))
+        self.assertIn("invalid", "\n".join(logs.output))
+        self.assertNotIn("stored-secret", "\n".join(logs.output))
+
+    async def test_one_off_rejection_of_restored_key_does_not_invalidate_it(self) -> None:
+        rag_config.openrouter_api_key = "stored-key"
+        with mock.patch.object(
+            openrouter_route,
+            "_validate_openrouter_key",
+            mock.AsyncMock(side_effect=[_openrouter_rejection(401), {"label": "ok"}]),
+        ):
+            result = await openrouter_route.validate_current_api_key()
+        self.assertEqual(result["validation_state"], "valid")
+
+    async def test_non_openrouter_rejection_keeps_restored_key(self) -> None:
+        rag_config.openrouter_api_key = "stored-key"
+        for status in (401, 403):
+            proxy_page = httpx.HTTPStatusError(
+                "blocked",
+                request=httpx.Request("GET", "https://openrouter.ai/api/v1/key"),
+                response=httpx.Response(status, text="<html>Access denied</html>"),
+            )
+            with self.subTest(status=status), mock.patch.object(
+                openrouter_route,
+                "_validate_openrouter_key",
+                mock.AsyncMock(side_effect=proxy_page),
+            ) as validate:
+                result = await openrouter_route.validate_current_api_key()
+                validate.assert_awaited_once()
+                self.assertEqual(result["validation_state"], "unreachable")
+                status_result = await openrouter_route.get_api_key_status()
+                self.assertTrue(status_result["has_key"])
+                self.assertEqual(status_result["validation_state"], "unreachable")
 
     async def test_validation_state_does_not_transfer_to_a_replaced_runtime_key(self) -> None:
         rag_config.openrouter_api_key = "old-key"

@@ -41,6 +41,7 @@ from backend.shared.lean_scaffold import (
     plan_obligation_replacement,
     resolve_theorem_name,
     scaffold_structure_problem,
+    upgraded_signature,
 )
 from backend.shared.models import ProofAttemptFeedback, ProofCandidate
 
@@ -64,7 +65,9 @@ class MasterProofNode(BaseModel):
 class MasterProofState(BaseModel):
     """Durable state of one master proof; the scaffold file is the working draft."""
 
-    version: int = 1
+    # Version 2: statement signatures no longer end at a line starting with an
+    # absolute value; version 1 signatures are upgraded on load.
+    version: int = 2
     master_key: str
     theorem_id: str
     statement: str
@@ -84,6 +87,28 @@ def master_proof_key(*, run_id: str, source_type: str, source_id: str, statement
         [run_id.strip(), source_type.strip().lower(), source_id.strip().lower(), " ".join(statement.split()).lower()]
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def upgrade_master_proof_state(state: MasterProofState) -> MasterProofState:
+    """Bring saved signatures up to the current statement parsing.
+
+    A version 1 signature matching the old parse of its declaration in the saved
+    scaffold is replaced by the current parse of the same declaration, so saved
+    master proofs keep being checked against their full statements.
+    """
+    if state.version >= 2:
+        return state
+    blocks = {
+        block.name: block
+        for block in parse_blocks(state.scaffold_code)
+        if block.is_theorem and block.name
+    }
+
+    state.root_signature = upgraded_signature(state.root_signature, blocks.get(state.root_name))
+    for node in state.nodes.values():
+        node.signature = upgraded_signature(node.signature, blocks.get(node.name))
+    state.version = 2
+    return state
 
 
 class MasterProofStore:
@@ -106,10 +131,11 @@ class MasterProofStore:
 
         try:
             raw = await asyncio.to_thread(read)
-            return MasterProofState.model_validate_json(raw) if raw else None
+            state = MasterProofState.model_validate_json(raw) if raw else None
         except Exception as exc:  # unreadable state restarts the master proof
             logger.warning("Ignoring unreadable master proof state %s: %s", key, type(exc).__name__)
             return None
+        return upgrade_master_proof_state(state) if state is not None else None
 
     async def save(self, state: MasterProofState) -> None:
         if self._directory is None:
@@ -125,7 +151,20 @@ class MasterProofStore:
                 atomic_write_text(lean_path, scaffold if scaffold.endswith("\n") else scaffold + "\n")
 
         async with self._lock:
-            await asyncio.to_thread(write)
+            # Cancelling a thread hand-off does not stop the thread, so a Stop during a
+            # save waits for the write to finish before the cancellation goes on.
+            pending = asyncio.ensure_future(asyncio.to_thread(write))
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                while not pending.done():
+                    try:
+                        await asyncio.shield(pending)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                raise
 
 
 @dataclass

@@ -20,7 +20,7 @@ from backend.shared.proof_search.models import (
 )
 
 RESULT_CAP = 7
-PROOF_SEARCH_INDEX_SCHEMA_VERSION = 7
+PROOF_SEARCH_INDEX_SCHEMA_VERSION = 8
 
 
 class ProofSearchIndexer:

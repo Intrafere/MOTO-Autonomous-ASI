@@ -405,6 +405,32 @@ class SubscriptionProviderConformanceTests(IsolatedAsyncioTestCase):
                     await self.generate(manager)
                 self.assertEqual(manager.get_fallback_state("agg_sub1"), "lm_studio")
 
+    async def test_context_rejection_returns_to_a_shedding_caller_before_the_fallback(self) -> None:
+        for provider_id, client in self.providers():
+            with self.subTest(provider=provider_id):
+                manager = self.manager_for(provider_id, fallback="local-fallback")
+                context = _error(SubscriptionContextLimitError, provider_id, "rejected the request: context_length_exceeded")
+                lm_studio = mock.AsyncMock(return_value={"choices": [{"message": {"content": "fallback"}}]})
+                with (
+                    mock.patch.object(client, "generate_completion", mock.AsyncMock(side_effect=context)),
+                    mock.patch("backend.shared.api_client_manager.lm_studio_client.generate_completion", new=lm_studio),
+                ):
+                    with self.assertRaises(ProviderContextLengthError):
+                        await manager._generate_completion_once(
+                            task_id="agg_sub1_001",
+                            role_id="agg_sub1",
+                            model="model-x",
+                            messages=[{"role": "user", "content": "hello"}],
+                            _moto_context_shed_pending=True,
+                        )
+                    lm_studio.assert_not_awaited()
+
+                    # The smallest prompt uses the fallback for this call only.
+                    await self.generate(manager)
+                self.assertEqual(lm_studio.await_count, 1)
+                self.assertNotIn("_moto_context_shed_pending", lm_studio.await_args.kwargs)
+                self.assertEqual(manager.get_fallback_state("agg_sub1"), provider_id)
+
     async def test_transient_and_context_failures_keep_their_recovery_paths(self) -> None:
         for provider_id, client in self.providers():
             with self.subTest(provider=provider_id):

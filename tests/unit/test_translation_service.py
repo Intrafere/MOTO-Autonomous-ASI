@@ -1996,6 +1996,130 @@ async def test_provider_context_rejection_refits_the_prompt_with_a_window(harnes
         await service.shutdown()
 
 
+def _shed_pending(record: Dict[str, Any]) -> Any:
+    return record["kwargs"].get("_moto_context_shed_pending")
+
+
+async def test_role_without_fallback_skips_the_early_refit(harness, monkeypatch):
+    """Without a local fallback the flag cannot change routing, so no extra fit runs before a call."""
+    service = await harness.start(_settings())
+    calls: List[Dict[str, Any]] = []
+    limits: List[int] = []
+    real_fit = service_module._fit_prompt_sync
+
+    def counting_fit(*args):
+        limits.append(args[-1])
+        return real_fit(*args)
+
+    monkeypatch.setattr(service_module, "_fit_prompt_sync", counting_fit)
+
+    def translator(record):
+        calls.append(record)
+        return _translate_ok(record)
+
+    harness.fake.translator = translator
+    try:
+        await service.register_documents("es", True, [_doc(text="One short paragraph to translate.")])
+        await wait_until(lambda: len(calls) >= 1)
+        assert _shed_pending(calls[0]) is True
+        # Only full-budget fits ran; an early refit would use a smaller limit.
+        assert limits and set(limits) == {limits[0]}
+    finally:
+        await service.shutdown()
+
+
+async def test_translator_marks_context_shed_pending_until_the_smallest_refit(harness):
+    """A call whose rejection would refit smaller says so; the smallest refit does not."""
+    text = "\n\n".join(
+        f"Paragraph number {index} discusses the lattice structure and its symmetry group in detail."
+        for index in range(1, 61)
+    )
+    service = await harness.start(
+        _settings(translator=_role("translator-a", lm_studio_fallback_id="local-fallback"))
+    )
+    calls: List[Dict[str, Any]] = []
+
+    def translator(record):
+        calls.append(record)
+        if _shed_pending(record):
+            return RuntimeError("context_length_exceeded: prompt is too long")
+        return _translate_ok(record)
+
+    harness.fake.translator = translator
+    try:
+        await service.register_documents("es", True, [_doc(text=text)])
+        await wait_until(lambda: any(_shed_pending(call) is False for call in calls))
+        assert _shed_pending(calls[0]) is True
+        first_final = next(index for index, call in enumerate(calls) if _shed_pending(call) is False)
+        assert first_final > 0
+        assert all(_shed_pending(call) is True for call in calls[:first_final])
+        sizes = [service_module.count_tokens(_all_text(call)) for call in calls[: first_final + 1]]
+        assert sizes == sorted(sizes, reverse=True) and len(set(sizes)) == len(sizes)
+        assert service.status_snapshot()["repair"] is None
+    finally:
+        await service.shutdown()
+
+
+async def test_validator_marks_context_shed_pending_until_the_smallest_fit(harness):
+    text = "\n\n".join(
+        f"Paragraph number {index} discusses the lattice structure and its symmetry group in detail."
+        for index in range(1, 61)
+    )
+    service = await harness.start(
+        _settings(validator=_role("validator-model", lm_studio_fallback_id="local-fallback"))
+    )
+    calls: List[Dict[str, Any]] = []
+
+    def validator(record):
+        calls.append(record)
+        if _shed_pending(record):
+            return RuntimeError("context_length_exceeded: prompt is too long")
+        return _accept_all(record)
+
+    harness.fake.validator = validator
+    try:
+        await service.register_documents("es", True, [_doc(text=text)])
+        await wait_until(lambda: any(_shed_pending(call) is False for call in calls))
+        first_final = next(index for index, call in enumerate(calls) if _shed_pending(call) is False)
+        assert first_final > 0
+        assert all(_shed_pending(call) is True for call in calls[:first_final])
+        sizes = [service_module.count_tokens(_all_text(call)) for call in calls[: first_final + 1]]
+        assert sizes == sorted(sizes, reverse=True) and len(set(sizes)) == len(sizes)
+        assert service.status_snapshot()["repair"] is None
+    finally:
+        await service.shutdown()
+
+
+async def test_json_repair_marks_context_shed_pending_only_while_a_later_message_set_fits(harness):
+    service = await harness.start(
+        _settings(translator=_role("translator-a", lm_studio_fallback_id="local-fallback"))
+    )
+    calls: List[Dict[str, Any]] = []
+
+    def translator(record):
+        calls.append(record)
+        if len(calls) == 1:
+            return _response("no json at all")
+        if len(calls) == 2:
+            return RuntimeError("context_length_exceeded: prompt is too long")
+        if len(calls) == 3:
+            return _response("still no json")
+        return _translate_ok(record)
+
+    harness.fake.translator = translator
+    try:
+        await register_and_complete(service)
+        assert _shed_pending(calls[0]) is False
+        # The conversational repair is rejected for context; the single-message repair follows.
+        assert calls[1]["task_id"].endswith("_repair") and len(calls[1]["messages"]) == 3
+        assert _shed_pending(calls[1]) is True
+        assert calls[2]["task_id"].endswith("_repair") and len(calls[2]["messages"]) == 1
+        assert _shed_pending(calls[2]) is False
+        assert service.status_snapshot()["repair"] is None
+    finally:
+        await service.shutdown()
+
+
 async def test_retryable_provider_error_waits_through_shared_seam_then_retries(harness, monkeypatch):
     # The real workflow backoff seam runs; only its emit-and-wait step is faked.
     monkeypatch.setattr(api_client_manager, "_retryable_provider_backoff_state", {})

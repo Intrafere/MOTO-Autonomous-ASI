@@ -376,7 +376,8 @@ class PaperTitleSelectorAgent:
                         model=self.model_id,
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=self.max_output_tokens,
-                        temperature=0.0  # Deterministic generation - evolving context provides diversity
+                        temperature=0.0,  # Deterministic generation - evolving context provides diversity
+                        _moto_context_shed_pending=len(retained_feedback) > 1,
                     )
                     break
                 except ProviderContextLengthError:

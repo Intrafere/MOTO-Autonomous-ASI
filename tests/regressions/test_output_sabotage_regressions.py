@@ -77,6 +77,42 @@ async def test_submitter_frees_rag_budget_by_offloading_direct_shared_memory(mon
 
 
 @pytest.mark.asyncio
+async def test_submitter_offloads_shared_memory_before_crowding_out_rejection_feedback(monkeypatch):
+    captured = {}
+
+    def fake_count_tokens(text, *args, **kwargs):
+        if str(text).startswith("[SHARED TRAINING]"):
+            return 3000
+        if str(text).startswith("[REJECTION LOG]"):
+            return 1500
+        return 10
+
+    async def fake_retrieve(*, query, chunk_size, max_tokens, exclude_sources=None):
+        captured["max_tokens"] = max_tokens
+        return ContextPack(text="retrieved accepted memory", evidence=[])
+
+    monkeypatch.setattr(context_allocator_module, "count_tokens", fake_count_tokens)
+    monkeypatch.setattr(context_allocator_module.rag_manager, "retrieve", fake_retrieve)
+
+    result = await ContextAllocator().allocate_submitter_context(
+        user_prompt="solve",
+        json_schema="{}",
+        system_prompt="submit",
+        shared_training_content="accepted memory that would fit alone",
+        local_training_content="",
+        rejection_log_content="newest rejection feedback",
+        user_files_content={},
+        chunk_size=512,
+        context_window=4000,
+        max_output_tokens=100,
+    )
+
+    assert "[REJECTION LOG]\nnewest rejection feedback" in result["direct"]
+    assert "[SHARED TRAINING]" not in result["direct"]
+    assert captured["max_tokens"] > 0
+
+
+@pytest.mark.asyncio
 async def test_rag_excludes_direct_sources_before_hybrid_recall(monkeypatch):
     captured = {}
 

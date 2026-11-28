@@ -789,7 +789,11 @@ def _register_api_key_subscription_routes(client: SubscriptionApiKeyClient) -> N
                 else:
                     validation = await client.validate_candidate(request.api_key)
                 client.set_api_key(request.api_key, region_id=validation.region_id)
-            except (ValueError, SubscriptionProviderError) as exc:
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except SubscriptionProviderError as exc:
+                # Provider error text is already scrubbed of the key by the client.
+                logger.warning("%s API key check failed (%s): %s", label, type(exc).__name__, exc)
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             except SecretStoreError as exc:
                 logger.warning("%s API key could not be saved to the keyring: %s", label, type(exc).__name__)

@@ -8,6 +8,16 @@ from pathlib import Path
 from typing import Any
 
 from backend.shared.config import system_config
+from backend.shared.master_proof_context import (
+    MASTER_PROOF_KIND,
+    SEARCH_METADATA_PROOF_KIND,
+    SEARCH_METADATA_ROOT_NAME,
+    SEARCH_METADATA_STEP_NAMES,
+    list_declarations,
+    master_proof_outline_summary,
+    proof_outline_text,
+    select_declarations,
+)
 from backend.shared.proof_search.models import (
     ProofSearchAccessContext,
     ProofSearchCorpus,
@@ -30,7 +40,9 @@ SEARCH_LEAN_PROOFS_TOOL_SCHEMA: dict[str, Any] = {
             "Search MOTO local proof history and SyntheticLib4 proof records for "
             "prompt-relevant Lean proof patterns. Use this only for active proof "
             "formalization or proof repair work. Results are capped at 7 combined "
-            "proofs and include provenance plus theorem/Lean-code hashes."
+            "proofs and include provenance plus theorem/Lean-code hashes. A long proof "
+            "returns its outline and declaration names instead of its full Lean code; "
+            "hydrate it with `declarations` to view named declarations."
         ),
         "parameters": {
             "type": "object",
@@ -72,6 +84,7 @@ SEARCH_LEAN_PROOFS_TOOL_SCHEMA: dict[str, Any] = {
                 "proof_id": {"type": "string"},
                 "fingerprint": {"type": "string"},
                 "session_id": {"type": "string"},
+                "declarations": {"type": "array", "items": {"type": "string"}},
                 "usage_attestation": {
                     "type": "object",
                     "properties": {
@@ -127,9 +140,15 @@ async def execute_search_lean_proofs(
         if action == "search":
             request = _build_search_request(args)
             response = await active_service.search(request, access=access)
+            results = await asyncio.to_thread(
+                lambda: [
+                    _record_to_tool_result(record, model_view=not human_browse)
+                    for record in response.results
+                ]
+            )
             return _tool_success(
                 action,
-                results=[_record_to_tool_result(record) for record in response.results],
+                results=results,
                 next_cursor=response.next_cursor,
                 searched_corpora=response.searched_corpora,
                 corpus_counts=response.corpus_counts,
@@ -140,7 +159,14 @@ async def execute_search_lean_proofs(
             record = await _hydrate_record(active_service, args, access=access)
             if record is None:
                 return _tool_error(action, "Proof record not found.")
-            return _tool_success(action, results=[_record_to_tool_result(record)])
+            declarations = _string_list(args.get("declarations"))
+            result = await asyncio.to_thread(
+                _record_to_tool_result,
+                record,
+                model_view=not human_browse,
+                declarations=declarations,
+            )
+            return _tool_success(action, results=[result])
         if action == "attest_usage":
             attestation = await _persist_usage_attestation(args, usage_root=usage_root)
             return _tool_success(action, usage_attestation=attestation)
@@ -278,7 +304,61 @@ def _normalize_used_proofs(attestation: dict[str, Any]) -> list[dict[str, str]]:
     return normalized
 
 
-def _record_to_tool_result(record: UnifiedProofSearchRecord) -> dict[str, Any]:
+def _is_master_proof_record(record: UnifiedProofSearchRecord) -> bool:
+    return record.metadata.get(SEARCH_METADATA_PROOF_KIND) == MASTER_PROOF_KIND
+
+
+def _model_proof_view(
+    record: UnifiedProofSearchRecord, declarations: list[str], *, master: bool
+) -> dict[str, Any]:
+    """Show a proof as its outline, or only the declarations named.
+
+    A long proof returned whole would crowd out the rest of the prompt, as it
+    would in the verified proofs list. A short proof is returned in full.
+    """
+    code = record.lean_code
+    if declarations:
+        found, unknown = select_declarations(code, declarations)
+        return {
+            "lean_code": "\n\n".join(declaration.text for declaration in found),
+            "proof_view": "declarations",
+            "unknown_declarations": unknown,
+        }
+    summary = (
+        master_proof_outline_summary(
+            str(record.metadata.get(SEARCH_METADATA_ROOT_NAME) or ""),
+            record.metadata.get(SEARCH_METADATA_STEP_NAMES) or [],
+        )
+        if master
+        else None
+    )
+    text, is_outline = proof_outline_text(
+        code,
+        theorem_name=record.theorem_name,
+        proof_kind=MASTER_PROOF_KIND if master else "individual",
+        summary=summary,
+    )
+    if not is_outline:
+        return {"proof_view": "full"}
+    return {
+        "lean_code": text,
+        "proof_view": "outline",
+        "proof_declarations": [declaration.name for declaration in list_declarations(code)],
+    }
+
+
+def _record_to_tool_result(
+    record: UnifiedProofSearchRecord,
+    *,
+    model_view: bool = False,
+    declarations: list[str] | None = None,
+) -> dict[str, Any]:
+    master = _is_master_proof_record(record)
+    view = (
+        _model_proof_view(record, list(declarations or []), master=master)
+        if model_view and record.lean_code.strip()
+        else {}
+    )
     return {
         "search_id": record.search_id,
         "corpus": record.corpus,
@@ -308,7 +388,9 @@ def _record_to_tool_result(record: UnifiedProofSearchRecord) -> dict[str, Any]:
         "novelty_scope": record.novelty_scope,
         "novelty_group_claim": record.novelty_group_claim,
         "novelty_group_proof_ids": list(record.novelty_group_proof_ids),
+        "proof_kind": MASTER_PROOF_KIND if master else "individual",
         "lean_code": record.lean_code,
+        **view,
         "theorem_statement_hash": record.theorem_statement_hash,
         "lean_code_hash": record.lean_code_hash,
         "canonical_uri": record.canonical_uri,

@@ -1,6 +1,6 @@
-"""Runs master proof expansion requests for the shared model router.
+"""Runs proof expansion requests for the shared model router.
 
-A model that sees a master proof's solved template may reply with nothing but an
+A model that sees a verified proof's outline may reply with nothing but an
 expansion request. The router hands that reply here: this module runs the
 isolated review step, copies the declarations the model chose into the original
 prompt, and re-issues the original call. Expansion is optional context, so every
@@ -21,19 +21,21 @@ from backend.shared.config import rag_config
 from backend.shared.json_parser import sanitize_model_output_for_retry_context
 from backend.shared.master_proof_context import (
     EPHEMERAL_RAG_SOURCE_PREFIX,
-    PROOFS_BLOCK_START,
     REVIEW_JSON_REMINDER,
     ContextKind,
-    ExpandableMasterProof,
+    ExpandableProof,
     ExpansionRequest,
     LeanDeclaration,
     ReviewSelection,
     apply_expansion_result,
+    assistant_memory_part,
+    entry_end_marker,
+    context_cut_notice,
     build_review_prompt,
     fit_review_prompt,
     format_carried_declarations,
     format_unviewable,
-    lookup_master_proof,
+    lookup_proof,
     noted_context_parts,
     offered_handles,
     parse_expansion_request,
@@ -53,10 +55,14 @@ _EVENT_NAME_LIMIT = 40
 
 Messages = list[dict[str, Any]]
 
+# One-off retrievals run one at a time, so the room check and the indexing of one
+# cannot interleave with another's and push real content out of the shared index.
+_ONE_OFF_RETRIEVAL_LOCK = asyncio.Lock()
+
 
 @dataclass
 class ExpansionCall:
-    """What the router provides for one role call that may expand master proofs."""
+    """What the router provides for one role call that may expand proofs."""
 
     task_id: str
     role_id: str
@@ -70,11 +76,15 @@ class ExpansionCall:
     route_fields: dict[str, Any] = field(default_factory=dict)
 
 
-def offers_master_proof_expansion(messages: Messages) -> bool:
-    """Cheap pre-check: does any message carry an expandable master proof?"""
+def offers_proof_expansion(messages: Messages) -> bool:
+    """Cheap pre-check: does any message carry an expandable proof?
+
+    A proof is offered in the verified proofs list, in Assistant memory, or in a
+    proof-support block; each offered entry ends with the same marker.
+    """
     return any(
-        PROOFS_BLOCK_START in str(message.get("content") or "")
-        and offered_handles(str(message.get("content") or ""))
+        "[end of proof pf_" in message["content"]
+        and offered_handles(message["content"])
         for message in messages
         if isinstance(message.get("content"), str)
     )
@@ -101,19 +111,28 @@ async def retrieve_context_evidence(kind: ContextKind, text: str, budget_tokens:
 
     The text is indexed under a reserved one-off source that only a retrieval
     naming it can read, then removed again. When the shared index has no spare
-    room, nothing is indexed and the caller cuts that context instead.
+    room, or has not yet chosen its embedding model (a one-off source must never
+    choose it), nothing is indexed and the caller cuts or leaves out that context.
     """
     if budget_tokens <= 0 or not text.strip():
         return ""
     import backend.aggregator.core.rag_manager as rag_module
 
     manager = rag_module.rag_manager
-    if not _index_has_room(manager, text):
-        logger.info(
-            "Master proof expansion skipped retrieval of %s context: the shared index has no spare room",
-            kind,
-        )
-        return ""
+    async with _ONE_OFF_RETRIEVAL_LOCK:
+        if getattr(manager, "_embedding_space", None) is None:
+            logger.info("Retrieval of %s context skipped: the shared index has no embedding model yet", kind)
+            return ""
+        if not _index_has_room(manager, text):
+            logger.info(
+                "Retrieval of %s context skipped: the shared index has no spare room",
+                kind,
+            )
+            return ""
+        return await _retrieve_one_off(manager, kind, text, budget_tokens, query)
+
+
+async def _retrieve_one_off(manager: Any, kind: ContextKind, text: str, budget_tokens: int, query: str) -> str:
     source = f"{EPHEMERAL_RAG_SOURCE_PREFIX}{kind}_{uuid.uuid4().hex}"
     try:
         await manager.add_text(text, source, chunk_sizes=[_RETRIEVAL_CHUNK_SIZE], is_permanent=False)
@@ -128,7 +147,7 @@ async def retrieve_context_evidence(kind: ContextKind, text: str, budget_tokens:
         raise
     except Exception as exc:
         logger.warning(
-            "Master proof expansion could not retrieve %s context; it will be cut instead (%s)",
+            "Retrieval of %s context failed; it will be cut instead (%s)",
             kind,
             type(exc).__name__,
         )
@@ -207,6 +226,10 @@ async def _carry_declarations(
     Returns ``(None, 0)`` when not even the bare result line fits.
     """
 
+    if entry_end_marker(handle) not in task_text:
+        # The proof's entry is gone (its block was cut): nothing can be carried.
+        return None, 0
+
     def render(count: int) -> str:
         text = format_carried_declarations(handle, kept[:count], notes, len(kept) - count)
         return apply_expansion_result(task_text, handle, text)
@@ -231,7 +254,12 @@ async def _carry_declarations(
 
 
 def _describe_actions(actions: list[str]) -> str:
-    labels = {"proofs": "the proofs list", "papers": "papers", "brainstorms": "brainstorms"}
+    labels = {
+        "assistant": "Assistant memory",
+        "proofs": "the proofs list",
+        "papers": "papers",
+        "brainstorms": "brainstorms",
+    }
     described = []
     for action in actions:
         kind, _, mode = action.partition(":")
@@ -243,7 +271,7 @@ def _describe_actions(actions: list[str]) -> str:
 
 async def _announce(
     call: ExpansionCall,
-    target: ExpandableMasterProof,
+    target: ExpandableProof,
     request: ExpansionRequest,
     *,
     outcome: str,
@@ -252,25 +280,26 @@ async def _announce(
     actions: list[str],
 ) -> None:
     name = target.theorem_name or target.proof_id or target.handle
+    noun = "master proof" if target.proof_kind == "master_proof" else "proof"
     if outcome == "too_large":
         sentence = (
-            f"wanted to view master proof `{name}`, but it does not fit this role's context "
+            f"wanted to view {noun} `{name}`, but it does not fit this role's context "
             "even with other context removed."
         )
     elif outcome == "unknown_declarations":
-        sentence = f"asked for declarations of master proof `{name}` that do not exist in it."
+        sentence = f"asked for declarations of {noun} `{name}` that do not exist in it."
     elif outcome == "no_room":
         sentence = (
-            f"viewed master proof `{name}`, but its task has no room left to carry anything "
-            "back, so master proof viewing was closed for this task."
+            f"viewed {noun} `{name}`, but its task has no room left to carry anything "
+            "back, so proof viewing was closed for this task."
         )
     elif kept:
         sentence = (
-            f"viewed master proof `{name}` and carried {len(kept)} declaration"
+            f"viewed {noun} `{name}` and carried {len(kept)} declaration"
             f"{'' if len(kept) == 1 else 's'} into its task."
         )
     else:
-        sentence = f"viewed master proof `{name}` and carried nothing into its task."
+        sentence = f"viewed {noun} `{name}` and carried nothing into its task."
     if actions:
         sentence += f" To make room for the view: {_describe_actions(actions)}."
     payload = {
@@ -282,6 +311,7 @@ async def _announce(
         "model": call.model,
         "master_proof_id": target.handle,
         "proof_id": target.proof_id,
+        "proof_kind": target.proof_kind,
         "theorem_name": target.theorem_name,
         "outcome": outcome,
         "requested_declarations": list(request.declarations)[:_EVENT_NAME_LIMIT],
@@ -289,20 +319,20 @@ async def _announce(
         "kept_count": len(kept),
         "omitted_count": omitted,
         "context_actions": list(actions),
-        "message": f"Master proof expansion: the model {sentence}",
+        "message": f"Proof expansion: the model {sentence}",
     }
     try:
         await call.broadcast(MASTER_PROOF_EXPANSION_EVENT, payload)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logger.debug("Master proof expansion activity was not published: %s", type(exc).__name__)
+        logger.debug("Proof expansion activity was not published: %s", type(exc).__name__)
 
 
-async def resolve_master_proof_expansions(call: ExpansionCall, response: dict[str, Any]) -> dict[str, Any]:
+async def resolve_proof_expansions(call: ExpansionCall, response: dict[str, Any]) -> dict[str, Any]:
     """Serve expansion requests until the model gives its real answer.
 
-    Each master proof can be viewed once per call; one that is too large to view
+    Each proof can be viewed once per call; one that is too large to view
     in full can be requested once more by declaration name. Any other repeat is
     returned to the caller unchanged, where the role's own contract handling applies.
     """
@@ -315,7 +345,7 @@ async def resolve_master_proof_expansions(call: ExpansionCall, response: dict[st
             return response
         if request is None:
             return response
-        target = lookup_master_proof(request.handle)
+        target = lookup_proof(request.handle)
         index = _prompt_message_index(messages, request.handle)
         if target is None or index is None:
             return response
@@ -343,11 +373,15 @@ async def resolve_master_proof_expansions(call: ExpansionCall, response: dict[st
                 task_text,
                 request.handle,
                 f"Expansion of {request.handle}: none of the requested declaration names exist "
-                "in that master proof, so nothing was added.",
+                "in that proof, so nothing was added.",
             )
         else:
             query = (target.theorem_statement or target.theorem_name)[:_QUERY_MAX_CHARS]
-            parts = [part for part in (proofs_list_part(task_text),) if part is not None]
+            parts = [
+                part
+                for part in (assistant_memory_part(task_text), proofs_list_part(task_text))
+                if part is not None
+            ]
             parts.extend(noted_context_parts())
 
             async def retrieve(kind: ContextKind, text: str, budget: int) -> str:
@@ -384,13 +418,32 @@ async def resolve_master_proof_expansions(call: ExpansionCall, response: dict[st
                 updated, carried = await _carry_declarations(
                     call, messages, index, task_text, request.handle, chosen, selection.notes
                 )
+                assistant_part = assistant_memory_part(task_text)
+                if (
+                    (updated is None or carried < len(chosen))
+                    and assistant_part is not None
+                    # Cutting Assistant memory only helps when the proof is listed elsewhere.
+                    and entry_end_marker(request.handle)
+                    in task_text.replace(assistant_part.text, "", 1)
+                ):
+                    # Assistant memory gives way first in the re-issued task too.
+                    lighter = task_text.replace(
+                        assistant_part.text, context_cut_notice("assistant"), 1
+                    )
+                    alternative, alternative_carried = await _carry_declarations(
+                        call, messages, index, lighter, request.handle, chosen, selection.notes
+                    )
+                    if alternative is not None and (updated is None or alternative_carried > carried):
+                        updated, carried = alternative, alternative_carried
+                        if "assistant:cut" not in actions and "assistant:retrieval" not in actions:
+                            actions.append("assistant:cut")
                 kept = chosen[:carried]
                 omitted = len(chosen) - carried
                 outcome = "carried" if kept else "nothing_carried"
 
         served[request.handle] = "too_large" if keep_offer else "done"
         if updated is None or not await _fits(call, _with_content(messages, index, updated)):
-            # The task is too full to take even the result line. Close master proof
+            # The task is too full to take even the result line. Close proof
             # viewing for this task so the model answers instead of asking again.
             outcome = "no_room"
             kept, omitted = [], 0

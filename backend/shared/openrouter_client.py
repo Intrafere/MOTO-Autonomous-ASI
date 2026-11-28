@@ -18,13 +18,14 @@ from backend.shared.chat_completion_stream import (
     iter_sse_data,
 )
 from backend.shared.config import system_config
-from backend.shared.free_model_manager import supports_text_chat_model
+from backend.shared.free_model_manager import FreeModelManager, supports_text_chat_model
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.provider_errors import (
     ProviderContextLengthError,
     ProviderRouteError,
     ProviderRouteIdentity,
 )
+from backend.shared.provider_http import build_provider_async_client
 from backend.shared.provider_recovery.runtime import assured_retry_wait
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,74 @@ def _safe_error_json(response: Any) -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+# OpenRouter's free tier: ``:free`` model ids plus the ``openrouter/free``
+# auto-selector, which routes to free models and shares their limits.
+OPENROUTER_FREE_TIER_LABEL = "OpenRouter free models"
+_FREE_TIER_DAILY_LIMIT_SOURCE = "openrouter_free_tier_daily"
+_FREE_TIER_DAILY_MARKER = "free-models-per-day"
+# A daily window resets within a day; anything further out is not credible.
+_MAX_CREDIBLE_FREE_TIER_RESET_SECONDS = 48 * 3600
+
+
+def is_openrouter_free_model(model: Any) -> bool:
+    """Return true for OpenRouter free-tier routes (``:free`` ids and the auto-selector)."""
+    text = str(model or "").strip().lower()
+    return ":free" in text or text == FreeModelManager.AUTO_SELECTOR_MODEL
+
+
+def _header_value(headers: Any, name: str) -> str:
+    if not headers:
+        return ""
+    try:
+        value = headers.get(name)
+    except AttributeError:
+        return ""
+    if value is None and isinstance(headers, dict):
+        lowered = name.lower()
+        value = next(
+            (item for key, item in headers.items() if str(key).lower() == lowered),
+            None,
+        )
+    return str(value or "").strip()
+
+
+def _free_tier_daily_reset_at(
+    response: Any,
+    error_json: Dict[str, Any],
+    error_detail: str,
+    *,
+    now: Optional[float] = None,
+) -> Optional[int]:
+    """Return the credible reset epoch (seconds) of OpenRouter's daily free-model limit.
+
+    The 429 names the daily window by ``error.metadata.limit_source`` or by its
+    ``free-models-per-day`` message, and carries ``X-RateLimit-Reset`` (epoch
+    milliseconds) as a response header or in ``error.metadata.headers``. Any
+    other 429, or a missing/past/far-future reset, returns ``None``.
+    """
+    error_payload = error_json.get("error") if isinstance(error_json, dict) else None
+    metadata = error_payload.get("metadata") if isinstance(error_payload, dict) else None
+    metadata = metadata if isinstance(metadata, dict) else {}
+    limit_source = str(metadata.get("limit_source") or "").strip().lower()
+    if (
+        limit_source != _FREE_TIER_DAILY_LIMIT_SOURCE
+        and _FREE_TIER_DAILY_MARKER not in str(error_detail or "").lower()
+    ):
+        return None
+    raw_reset = _header_value(getattr(response, "headers", None), "X-RateLimit-Reset")
+    if not raw_reset:
+        raw_reset = _header_value(metadata.get("headers"), "X-RateLimit-Reset")
+    try:
+        reset_value = float(raw_reset)
+    except (TypeError, ValueError):
+        return None
+    reset_at = reset_value / 1000.0 if reset_value > 1e11 else reset_value
+    current = time.time() if now is None else now
+    if not current < reset_at <= current + _MAX_CREDIBLE_FREE_TIER_RESET_SECONDS:
+        return None
+    return int(reset_at)
+
+
 async def _read_completion_stream(
     response: httpx.Response,
     stream: ChatCompletionStreamAccumulator,
@@ -216,7 +285,10 @@ class OpenRouterClient:
     # Maps model_id -> timestamp when rate limit was hit
     _rate_limited_models: Dict[str, float] = {}
     _rate_limit_lock = asyncio.Lock()
-    
+    # Account-wide daily free-model window: reset epoch seconds while active.
+    # Free-tier calls short-circuit until then instead of probing each model.
+    _free_tier_resets_at: Optional[int] = None
+
     # App attribution for OpenRouter leaderboards
     # See: https://openrouter.ai/docs/app-attribution
     APP_URL = "https://intrafere.com/moto-autonomous-home-ai/"
@@ -224,8 +296,7 @@ class OpenRouterClient:
     
     def __init__(self, api_key: str):
         self.api_key = api_key
-        self.client = httpx.AsyncClient(
-            timeout=None,  # No timeout - continuous runtime
+        self.client = build_provider_async_client(
             limits=httpx.Limits(
                 max_keepalive_connections=20,
                 max_connections=50,
@@ -255,16 +326,33 @@ class OpenRouterClient:
         """
         Check if a model is a free model (subject to rate limits).
         
-        Free models are identified by the ':free' suffix in their model ID.
-        
+        Free models are ':free' model IDs and the ``openrouter/free`` auto-selector.
+
         Args:
             model: Model identifier
-            
+
         Returns:
             True if model is a free model, False otherwise
         """
-        return ":free" in model.lower()
-    
+        return is_openrouter_free_model(model)
+
+    @classmethod
+    def free_tier_resets_at(cls, *, now: Optional[float] = None) -> Optional[int]:
+        """Return the active daily free-tier reset epoch, clearing an elapsed window."""
+        resets_at = cls._free_tier_resets_at
+        if resets_at is None:
+            return None
+        if resets_at <= int(time.time() if now is None else now):
+            cls._free_tier_resets_at = None
+            return None
+        return resets_at
+
+    @classmethod
+    def clear_rate_limit_state(cls) -> None:
+        """Forget per-model free cooldowns and the daily free-tier window."""
+        cls._rate_limited_models.clear()
+        cls._free_tier_resets_at = None
+
     async def _is_model_rate_limited(self, model: str) -> tuple[bool, Optional[float]]:
         """
         Check if a model is currently rate-limited.
@@ -673,6 +761,9 @@ class OpenRouterClient:
         """Execute the actual completion request."""
         # Check if this model is currently rate-limited (for free models)
         if self._is_free_model(model):
+            free_tier_resets_at = self.free_tier_resets_at()
+            if free_tier_resets_at is not None:
+                raise OpenRouterUsageLimitError(model=model, resets_at=free_tier_resets_at)
             is_limited, retry_after = await self._is_model_rate_limited(model)
             if is_limited:
                 retry_after_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(retry_after))
@@ -985,6 +1076,23 @@ class OpenRouterClient:
                 # Check for rate limit (429 Too Many Requests)
                 if e.response.status_code == 429:
                     if self._is_free_model(model):
+                        daily_reset_at = _free_tier_daily_reset_at(
+                            e.response, error_json, error_detail
+                        )
+                        if daily_reset_at is not None:
+                            # Account-wide: one provider cooldown until the
+                            # reported reset, not a per-model hour.
+                            type(self)._free_tier_resets_at = daily_reset_at
+                            logger.error(
+                                "OpenRouter daily free-model limit reached (429) on '%s'; "
+                                "free-tier calls pause until %s.",
+                                redact_log_text(model, 160),
+                                time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(daily_reset_at)),
+                            )
+                            raise OpenRouterUsageLimitError(
+                                model=model,
+                                resets_at=daily_reset_at,
+                            )
                         retry_after = await self._record_rate_limit(model)
                         retry_after_str = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(retry_after))
                         logger.error(
@@ -1007,7 +1115,10 @@ class OpenRouterClient:
                                 upstream,
                             )
                             continue
-                        raise ValueError(f"OpenRouter rate limit: {error_detail}")
+                        raise OpenRouterRateLimitedError(
+                            model=model,
+                            detail=error_detail,
+                        ) from e
                 
                 # Check for rate limit keywords in error message
                 if any(keyword in error_detail.lower() for keyword in ["rate limit", "too many requests", "rate_limit"]):
@@ -1357,6 +1468,11 @@ class OpenRouterClient:
             logger.error(f"Error closing OpenRouter client: {e}")
 
 
+def openrouter_free_tier_resets_at() -> Optional[int]:
+    """Return the active daily free-tier reset epoch shared by every OpenRouter client."""
+    return OpenRouterClient.free_tier_resets_at()
+
+
 class OpenRouterInvalidResponseError(ValueError):
     """
     Raised when OpenRouter returns a non-JSON (or otherwise malformed) response body
@@ -1429,6 +1545,53 @@ class RateLimitError(Exception):
         super().__init__(message)
         self.model = model
         self.retry_after = retry_after
+
+
+class OpenRouterUsageLimitError(RateLimitError):
+    """OpenRouter's account-wide daily free-model limit, with a credible reset.
+
+    A ``RateLimitError`` so existing rate-limit handlers stay safe, but it names
+    the whole free tier (every ``:free`` model and ``openrouter/free``), so the
+    manager routes it into the provider-wide stop-aware cooldown instead of
+    per-model rotation. Attributes match the shared timed-cooldown contract.
+    """
+
+    # The cooldown is keyed on OpenRouter; only free-tier routes consult it.
+    provider = "openrouter"
+    provider_label = OPENROUTER_FREE_TIER_LABEL
+    plan_type = ""
+
+    def __init__(self, *, model: str, resets_at: int):
+        self.resets_at = int(resets_at)
+        super().__init__(
+            "OpenRouter daily free-model limit reached; "
+            f"resets in {self.resets_in_seconds} seconds.",
+            model=model,
+            retry_after=float(self.resets_at),
+        )
+
+    @property
+    def resets_in_seconds(self) -> int:
+        return max(1, self.resets_at - int(time.time()))
+
+
+class OpenRouterRateLimitedError(Exception):
+    """A paid OpenRouter route stayed throttled (HTTP 429) after adapter retries.
+
+    Typed so the workflow retries it as a transient provider failure; it is
+    never a ``ValueError`` that role code could record as a semantic rejection.
+    """
+
+    def __init__(self, *, model: str, detail: str):
+        self.model = model
+        self.detail = sanitize_provider_error_text(detail)
+        self.safe_message = (
+            "OpenRouter rate limit (HTTP 429) persisted after retries"
+            + (f": {self.detail}" if self.detail else ".")
+        )
+        super().__init__(
+            f"OpenRouter rate limit (HTTP 429) persisted after retries for model '{model}'."
+        )
 
 
 class FreeModelExhaustedError(Exception):

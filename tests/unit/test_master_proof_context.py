@@ -1,4 +1,4 @@
-"""Verified master proofs in model context: solved template, expansion, and fit order."""
+"""Verified proofs in model context: outlines, expansion, and fit order."""
 from __future__ import annotations
 
 import json
@@ -9,33 +9,41 @@ from pathlib import Path
 import backend.autonomous.memory.proof_database as proof_database_module
 from backend.aggregator.core.rag_manager import RAGManager
 from backend.shared import master_proof_context as context
+from backend.shared import proof_outline
 from backend.shared.master_proof_context import (
-    MASTER_PROOF_LIST_NOTICE,
+    ASSISTANT_MEMORY_END,
+    ASSISTANT_MEMORY_START,
+    PROOF_OUTLINE_CLOSED_NOTICE,
+    PROOF_OUTLINE_NOTICE,
     PROOFS_BLOCK_END,
     PROOFS_BLOCK_START,
     ContextPart,
     apply_expansion_result,
+    assistant_memory_part,
     build_review_prompt,
     build_solved_template,
+    entry_end_marker,
     fit_review_prompt,
+    inline_full_proofs,
     list_declarations,
-    lookup_master_proof,
-    master_proof_handle,
+    lookup_proof,
     note_context_part,
     noted_context_parts,
     offered_handles,
+    outline_start_line,
     parse_expansion_request,
     parse_review_selection,
+    proof_handle,
     proofs_list_part,
-    render_master_proof_entry,
+    render_proof_entry,
     select_declarations,
     summary_from_state_payload,
 )
 from backend.shared.master_proof_expansion import (
     MASTER_PROOF_EXPANSION_EVENT,
     ExpansionCall,
-    offers_master_proof_expansion,
-    resolve_master_proof_expansions,
+    offers_proof_expansion,
+    resolve_proof_expansions,
 )
 from backend.shared.models import DocumentChunk, MasterProofStep, MasterProofSummary
 
@@ -47,14 +55,22 @@ lemma helper (n : Nat) : n = n := by
   rfl
 
 lemma step_one (n : Nat) : n + 0 = n := by
-  simp
+  have h : n + 0 = n := by
+    simp
+  exact h
 
 lemma step_two (n : Nat) :
     0 + n = n := by
-  simp
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    omega
 
 theorem master (n : Nat) : n + 0 = n ∧ 0 + n = n := by
-  exact ⟨step_one n, step_two n⟩
+  constructor
+  · have first := step_one n
+    exact first
+  · exact step_two n
 """
 SUMMARY = MasterProofSummary(
     master_key="key",
@@ -63,10 +79,40 @@ SUMMARY = MasterProofSummary(
     total_attempts=7,
     steps=[
         MasterProofStep(name="step_one", signature="lemma step_one (n : Nat) : n + 0 = n", failed_attempts=2),
-        MasterProofStep(name="step_two", signature="lemma step_two (n : Nat) : 0 + n = n"),
+        MasterProofStep(name="step_two", signature="lemma step_two (n : Nat) : 0 + n = n", parent="step_one"),
     ],
 )
-HANDLE = master_proof_handle(MASTER_CODE.strip())
+HANDLE = proof_handle(MASTER_CODE.strip())
+STEP_ONE_FULL = (
+    "lemma step_one (n : Nat) : n + 0 = n := by\n  have h : n + 0 = n := by\n    simp\n  exact h"
+)
+STEP_TWO_FULL = (
+    "lemma step_two (n : Nat) :\n    0 + n = n := by\n  induction n with\n"
+    "  | zero => rfl\n  | succ k ih =>\n    omega"
+)
+# An individual proof long enough that its outline hides code and saves at least
+# MIN_OUTLINE_SAVING_CHARS characters and MIN_OUTLINE_SAVING_RATIO of the code.
+_SIMP_ALL = "simp only [Nat.add_zero, Nat.zero_add, Nat.add_comm, Nat.add_assoc, Nat.add_left_comm]"
+LONG_CODE = f"""theorem add_zero_twice (n : Nat) : n + 0 + 0 = n := by
+  have h1 : n + 0 = n := by
+    rw [Nat.add_zero]
+    omega
+    {_SIMP_ALL}
+  have h2 : n + 0 + 0 = n + 0 := by
+    simp only [Nat.add_zero]
+    {_SIMP_ALL}
+  have h3 : n + 0 + 0 = n := by
+    rw [h2]
+    {_SIMP_ALL}
+    {_SIMP_ALL}
+    exact h1
+  exact h3"""
+# A proof whose outline would hide code but save too little to be worth it.
+SMALL_SAVING_CODE = """theorem add_zero_once (n : Nat) : n + 0 = n := by
+  have h1 : n + 0 = n := by
+    rw [Nat.add_zero]
+  exact h1"""
+SHORT_CODE = "theorem small : True := by\n  trivial"
 
 
 def _response(text: str) -> dict:
@@ -77,37 +123,79 @@ def _text(response: dict) -> str:
     return response["choices"][0]["message"]["content"]
 
 
-def _proofs_block(extra: str = "") -> str:
-    entry = render_master_proof_entry(
+def _master_entry() -> list[str]:
+    entry, offered = render_proof_entry(
         heading="PROOF 1 [Mathematical Discovery]",
         proof_id="proof_001",
         theorem_name="master",
         theorem_statement="Both additions with zero are the identity.",
         lean_code=MASTER_CODE.strip(),
+        proof_kind="master_proof",
         summary=SUMMARY,
         source_line="Source: brainstorm topic_001",
     )
-    return "\n".join([PROOFS_BLOCK_START, MASTER_PROOF_LIST_NOTICE, *entry, "---", extra, PROOFS_BLOCK_END])
+    assert offered
+    return entry
+
+
+def _proofs_block(extra: str = "") -> str:
+    return "\n".join(
+        [PROOFS_BLOCK_START, PROOF_OUTLINE_NOTICE, *_master_entry(), "---", extra, PROOFS_BLOCK_END]
+    )
+
+
+def _expanded_section(review: str) -> str:
+    """The expanded proof shown in a review prompt, without the quoted original task."""
+    return review.split("EXPANDED PROOF ", 1)[1]
 
 
 class SolvedTemplateTests(unittest.TestCase):
-    def test_template_shows_steps_as_solved_and_hides_every_proof(self):
+    def test_template_labels_steps_and_main_theorem_and_hides_nested_proofs(self):
         template = build_solved_template(MASTER_CODE, SUMMARY)
 
-        self.assertIn("lemma step_one (n : Nat) : n + 0 = n := by", template)
-        self.assertIn("lemma step_two (n : Nat) : 0 + n = n := by", template)
-        self.assertEqual(template.count("sorry  -- SOLVED: Lean 4 verified, proof hidden"), 2)
-        self.assertIn("theorem master (n : Nat) : n + 0 = n ∧ 0 + n = n := by", template)
-        self.assertIn("-- VERIFIED: proved from the solved steps above", template)
-        self.assertIn("Hidden: 1 definitions, 1 supporting lemmas", template)
-        # No proof body, supporting lemma, or definition leaks into the template.
-        for hidden in ("simp", "rfl", "helper", "weight", "exact ⟨"):
+        self.assertIn("-- solved step\nlemma step_one (n : Nat) : n + 0 = n := by", template)
+        self.assertIn(
+            "-- solved step (part of step_one)\nlemma step_two (n : Nat) : 0 + n = n := by", template
+        )
+        self.assertEqual(template.count("-- solved step"), 2)
+        self.assertIn(
+            "-- master theorem\ntheorem master (n : Nat) : n + 0 = n ∧ 0 + n = n := by", template
+        )
+        # The first layer of each proof is shown; every nested sub-proof is hidden.
+        self.assertIn("  have h : n + 0 = n := by sorry  -- hidden\n  exact h", template)
+        self.assertIn("  | succ k ih => sorry  -- hidden", template)
+        self.assertIn("  · have first := step_one n  -- 1 more line hidden", template)
+        self.assertIn("  · exact step_two n", template)
+        for hidden in ("simp", "omega", "exact first"):
             self.assertNotIn(hidden, template)
+        # Within the budget, supporting declarations are listed too, in file order.
+        self.assertLess(template.index("def weight"), template.index("lemma helper"))
+        self.assertLess(template.index("lemma helper"), template.index("lemma step_one"))
+        self.assertNotIn("Not listed", template)
+
+    def test_a_small_budget_drops_depth_before_declarations_and_counts_what_is_left_out(self):
+        template = build_solved_template(MASTER_CODE, SUMMARY, budget_chars=300)
+        # The main theorem and every solved step are always listed.
+        for name in ("lemma step_one", "lemma step_two", "theorem master"):
+            self.assertIn(name, template)
+        self.assertIn("lemma step_two (n : Nat) : 0 + n = n := by\n  sorry  -- hidden", template)
+        self.assertNotIn("def weight", template)
+        self.assertNotIn("lemma helper", template)
+        self.assertIn("-- Not listed: 1 definitions and 1 lemmas", template)
+
+    def test_no_budget_outlines_every_declaration_one_layer_deep(self):
+        tight = build_solved_template(MASTER_CODE, SUMMARY, budget_chars=1)
+        unbounded = build_solved_template(MASTER_CODE, SUMMARY, budget_chars=0)
+        self.assertIn("Not listed", tight)
+        self.assertNotIn("Not listed", unbounded)
+        self.assertIn("def weight (n : Nat) : Nat := n + 1", unbounded)
+        self.assertIn("  have h : n + 0 = n := by sorry  -- hidden", unbounded)
 
     def test_template_without_a_recorded_scaffold_treats_every_lemma_as_a_step(self):
         template = build_solved_template(MASTER_CODE, None)
-        self.assertEqual(template.count("-- SOLVED"), 3)
-        self.assertIn("theorem master", template)
+        self.assertEqual(template.count("-- solved step"), 3)
+        self.assertIn("-- solved step\nlemma helper", template)
+        self.assertIn("-- master theorem\ntheorem master", template)
 
     def test_summary_is_read_from_a_master_proof_state_document(self):
         summary = summary_from_state_payload(
@@ -141,24 +229,267 @@ class SolvedTemplateTests(unittest.TestCase):
         found, unknown = select_declarations(MASTER_CODE, ["step_two", "definitions", "missing", "Ns.helper"])
         self.assertEqual([item.name for item in found], ["weight", "helper", "step_two"])
         self.assertEqual(unknown, ["missing"])
-        self.assertIn("simp", found[-1].text)
+        self.assertEqual(found[-1].text, STEP_TWO_FULL)
+
+
+class RenderProofEntryTests(unittest.TestCase):
+    def test_a_short_individual_proof_is_shown_in_full_and_not_offered(self):
+        lines, offered = render_proof_entry(
+            heading="PROOF 2 [Mathematical Discovery]",
+            proof_id="proof_002",
+            theorem_name="small",
+            theorem_statement="True holds.",
+            lean_code=SHORT_CODE,
+            source_line="Source: paper paper_001",
+        )
+        self.assertFalse(offered)
+        self.assertEqual(
+            lines,
+            [
+                "PROOF 2 [Mathematical Discovery]: True holds.",
+                "Source: paper paper_001",
+                "Lean 4 Code:",
+                SHORT_CODE,
+            ],
+        )
+        text = "\n".join(lines)
+        self.assertNotIn("pf_", text)
+        self.assertEqual(offered_handles(text), [])
+
+    def test_a_long_individual_proof_is_outlined_registered_and_offered(self):
+        lines, offered = render_proof_entry(
+            heading="PROOF 3 [Mathematical Discovery]",
+            proof_id="proof_003",
+            theorem_name="add_zero_twice",
+            theorem_statement="Adding zero twice changes nothing.",
+            lean_code=LONG_CODE,
+        )
+        handle = proof_handle(LONG_CODE)
+        self.assertTrue(offered)
+        self.assertRegex(handle, r"^pf_[0-9a-f]{12}$")
+        self.assertEqual(
+            lines[0], f"PROOF 3 [Mathematical Discovery] (id {handle}): Adding zero twice changes nothing."
+        )
+        self.assertEqual(lines[1], outline_start_line(handle))
+        self.assertEqual(lines[1], f"Outline of proof {handle}:")
+        self.assertEqual(lines[-1], entry_end_marker(handle))
+        self.assertEqual(lines[-1], f"[end of proof {handle}]")
+        outline = lines[2]
+        self.assertIn("  have h1 : n + 0 = n := by sorry  -- hidden", outline)
+        self.assertIn("  exact h3", outline)
+        self.assertNotIn("rw [Nat.add_zero]", outline)
+        self.assertLessEqual(
+            len(outline), len(LONG_CODE) - proof_outline.MIN_OUTLINE_SAVING_CHARS
+        )
+        self.assertNotIn("MASTER PROOF", lines[0])
+
+        registered = lookup_proof(handle)
+        self.assertEqual(
+            (registered.proof_id, registered.lean_code, registered.proof_kind),
+            ("proof_003", LONG_CODE, "individual"),
+        )
+        self.assertEqual(offered_handles("\n".join(lines)), [handle])
+
+    def test_an_outline_that_saves_too_little_shows_the_full_code(self):
+        # The outline would hide one nested line, but saves under the threshold.
+        _text, is_outline = proof_outline.outline_or_full(SMALL_SAVING_CODE, main_name="add_zero_once")
+        self.assertFalse(is_outline)
+        handle = proof_handle(SMALL_SAVING_CODE)
+        lines, offered = render_proof_entry(
+            heading="PROOF 4 [Mathematical Discovery]",
+            proof_id="proof_004",
+            theorem_name="add_zero_once",
+            theorem_statement="Adding zero once changes nothing.",
+            lean_code=SMALL_SAVING_CODE,
+        )
+        self.assertFalse(offered)
+        self.assertEqual(lines[-2:], ["Lean 4 Code:", SMALL_SAVING_CODE])
+        self.assertEqual(offered_handles("\n".join(lines)), [])
+        self.assertNotIn(handle, "\n".join(lines))
+
+    def test_a_master_proof_that_hides_nothing_is_shown_in_full(self):
+        code = "lemma step_one : True := trivial\n\ntheorem master : True := step_one"
+        lines, offered = render_proof_entry(
+            heading="PROOF 5 [Mathematical Discovery]",
+            proof_id="proof_005",
+            theorem_name="master",
+            theorem_statement="True holds.",
+            lean_code=code,
+            proof_kind="master_proof",
+            summary=MasterProofSummary(
+                master_key="tiny",
+                root_theorem_name="master",
+                steps=[MasterProofStep(name="step_one", signature="lemma step_one : True")],
+            ),
+        )
+        self.assertFalse(offered)
+        self.assertEqual(lines[-2:], ["Lean 4 Code:", code])
+        self.assertEqual(offered_handles("\n".join(lines)), [])
+
+    def test_a_master_proof_is_always_outlined_with_its_label(self):
+        lines = _master_entry()
+        self.assertEqual(
+            lines[0],
+            f"PROOF 1 [Mathematical Discovery] (MASTER PROOF, id {HANDLE}): "
+            "Both additions with zero are the identity.",
+        )
+        self.assertEqual(lines[1], "Source: brainstorm topic_001")
+        self.assertEqual(lines[2], f"Outline of proof {HANDLE}:")
+        self.assertEqual(lines[3], build_solved_template(MASTER_CODE.strip(), SUMMARY))
+        self.assertEqual(lookup_proof(HANDLE).proof_kind, "master_proof")
+
+    def test_the_heading_may_leave_out_the_statement(self):
+        lines, _offered = render_proof_entry(
+            heading="GROUP MEMBER proof_003",
+            proof_id="proof_003",
+            theorem_name="add_zero_twice",
+            theorem_statement="Adding zero twice changes nothing.",
+            lean_code=LONG_CODE,
+            statement_in_heading=False,
+        )
+        self.assertEqual(lines[0], f"GROUP MEMBER proof_003 (id {proof_handle(LONG_CODE)})")
+
+
+class InlineFullProofsTests(unittest.TestCase):
+    def _prompt(self) -> tuple[str, str]:
+        individual, offered = render_proof_entry(
+            heading="PROOF 2 [Mathematical Discovery]",
+            proof_id="proof_003",
+            theorem_name="add_zero_twice",
+            theorem_statement="Adding zero twice changes nothing.",
+            lean_code=LONG_CODE,
+        )
+        self.assertTrue(offered)
+        prompt = "\n".join(
+            [
+                "TASK",
+                PROOFS_BLOCK_START,
+                PROOF_OUTLINE_NOTICE,
+                *_master_entry(),
+                "---",
+                *individual,
+                "---",
+                PROOFS_BLOCK_END,
+            ]
+        )
+        return prompt, proof_handle(LONG_CODE)
+
+    def test_individual_proofs_are_inlined_in_full_when_they_fit(self):
+        prompt, handle = self._prompt()
+        inlined = inline_full_proofs(prompt, lambda text: True)
+
+        self.assertIn(f"Lean 4 Code:\n{LONG_CODE}\n[closed proof {handle}]", inlined)
+        self.assertNotIn(outline_start_line(handle), inlined)
+        # The master proof stays its solved template.
+        self.assertIn(outline_start_line(HANDLE), inlined)
+        self.assertIn("-- master theorem", inlined)
+        self.assertNotIn(STEP_ONE_FULL, inlined)
+        self.assertIn(f"[closed proof {HANDLE}]", inlined)
+        # Such a call has no expansion step: the offer notice becomes the closed
+        # notice (still explaining hidden code) and every offer is closed.
+        self.assertNotIn(PROOF_OUTLINE_NOTICE, inlined)
+        self.assertEqual(inlined.count(PROOF_OUTLINE_CLOSED_NOTICE), 1)
+        self.assertNotIn("expand_proof", inlined)
+        self.assertEqual(offered_handles(inlined), [])
+        self.assertFalse(offers_proof_expansion([{"role": "user", "content": inlined}]))
+
+    def test_an_individual_proof_that_does_not_fit_stays_an_outline(self):
+        prompt, handle = self._prompt()
+        inlined = inline_full_proofs(prompt, lambda text: False)
+
+        self.assertIn(outline_start_line(handle), inlined)
+        self.assertIn("have h1 : n + 0 = n := by sorry  -- hidden", inlined)
+        self.assertNotIn("rw [Nat.add_zero]", inlined)
+        self.assertIn(f"[closed proof {handle}]", inlined)
+        self.assertNotIn(PROOF_OUTLINE_NOTICE, inlined)
+        self.assertEqual(offered_handles(inlined), [])
+        self.assertLess(len(inlined), len(prompt))
+
+    def test_each_entry_is_inlined_only_if_it_fits(self):
+        prompt, handle = self._prompt()
+        other_code = LONG_CODE.replace("add_zero_twice", "add_zero_twice_again")
+        other, offered = render_proof_entry(
+            heading="PROOF 3 [Mathematical Discovery]",
+            proof_id="proof_004",
+            theorem_name="add_zero_twice_again",
+            theorem_statement="Adding zero twice still changes nothing.",
+            lean_code=other_code,
+        )
+        self.assertTrue(offered)
+        other_handle = proof_handle(other_code)
+        prompt = prompt.replace(PROOFS_BLOCK_END, "\n".join([*other, "---", PROOFS_BLOCK_END]))
+        self.assertEqual(offered_handles(prompt), [HANDLE, handle, other_handle])
+
+        # The first proof's full code is too large for this call; the second's is not.
+        inlined = inline_full_proofs(prompt, lambda text: LONG_CODE not in text)
+        self.assertIn(outline_start_line(handle), inlined)
+        self.assertNotIn(LONG_CODE, inlined)
+        self.assertIn(f"Lean 4 Code:\n{other_code}\n[closed proof {other_handle}]", inlined)
+        self.assertEqual(offered_handles(inlined), [])
+
+    def _listed_twice(self) -> tuple[str, str]:
+        """The same proof in the proofs list and again in Assistant memory."""
+        prompt, handle = self._prompt()
+        individual, _offered = render_proof_entry(
+            heading="SUPPORT 1",
+            proof_id="proof_003",
+            theorem_name="add_zero_twice",
+            theorem_statement="Adding zero twice changes nothing.",
+            lean_code=LONG_CODE,
+        )
+        memory = "\n".join([ASSISTANT_MEMORY_START, *individual, ASSISTANT_MEMORY_END])
+        return f"{prompt}\n{memory}", handle
+
+    def test_every_listing_of_a_proof_is_inlined(self):
+        prompt, handle = self._listed_twice()
+        self.assertEqual(prompt.count(outline_start_line(handle)), 2)
+        inlined = inline_full_proofs(prompt, lambda text: True)
+        self.assertEqual(inlined.count(f"Lean 4 Code:\n{LONG_CODE}\n[closed proof {handle}]"), 2)
+        self.assertNotIn(outline_start_line(handle), inlined)
+        self.assertNotIn(entry_end_marker(handle), inlined)
+        # The Assistant memory block is still whole after inlining.
+        self.assertIn(LONG_CODE, assistant_memory_part(inlined).text)
+
+    def test_a_proof_is_inlined_only_if_all_its_listings_fit(self):
+        prompt, handle = self._listed_twice()
+        # Room for one copy of the full code, not two: both listings stay outlines.
+        inlined = inline_full_proofs(prompt, lambda text: text.count(LONG_CODE) < 2)
+        self.assertNotIn(LONG_CODE, inlined)
+        self.assertEqual(inlined.count(outline_start_line(handle)), 2)
+        self.assertEqual(inlined.count(f"[closed proof {handle}]"), 2)
+        self.assertEqual(offered_handles(inlined), [])
+
+    def test_a_copied_start_line_without_its_own_entry_is_left_alone(self):
+        prompt, handle = self._prompt()
+        # A stray start line before another proof's entry must not be used as its start.
+        stray = f"QUOTED: {outline_start_line(handle)}\n"
+        prompt = prompt.replace("TASK\n", f"TASK\n{stray}", 1)
+        inlined = inline_full_proofs(prompt, lambda text: True)
+        self.assertIn(stray, inlined)
+        self.assertIn(f"Lean 4 Code:\n{LONG_CODE}\n[closed proof {handle}]", inlined)
+        self.assertIn("-- master theorem", inlined)
 
 
 class ExpansionContractTests(unittest.TestCase):
     def test_only_a_bare_request_is_an_expansion_request(self):
-        request = parse_expansion_request(json.dumps({"expand_master_proof": HANDLE}))
+        request = parse_expansion_request(json.dumps({"expand_proof": HANDLE}))
         self.assertEqual((request.handle, request.declarations), (HANDLE, ()))
         partial = parse_expansion_request(
-            json.dumps({"expand_master_proof": HANDLE, "declarations": ["step_one", "definitions"]})
+            json.dumps({"expand_proof": HANDLE, "declarations": ["step_one", "definitions"]})
         )
         self.assertEqual(partial.declarations, ("step_one", "definitions"))
         # A role answer that merely mentions the key is the role's answer.
-        self.assertIsNone(
-            parse_expansion_request(json.dumps({"expand_master_proof": HANDLE, "submission": "text"}))
-        )
-        self.assertIsNone(parse_expansion_request(json.dumps({"expand_master_proof": "proof_001"})))
+        self.assertIsNone(parse_expansion_request(json.dumps({"expand_proof": HANDLE, "submission": "text"})))
+        self.assertIsNone(parse_expansion_request(json.dumps({"expand_proof": "proof_001"})))
+        self.assertIsNone(parse_expansion_request(json.dumps({"expand_proof": "mp_55f150907c5d"})))
         self.assertIsNone(parse_expansion_request('{"decision": "accept"}'))
-        self.assertIsNone(parse_expansion_request("not json expand_master_proof"))
+        self.assertIsNone(parse_expansion_request("not json expand_proof"))
+
+    def test_the_old_master_proof_request_key_is_not_a_request(self):
+        self.assertIsNone(parse_expansion_request(json.dumps({"expand_master_proof": HANDLE})))
+        self.assertIsNone(
+            parse_expansion_request(json.dumps({"expand_master_proof": HANDLE, "declarations": ["step_one"]}))
+        )
 
     def test_review_reply_contract(self):
         selection = parse_review_selection('{"keep_declarations": ["step_one"], "notes": "reuse"}')
@@ -170,17 +501,25 @@ class ExpansionContractTests(unittest.TestCase):
     def test_entry_registers_the_proof_and_offers_then_withdraws_expansion(self):
         block = _proofs_block()
         self.assertEqual(offered_handles(block), [HANDLE])
-        self.assertEqual(lookup_master_proof(HANDLE).lean_code, MASTER_CODE.strip())
+        self.assertEqual(lookup_proof(HANDLE).lean_code, MASTER_CODE.strip())
         self.assertNotIn("simp", block)
         self.assertIn(f"(MASTER PROOF, id {HANDLE})", block)
-        self.assertTrue(offers_master_proof_expansion([{"role": "user", "content": block}]))
+        self.assertTrue(offers_proof_expansion([{"role": "user", "content": block}]))
 
         kept = apply_expansion_result(block, HANDLE, "RESULT", keep_offer=True)
         self.assertEqual(offered_handles(kept), [HANDLE])
         closed = apply_expansion_result(block, HANDLE, "RESULT")
         self.assertEqual(offered_handles(closed), [])
-        self.assertIn("RESULT\n[end of master proof", closed)
-        self.assertFalse(offers_master_proof_expansion([{"role": "user", "content": closed}]))
+        self.assertIn(
+            f"RESULT\n[end of proof {HANDLE}; its expansion was already used for this task]", closed
+        )
+        self.assertFalse(offers_proof_expansion([{"role": "user", "content": closed}]))
+
+    def test_a_proof_listed_twice_closes_everywhere_once_expanded(self):
+        doubled = f"{_proofs_block()}\nASSISTANT\n{entry_end_marker(HANDLE)}"
+        closed = apply_expansion_result(doubled, HANDLE, "RESULT")
+        self.assertEqual(offered_handles(closed), [])
+        self.assertEqual(closed.count("its expansion was already used for this task"), 2)
 
     def test_noted_context_is_kept_per_kind_and_ignores_small_text(self):
         note_context_part("papers", "short")
@@ -192,32 +531,95 @@ class ExpansionContractTests(unittest.TestCase):
         self.assertEqual(len(parts), before + 2)
         self.assertEqual([part.kind for part in parts[-2:]], ["papers", "brainstorms"])
 
+    def test_assistant_memory_block_is_found_whole(self):
+        block = f"{ASSISTANT_MEMORY_START}\nsupport one\nsupport two\n{ASSISTANT_MEMORY_END}"
+        part = assistant_memory_part(f"TASK\n---\n{block}\nAFTER")
+        self.assertEqual((part.kind, part.text), ("assistant", block))
+        self.assertIsNone(assistant_memory_part("TASK without memory"))
+        self.assertIsNone(assistant_memory_part(f"{ASSISTANT_MEMORY_START}\nunterminated"))
+
+    def test_assistant_memory_is_the_last_block_in_the_prompt(self):
+        # A quoted copy of the start line earlier in the task is not the real block.
+        quoted = f"{ASSISTANT_MEMORY_START}\nquoted support\n{ASSISTANT_MEMORY_END}"
+        real = f"{ASSISTANT_MEMORY_START}\nreal support\n{ASSISTANT_MEMORY_END}"
+        part = assistant_memory_part(f"TASK\n{quoted}\nPAPER\n{real}\nEND")
+        self.assertEqual(part.text, real)
+        stray = assistant_memory_part(f"TASK mentions {ASSISTANT_MEMORY_START} once\n{real}")
+        self.assertEqual(stray.text, real)
+
+    def test_code_registered_as_a_master_proof_keeps_its_master_kind(self):
+        code = MASTER_CODE.strip() + "\n-- registry kind test"
+        handle = context.register_proof(
+            proof_id="proof_m", theorem_name="master", theorem_statement="s",
+            lean_code=code, proof_kind="master_proof",
+        )
+        again = context.register_proof(
+            proof_id="", theorem_name="", theorem_statement="", lean_code=code,
+        )
+        self.assertEqual(again, handle)
+        registered = lookup_proof(handle)
+        self.assertEqual(registered.proof_kind, "master_proof")
+        # Empty fields fall back to what was registered before.
+        self.assertEqual((registered.proof_id, registered.theorem_name), ("proof_m", "master"))
+        # So a tool call never inlines its full file, wherever it is listed.
+        prompt = "\n".join(
+            [PROOFS_BLOCK_START, PROOF_OUTLINE_NOTICE, outline_start_line(handle), "outline",
+             entry_end_marker(handle), PROOFS_BLOCK_END]
+        )
+        inlined = inline_full_proofs(prompt, lambda text: True)
+        self.assertNotIn(code, inlined)
+        self.assertIn(f"outline\n[closed proof {handle}]", inlined)
+
+    def test_the_registry_forgets_the_oldest_proof_beyond_its_limit(self):
+        self.assertEqual(context.MAX_REGISTERED_PROOFS, 2048)
+        first = context.register_proof(
+            proof_id="p_first", theorem_name="t", theorem_statement="s", lean_code="registry first"
+        )
+        for index in range(context.MAX_REGISTERED_PROOFS):
+            context.register_proof(
+                proof_id=f"p_{index}", theorem_name="t", theorem_statement="s",
+                lean_code=f"registry filler {index}",
+            )
+        self.assertIsNone(lookup_proof(first))
+        self.assertIsNotNone(lookup_proof(proof_handle("registry filler 0")))
+        self.assertIsNotNone(lookup_proof(proof_handle(f"registry filler {context.MAX_REGISTERED_PROOFS - 1}")))
+
 
 class ReviewFitTests(unittest.IsolatedAsyncioTestCase):
-    """Other context makes room in the order proofs list, papers, brainstorms."""
+    """Other context makes room in the order Assistant memory, proofs list, papers, brainstorms."""
 
+    ASSISTANT = f"{ASSISTANT_MEMORY_START}\n" + "memory " * 300 + f"\n{ASSISTANT_MEMORY_END}"
     PROOFS = PROOFS_BLOCK_START + "\n" + "proofs " * 300 + "\n" + PROOFS_BLOCK_END
     PAPER = "paper " * 300
     BRAINSTORM = "brainstorm " * 300
 
-    def _task(self) -> str:
-        return f"ROLE INSTRUCTIONS\n{self.PROOFS}\nPAPER:\n{self.PAPER}\nBRAINSTORM:\n{self.BRAINSTORM}\nEND"
+    def _task(self, *, assistant: bool = False) -> str:
+        memory = f"\n{self.ASSISTANT}" if assistant else ""
+        return (
+            f"ROLE INSTRUCTIONS\n{self.PROOFS}\nPAPER:\n{self.PAPER}\nBRAINSTORM:\n{self.BRAINSTORM}"
+            f"{memory}\nEND"
+        )
 
     def _parts(self, task: str) -> list[ContextPart]:
-        return [
+        # Listed out of order on purpose: the drop order is fixed, not the list order.
+        parts = [
             proofs_list_part(task),
             ContextPart("brainstorms", self.BRAINSTORM),
             ContextPart("papers", self.PAPER),
         ]
+        memory = assistant_memory_part(task)
+        if memory is not None:
+            parts.append(memory)
+        return parts
 
-    async def _fit(self, limit: int):
+    async def _fit(self, limit: int, *, assistant: bool = False):
         calls: list[str] = []
 
         async def retrieve(kind, text, budget):
             calls.append(kind)
             return f"<{kind} excerpts>"
 
-        task = self._task()
+        task = self._task(assistant=assistant)
         fit = await fit_review_prompt(
             task_text=task,
             parts=self._parts(task),
@@ -240,6 +642,30 @@ class ReviewFitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<proofs excerpts>", fit.prompt)
         self.assertIn(self.PAPER, fit.prompt)
         self.assertIn(self.BRAINSTORM, fit.prompt)
+
+    async def test_assistant_memory_makes_room_before_the_proofs_list(self):
+        task = self._task(assistant=True)
+        fit, calls = await self._fit(len(task) - 1500, assistant=True)
+        self.assertEqual((fit.actions, calls), (["assistant:retrieval"], ["assistant"]))
+        self.assertNotIn(self.ASSISTANT, fit.prompt)
+        self.assertIn("[Assistant memory was moved to retrieval", fit.prompt)
+        self.assertIn("<assistant excerpts>", fit.prompt)
+        self.assertIn(self.PROOFS, fit.prompt)
+
+        all_moved, calls = await self._fit(700, assistant=True)
+        self.assertEqual(calls, ["assistant", "proofs", "papers", "brainstorms"])
+        self.assertEqual(
+            all_moved.actions,
+            ["assistant:retrieval", "proofs:retrieval", "papers:retrieval", "brainstorms:retrieval"],
+        )
+
+        # When excerpts must be cut too, Assistant memory's go first.
+        cut, _calls = await self._fit(len(all_moved.prompt) - 1, assistant=True)
+        self.assertEqual(
+            cut.actions, ["assistant:cut", "proofs:retrieval", "papers:retrieval", "brainstorms:retrieval"]
+        )
+        self.assertIn("[Assistant memory was removed to make room", cut.prompt)
+        self.assertIn("<proofs excerpts>", cut.prompt)
 
     async def test_papers_then_brainstorms_follow_in_order(self):
         fit, calls = await self._fit(len(self.BRAINSTORM) + 900)
@@ -313,7 +739,7 @@ class ExpansionFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_ordinary_answer_passes_through_untouched(self):
         answer = _response('{"submission": "idea"}')
-        self.assertIs(await resolve_master_proof_expansions(self._call([], []), answer), answer)
+        self.assertIs(await resolve_proof_expansions(self._call([], []), answer), answer)
         self.assertEqual((self.answer_prompts, self.events), ([], []))
 
     async def test_chosen_declarations_are_carried_verbatim_into_the_reissued_task(self):
@@ -321,18 +747,16 @@ class ExpansionFlowTests(unittest.IsolatedAsyncioTestCase):
             ['{"submission": "final"}'],
             ['{"keep_declarations": ["step_two", "not_real"], "notes": "reuse the zero-add step"}'],
         )
-        result = await resolve_master_proof_expansions(
-            call, _response(json.dumps({"expand_master_proof": HANDLE}))
-        )
+        result = await resolve_proof_expansions(call, _response(json.dumps({"expand_proof": HANDLE})))
 
         self.assertEqual(_text(result), '{"submission": "final"}')
         review = self.review_prompts[0][0]["content"]
-        self.assertIn("MASTER PROOF EXPANSION REVIEW", review)
+        self.assertTrue(review.startswith("PROOF EXPANSION REVIEW"))
         self.assertIn(MASTER_CODE.strip(), review)
         self.assertIn("TASK INSTRUCTIONS", review)
         reissued = self.answer_prompts[0]
-        self.assertIn("lemma step_two (n : Nat) :\n    0 + n = n := by\n  simp", reissued)
-        self.assertNotIn("lemma step_one (n : Nat) : n + 0 = n := by\n  simp", reissued)
+        self.assertIn(STEP_TWO_FULL, reissued)
+        self.assertNotIn(STEP_ONE_FULL, reissued)
         self.assertIn("Your review note: reuse the zero-add step", reissued)
         self.assertEqual(offered_handles(reissued), [])
         event, payload = self.events[0]
@@ -340,48 +764,82 @@ class ExpansionFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["outcome"], "carried")
         self.assertEqual(payload["kept_declarations"], ["step_two"])
         self.assertEqual(payload["workflow_mode"], "aggregator")
-        self.assertIn("carried 1 declaration into its task", payload["message"])
+        self.assertEqual(payload["proof_kind"], "master_proof")
+        self.assertEqual(
+            payload["message"],
+            "Proof expansion: the model viewed master proof `master` and carried 1 declaration into its task.",
+        )
+
+    async def test_an_individual_proof_outline_can_be_expanded_too(self):
+        individual, offered = render_proof_entry(
+            heading="PROOF 2 [Mathematical Discovery]",
+            proof_id="proof_003",
+            theorem_name="add_zero_twice",
+            theorem_statement="Adding zero twice changes nothing.",
+            lean_code=LONG_CODE,
+        )
+        self.assertTrue(offered)
+        handle = proof_handle(LONG_CODE)
+        self.prompt = "\n".join(
+            ["TASK INSTRUCTIONS", PROOFS_BLOCK_START, PROOF_OUTLINE_NOTICE, *individual, PROOFS_BLOCK_END]
+        )
+        call = self._call(['{"submission": "final"}'], ['{"keep_declarations": ["add_zero_twice"]}'])
+        await resolve_proof_expansions(call, _response(json.dumps({"expand_proof": handle})))
+
+        self.assertIn(LONG_CODE, _expanded_section(self.review_prompts[0][0]["content"]))
+        self.assertIn(LONG_CODE, self.answer_prompts[0])
+        payload = self.events[0][1]
+        self.assertEqual((payload["proof_kind"], payload["proof_id"]), ("individual", "proof_003"))
+        self.assertIn("viewed proof `add_zero_twice` and carried 1 declaration", payload["message"])
 
     async def test_partial_view_shows_only_the_requested_declarations(self):
         call = self._call(['{"submission": "final"}'], ['{"keep_declarations": []}'])
-        await resolve_master_proof_expansions(
+        await resolve_proof_expansions(
             call,
-            _response(json.dumps({"expand_master_proof": HANDLE, "declarations": ["step_one"]})),
+            _response(json.dumps({"expand_proof": HANDLE, "declarations": ["step_one"]})),
         )
-        review = self.review_prompts[0][0]["content"]
-        self.assertIn("lemma step_one (n : Nat) : n + 0 = n := by\n  simp", review)
-        self.assertNotIn("def weight", review)
+        expanded = _expanded_section(self.review_prompts[0][0]["content"])
+        self.assertIn(STEP_ONE_FULL, expanded)
+        self.assertNotIn("def weight", expanded)
+        self.assertNotIn("lemma step_two", expanded)
         self.assertEqual(self.events[0][1]["outcome"], "nothing_carried")
         self.assertIn("carried nothing forward", self.answer_prompts[0])
 
     async def test_a_malformed_review_gets_one_repair_then_carries_nothing(self):
         call = self._call(['{"submission": "final"}'], ["not json", "still not json"])
-        await resolve_master_proof_expansions(
-            call, _response(json.dumps({"expand_master_proof": HANDLE}))
-        )
+        await resolve_proof_expansions(call, _response(json.dumps({"expand_proof": HANDLE})))
         self.assertEqual(len(self.review_prompts), 2)
         self.assertEqual(self.review_prompts[1][1]["role"], "assistant")
         self.assertEqual(self.events[0][1]["outcome"], "nothing_carried")
 
-    async def test_a_second_request_for_the_same_master_proof_is_returned_to_the_role(self):
-        repeat = json.dumps({"expand_master_proof": HANDLE})
+    async def test_a_second_request_for_the_same_proof_is_returned_to_the_role(self):
+        repeat = json.dumps({"expand_proof": HANDLE})
         call = self._call([repeat], ['{"keep_declarations": ["step_one"]}'])
-        result = await resolve_master_proof_expansions(call, _response(repeat))
+        result = await resolve_proof_expansions(call, _response(repeat))
         self.assertEqual(_text(result), repeat)
         self.assertEqual(len(self.review_prompts), 1)
+
+    async def test_the_old_request_key_is_returned_to_the_role_unexpanded(self):
+        old = _response(json.dumps({"expand_master_proof": HANDLE}))
+        self.assertIs(await resolve_proof_expansions(self._call([], []), old), old)
+        self.assertEqual((self.review_prompts, self.events), ([], []))
 
     async def test_too_large_to_view_keeps_the_offer_for_named_declarations(self):
         # The full file never fits; a single declaration does.
         limit = len(self.prompt) + 900
-        partial = json.dumps({"expand_master_proof": HANDLE, "declarations": ["step_one"]})
+        partial = json.dumps({"expand_proof": HANDLE, "declarations": ["step_one"]})
         call = self._call(
             [partial, '{"submission": "final"}'],
             ['{"keep_declarations": ["step_one"]}'],
             limit=limit,
         )
         long_code = MASTER_CODE.strip() + "\n" + "\n".join(f"-- pad {i}" * 20 for i in range(200))
-        handle = context.register_master_proof(
-            proof_id="proof_009", theorem_name="master", theorem_statement="s", lean_code=long_code
+        handle = context.register_proof(
+            proof_id="proof_009",
+            theorem_name="master",
+            theorem_statement="s",
+            lean_code=long_code,
+            proof_kind="master_proof",
         )
         self.prompt = self.prompt.replace(HANDLE, handle)
         call.messages = [{"role": "user", "content": self.prompt}]
@@ -393,15 +851,13 @@ class ExpansionFlowTests(unittest.IsolatedAsyncioTestCase):
             return _response(call_answers.pop(0))
 
         call.generate = generate
-        result = await resolve_master_proof_expansions(
-            call, _response(json.dumps({"expand_master_proof": handle}))
-        )
+        result = await resolve_proof_expansions(call, _response(json.dumps({"expand_proof": handle})))
 
         self.assertEqual(_text(result), '{"submission": "final"}')
         self.assertEqual([payload["outcome"] for _event, payload in self.events], ["too_large", "carried"])
         self.assertIn("does not fit this role's context", self.answer_prompts[0])
         self.assertEqual(offered_handles(self.answer_prompts[0]), [handle])
-        self.assertIn("lemma step_one (n : Nat) : n + 0 = n := by\n  simp", self.answer_prompts[1])
+        self.assertIn(STEP_ONE_FULL, self.answer_prompts[1])
 
 
 class ExpansionAuditTests(unittest.IsolatedAsyncioTestCase):
@@ -446,20 +902,19 @@ class ExpansionAuditTests(unittest.IsolatedAsyncioTestCase):
             prompt,
             ['{"submission": "final"}'],
             ['{"keep_declarations": ["step_one"]}'],
-            lambda text: "MASTER PROOF EXPANSION REVIEW" in text or len(text) <= len(prompt),
+            lambda text: text.startswith("PROOF EXPANSION REVIEW") or len(text) <= len(prompt),
         )
-        result = await resolve_master_proof_expansions(
-            call, _response(json.dumps({"expand_master_proof": HANDLE}))
-        )
+        result = await resolve_proof_expansions(call, _response(json.dumps({"expand_proof": HANDLE})))
 
         self.assertEqual(_text(result), '{"submission": "final"}')
         reissued = prompts[0]
         self.assertLessEqual(len(reissued), len(prompt))
         self.assertEqual(offered_handles(reissued), [])
-        self.assertNotIn("expand_master_proof", reissued)
-        self.assertIn(f"[closed master proof {HANDLE}]", reissued)
-        self.assertFalse(offers_master_proof_expansion([{"role": "user", "content": reissued}]))
+        self.assertNotIn("expand_proof", reissued)
+        self.assertIn(f"[closed proof {HANDLE}]", reissued)
+        self.assertFalse(offers_proof_expansion([{"role": "user", "content": reissued}]))
         self.assertEqual(events[0][1]["outcome"], "no_room")
+        self.assertIn("so proof viewing was closed for this task", events[0][1]["message"])
 
     async def test_declarations_that_do_not_fit_are_dropped_whole_from_the_end(self):
         prompt = self._prompt()
@@ -468,7 +923,7 @@ class ExpansionAuditTests(unittest.IsolatedAsyncioTestCase):
         def fits(text: str) -> bool:
             counted.append(len(text))
             # Room for the result line and two short declarations, not all five.
-            return "MASTER PROOF EXPANSION REVIEW" in text or len(text) <= len(prompt) + 330
+            return text.startswith("PROOF EXPANSION REVIEW") or len(text) <= len(prompt) + 330
 
         call, prompts, events = self._call(
             prompt,
@@ -476,16 +931,15 @@ class ExpansionAuditTests(unittest.IsolatedAsyncioTestCase):
             ['{"keep_declarations": ["weight", "helper", "step_one", "step_two", "master"]}'],
             fits,
         )
-        await resolve_master_proof_expansions(
-            call, _response(json.dumps({"expand_master_proof": HANDLE}))
-        )
+        await resolve_proof_expansions(call, _response(json.dumps({"expand_proof": HANDLE})))
 
         payload = events[0][1]
         self.assertEqual(payload["outcome"], "carried")
         self.assertEqual(payload["kept_declarations"], ["weight", "helper"])
         self.assertEqual(payload["omitted_count"], 3)
         self.assertIn("def weight (n : Nat) : Nat := n + 1", prompts[0])
-        self.assertNotIn("exact ⟨step_one n, step_two n⟩", prompts[0])
+        self.assertNotIn(STEP_ONE_FULL, prompts[0])
+        self.assertNotIn("exact first", prompts[0])
         self.assertIn("3 further chosen declaration(s) were left out", prompts[0])
         # Bisection, not one count per dropped declaration.
         self.assertLessEqual(len(counted), 8)
@@ -496,9 +950,7 @@ class ExpansionAuditTests(unittest.IsolatedAsyncioTestCase):
             call, _prompts, events = self._call(
                 self._prompt(), ['{"submission": "final"}'], ['{"keep_declarations": []}'], lambda text: True
             )
-            await resolve_master_proof_expansions(
-                call, _response(json.dumps({"expand_master_proof": HANDLE}))
-            )
+            await resolve_proof_expansions(call, _response(json.dumps({"expand_proof": HANDLE})))
             ids.append(events[0][1]["event_id"])
         self.assertEqual(len(set(ids)), 2)
         self.assertTrue(all(HANDLE in event_id for event_id in ids))
@@ -538,7 +990,15 @@ class ExpansionAuditTests(unittest.IsolatedAsyncioTestCase):
         closed = context.withdraw_expansion_offers(prompt)
         self.assertLess(len(closed), len(prompt))
         self.assertEqual(offered_handles(closed), [])
-        self.assertIn("Solved master proof template", closed)
+        self.assertNotIn(PROOF_OUTLINE_NOTICE, closed)
+        # The notice is replaced, not deleted: hidden code is still explained.
+        self.assertEqual(closed.count(PROOF_OUTLINE_CLOSED_NOTICE), 1)
+        self.assertLess(closed.index(PROOF_OUTLINE_CLOSED_NOTICE), closed.index("-- master theorem"))
+        self.assertNotIn("expand_proof", closed)
+        self.assertIn("never an unproved part", closed)
+        self.assertIn("-- master theorem", closed)
+        self.assertIn(f"Outline of proof {HANDLE}:", closed)
+        self.assertIn(f"[closed proof {HANDLE}]", closed)
 
 
 class ProofListInjectionTests(unittest.IsolatedAsyncioTestCase):
@@ -562,6 +1022,14 @@ class ProofListInjectionTests(unittest.IsolatedAsyncioTestCase):
             **extra,
         }
 
+    def _master_record(self) -> dict:
+        return self._record(
+            "proof_001",
+            MASTER_CODE.strip(),
+            proof_kind="master_proof",
+            master_proof=SUMMARY.model_dump(mode="json"),
+        )
+
     def _database(self, records: list[dict]):
         for record in records:
             (self.directory / f"proof_{record['proof_id']}.json").write_text(
@@ -571,39 +1039,49 @@ class ProofListInjectionTests(unittest.IsolatedAsyncioTestCase):
         database.set_base_dir(self.directory)
         return database
 
-    async def test_master_proof_enters_as_statement_and_solved_template_only(self):
-        individual_code = "theorem small : True := by\n  trivial"
+    async def test_proofs_enter_as_outlines_and_short_proofs_in_full(self):
         database = self._database(
             [
-                self._record(
-                    "proof_001",
-                    MASTER_CODE.strip(),
-                    proof_kind="master_proof",
-                    master_proof=SUMMARY.model_dump(mode="json"),
-                ),
-                self._record("proof_002", individual_code),
+                self._master_record(),
+                self._record("proof_002", SHORT_CODE, theorem_name="small"),
+                self._record("proof_003", LONG_CODE, theorem_name="add_zero_twice"),
             ]
         )
         await database.initialize()
         block = database.get_novel_proofs_for_injection()
+        long_handle = proof_handle(LONG_CODE)
 
-        self.assertIn(MASTER_PROOF_LIST_NOTICE, block)
+        self.assertIn(PROOF_OUTLINE_NOTICE, block)
+        # The notice says outright that the stored proofs have no placeholder.
+        self.assertIn("complete, Lean 4 verified proofs", block)
+        self.assertIn(
+            "`sorry  -- hidden`, lines ending in `hidden`, `…`, and `-- Not listed` only mark "
+            "verified Lean 4 code left out of this prompt, never an unproved part",
+            block,
+        )
+        self.assertIn("using the `pf_...` id shown in that proof's heading", block)
         self.assertIn(f"(MASTER PROOF, id {HANDLE}): Statement of proof_001.", block)
-        self.assertIn("sorry  -- SOLVED: Lean 4 verified, proof hidden", block)
-        # The list says outright that the stored proof has no placeholder.
-        self.assertIn("Lean 4 verified the complete proof with no `sorry`", block)
-        self.assertIn("each `sorry` below only marks where a verified proof is hidden", block)
-        self.assertNotIn("def weight", block)
-        self.assertNotIn("exact ⟨step_one n, step_two n⟩", block)
-        # An individual proof still enters with its full Lean code.
-        self.assertIn(individual_code, block)
-        self.assertEqual(offered_handles(block), [HANDLE])
+        self.assertIn("-- master theorem", block)
+        self.assertIn("-- solved step", block)
+        self.assertIn("sorry  -- hidden", block)
+        self.assertNotIn("exact first", block)
+        # A long individual proof is outlined and offered too.
+        self.assertIn(f"(id {long_handle}): Statement of proof_003.", block)
+        self.assertIn(f"Outline of proof {long_handle}:", block)
+        self.assertNotIn("rw [Nat.add_zero]", block)
+        # A short individual proof still enters with its full Lean code.
+        self.assertIn(f"Lean 4 Code:\n{SHORT_CODE}", block)
+        self.assertEqual(sorted(offered_handles(block)), sorted([HANDLE, long_handle]))
         self.assertTrue(block.startswith(PROOFS_BLOCK_START) and block.endswith(PROOFS_BLOCK_END))
 
-    async def test_a_list_without_master_proofs_carries_no_expansion_notice(self):
-        database = self._database([self._record("proof_002", "theorem small : True := by\n  trivial")])
+    async def test_a_list_of_only_short_proofs_carries_no_expansion_notice(self):
+        database = self._database([self._record("proof_002", SHORT_CODE, theorem_name="small")])
         await database.initialize()
-        self.assertNotIn("expand_master_proof", database.get_novel_proofs_for_injection())
+        block = database.get_novel_proofs_for_injection()
+        self.assertIn(SHORT_CODE, block)
+        self.assertNotIn(PROOF_OUTLINE_NOTICE, block)
+        self.assertNotIn("expand_proof", block)
+        self.assertEqual(offered_handles(block), [])
 
     async def test_a_stored_proof_built_as_a_master_proof_is_linked_on_load(self):
         database = self._database([self._record("proof_001", MASTER_CODE.strip(), attempt_count=1)])
@@ -642,24 +1120,21 @@ class ProofListInjectionTests(unittest.IsolatedAsyncioTestCase):
         await database.initialize()
         self.assertEqual(database._master_link_examined, examined)
 
-    async def test_templates_are_prepared_when_the_store_loads(self):
-        context._solved_template.cache_clear()
+    async def test_outlines_are_prepared_when_the_store_loads(self):
+        proof_outline._outline.cache_clear()
         database = self._database(
             [
-                self._record(
-                    "proof_001",
-                    MASTER_CODE.strip(),
-                    proof_kind="master_proof",
-                    master_proof=SUMMARY.model_dump(mode="json"),
-                )
+                self._master_record(),
+                self._record("proof_003", LONG_CODE, theorem_name="add_zero_twice"),
             ]
         )
         await database.initialize()
-        self.assertEqual(context._solved_template.cache_info().currsize, 1)
+        # Every proof is warmed, not only master proofs.
+        self.assertEqual(proof_outline._outline.cache_info().currsize, 2)
         database.get_novel_proofs_for_injection()
-        info = context._solved_template.cache_info()
-        self.assertEqual((info.currsize, info.misses), (1, 1))
-        self.assertGreaterEqual(info.hits, 1)
+        info = proof_outline._outline.cache_info()
+        self.assertEqual((info.currsize, info.misses), (2, 2))
+        self.assertGreaterEqual(info.hits, 2)
 
 
 class OneOffRetrievalSourceTests(unittest.TestCase):
@@ -685,6 +1160,7 @@ class ReviewPromptTests(unittest.TestCase):
         prompt = build_review_prompt(
             handle=HANDLE, expanded_code="lemma x : True := trivial", task_text="TASK", partial=False
         )
+        self.assertTrue(prompt.startswith("PROOF EXPANSION REVIEW"))
         contract = prompt.index("keep_declarations")
         self.assertLess(contract, prompt.index("TASK"))
         self.assertLess(prompt.index("TASK"), prompt.index("lemma x : True"))

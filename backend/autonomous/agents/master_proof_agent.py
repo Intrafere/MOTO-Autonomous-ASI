@@ -179,6 +179,11 @@ class MasterProofAgent:
             )
         prompt = fit.prompt
         retained = fit.retained_entries
+
+        def library_still_present() -> bool:
+            stripped = (active_user_prompt or "").strip()
+            return without_verified_proof_library(active_user_prompt) != stripped
+
         task_id = self._next_task_id()
         response_was_truncated = False
         try:
@@ -191,9 +196,25 @@ class MasterProofAgent:
                         model=self.model_id,
                         max_tokens=self.max_output_tokens,
                         temperature=0.0,
+                        _moto_context_shed_pending=(
+                            len(retained) > 1 or library_still_present()
+                        ),
                     )
                     break
                 except ProviderContextLengthError:
+                    # The optional verified proof library is left out whole before
+                    # any feedback entry is dropped.
+                    if library_still_present():
+                        active_user_prompt = without_verified_proof_library(active_user_prompt)
+                        refit = fit_prompt_with_feedback(
+                            retained,
+                            build_prompt=lambda entries: build_prompt(entries, active_user_prompt),
+                            available_tokens=max(0, max_input_tokens),
+                            max_entries=MASTER_PROOF_ATTEMPTS_PER_OBLIGATION,
+                        )
+                        prompt = refit.prompt
+                        retained = refit.retained_entries
+                        continue
                     # Shed the oldest retained feedback entry; the newest always stays.
                     if len(retained) <= 1:
                         raise

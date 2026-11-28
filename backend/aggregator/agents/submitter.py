@@ -421,6 +421,9 @@ class SubmitterAgent:
                     )
                 except ContextAllocationError as exc:
                     actual_prompt_tokens = exc.required_tokens or max_allowed_tokens + 1
+                    if creativity_emphasized:
+                        creativity_emphasized = False
+                        continue
                     if len(visible_rejections) > 1:
                         visible_rejections = visible_rejections[1:]
                         continue
@@ -482,7 +485,7 @@ class SubmitterAgent:
             # Generate completion with retry for 400 errors
             response = None
             call_metadata = {}
-            max_retries = max(3, len(visible_rejections))
+            max_retries = max(3, len(visible_rejections) + 1)
             
             for attempt in range(max_retries):
                 try:
@@ -495,18 +498,22 @@ class SubmitterAgent:
                         temperature=self._generation_temperature(),
                         max_tokens=self.max_output_tokens,  # Per-submitter max output tokens
                         _moto_assistant_workflow_mode=self.assistant_workflow_mode_override,
+                        _moto_context_shed_pending=creativity_emphasized or len(visible_rejections) > 1,
                     )
                     call_metadata = api_client_manager.extract_call_metadata(response)
                     break  # Success
                     
                 except ProviderContextLengthError as e:
-                    if len(visible_rejections) > 1:
-                        visible_rejections = visible_rejections[1:]
+                    # Skip the optional creativity block before shedding any
+                    # feedback; then shed oldest feedback first, keeping the newest.
+                    if creativity_emphasized or len(visible_rejections) > 1:
+                        if not creativity_emphasized:
+                            visible_rejections = visible_rejections[1:]
+                        creativity_emphasized = False
                         allocation, prompt, actual_prompt_tokens = await assemble_prompt(
                             visible_rejections,
                             False,
                         )
-                        creativity_emphasized = False
                         continue
                     if self.task_tracking_callback:
                         self.task_tracking_callback("completed", task_id)
@@ -1011,21 +1018,11 @@ class SubmitterAgent:
         await self.local_memory.add_rejection(validator_summary, submission_content)
         self._increment_rejection()
         logger.info(f"Submitter {self.submitter_id}: Submission rejected (consecutive: {self.state.consecutive_rejections})")
-    
+
     def _increment_rejection(self) -> None:
-        """Increment rejection counter and check for reset."""
+        """Count a rejection; a streak never wipes the rolling last-five log."""
         self.state.consecutive_rejections += 1
-        
-        # Check if need to reset local database
-        if self.state.consecutive_rejections >= system_config.consecutive_rejection_reset_threshold:
-            asyncio.create_task(self._reset_local_memory())
-    
-    async def _reset_local_memory(self) -> None:
-        """Reset local memory after too many consecutive rejections."""
-        await self.local_memory.reset()
-        self.state.consecutive_rejections = 0
-        logger.warning(f"Submitter {self.submitter_id}: Reset local memory after {system_config.consecutive_rejection_reset_threshold} consecutive rejections")
-    
+
     def get_state(self) -> SubmitterState:
         """Get current state."""
         return self.state

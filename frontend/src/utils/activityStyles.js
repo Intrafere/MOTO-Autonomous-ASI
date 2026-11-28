@@ -393,7 +393,7 @@ export const MASTER_PROOF_EVENT = 'master_proof_progress';
 export const MASTER_PROOF_EXPANSION_EVENT = 'master_proof_context_expanded';
 
 export const formatMasterProofExpansionMessage = (data = {}) => withRouteIdentity(
-  data.message || 'Master proof expansion: the model viewed a verified master proof.',
+  data.message || 'Proof expansion: the model viewed a verified proof.',
   data,
 );
 
