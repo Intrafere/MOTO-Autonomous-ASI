@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import AutonomousResearchSettings from './AutonomousResearchSettings';
 import { persistAutonomousSettings } from '../../utils/autonomousProfiles';
 import { api, autonomousAPI, cloudAccessAPI, openRouterAPI } from '../../services/api';
+import { expandRoleAdvancedSettings } from '../../test/roleAdvanced';
 
 vi.mock('../../services/api', () => ({
   api: {
@@ -100,9 +101,9 @@ test.each([false, true])('Codex effort covers all Autonomous roles with running=
   const config = { ...baseConfig, submitter_configs: [{ ...baseConfig.submitter_configs[0], provider: 'openai_codex_oauth', modelId: 'codex', openrouterReasoningEffort: 'max' }] };
   for (const prefix of ['validator', 'assistant', 'writer', 'high_param']) Object.assign(config, { [`${prefix}_provider`]: 'openai_codex_oauth', [`${prefix}_model`]: 'codex', [`${prefix}_openrouter_reasoning_effort`]: 'max' });
   renderSettings({ config, isRunning });
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' })).toHaveLength(5));
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' })).toHaveLength(5); });
   expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.value === 'max')).toBe(true);
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.disabled === isRunning)).toBe(true));
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.disabled === isRunning)).toBe(true); });
 });
 
 test.each([false, true])('xAI effort covers all Autonomous roles with running=%s', async isRunning => {
@@ -111,7 +112,8 @@ test.each([false, true])('xAI effort covers all Autonomous roles with running=%s
   const config = { ...baseConfig, submitter_configs: [{ ...baseConfig.submitter_configs[0], provider: 'xai_grok_oauth', modelId: 'grok-4.3', openrouterReasoningEffort: 'medium' }] };
   for (const prefix of ['validator', 'assistant', 'writer', 'high_param']) Object.assign(config, { [`${prefix}_provider`]: 'xai_grok_oauth', [`${prefix}_model`]: 'grok-4.3', [`${prefix}_openrouter_reasoning_effort`]: 'medium' });
   renderSettings({ config, isRunning });
-  const controls = await screen.findAllByRole('combobox', { name: 'xAI Reasoning Effort' });
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'xAI Reasoning Effort' }).length).toBeGreaterThan(0); });
+  const controls = screen.getAllByRole('combobox', { name: 'xAI Reasoning Effort' });
   expect(controls).toHaveLength(5);
   expect(controls.every(node => node.value === 'medium' && node.disabled === isRunning)).toBe(true);
 });

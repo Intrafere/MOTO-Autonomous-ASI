@@ -1,0 +1,33 @@
+{
+  "adapter": "real_route",
+  "artifact_type": "result",
+  "asserted_invariants": [],
+  "blocked_dependencies": [
+    "run scope and phase on Assistant pack events"
+  ],
+  "diagnostics": {
+    "reason": "Proof-run, proof-stage and pruning events carry workflow, run, generation, source and phase at the WebSocket boundary (test_proof_events_reach_the_websocket_with_owning_scope_and_phase), but assistant_proof_pack_stopped is broadcast with a workflow only, so the law does not hold for every event family it names."
+  },
+  "evidence": [],
+  "faked_dependencies": [],
+  "fields": [
+    "websocket_api_contracts",
+    "proof_scope_isolation",
+    "provider_pause_resume"
+  ],
+  "invariants": [
+    "events.frontend_events_include_scope_phase"
+  ],
+  "observed_transition": null,
+  "real_components": [],
+  "replay": [],
+  "result": "blocked",
+  "runner": null,
+  "scenario_id": "real_frontend_event_scope_and_phase_not_universal",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:74b072ca77aff5fec56ce7474ce84278e950a85b39f5b486aea8e82ffb08d675",
+  "test_file": "tests/workflow_real_adapters/test_output_prompt_event_laws.py",
+  "test_selectors": []
+}

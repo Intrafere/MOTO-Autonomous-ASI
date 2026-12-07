@@ -34,6 +34,7 @@ def test_openapi_exposes_atomic_session_qualified_paper_prune_batch() -> None:
     assert request_schema["properties"]["confirm"]["const"] is True
 
 
+@pytest.mark.asserts_law("bulk_mutation.atomic_revision_fenced")
 @pytest.mark.asyncio
 async def test_paper_batch_rolls_back_selected_files_without_erasing_unrelated_write(
     tmp_path: Path,

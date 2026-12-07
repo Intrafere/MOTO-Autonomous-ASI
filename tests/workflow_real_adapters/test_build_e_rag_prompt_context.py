@@ -11,6 +11,7 @@ from backend.shared.config import system_config
 from tests.workflow_harness.real_adapters.source_tagged_rag import SourceTaggedRagIndex
 
 
+@pytest.mark.asserts_law("prompt.direct_sources_excluded_from_rag")
 @pytest.mark.asyncio
 async def test_build_e_aggregator_mixed_direct_and_offloaded_sources_are_excluded(
     monkeypatch,
@@ -57,6 +58,7 @@ async def test_build_e_aggregator_mixed_direct_and_offloaded_sources_are_exclude
     }
 
 
+@pytest.mark.asserts_law("prompt.direct_sources_excluded_from_rag")
 @pytest.mark.asyncio
 async def test_build_e_aggregator_source_becomes_retrievable_when_offloaded(
     monkeypatch,
@@ -94,6 +96,7 @@ async def test_build_e_aggregator_source_becomes_retrievable_when_offloaded(
     assert "rag_shared_training.txt" not in index.calls[-1]["exclude_sources"]
 
 
+@pytest.mark.asserts_law("prompt.direct_sources_excluded_from_rag")
 @pytest.mark.asyncio
 async def test_build_e_compiler_construction_excludes_direct_sources_and_keeps_references(
     monkeypatch,
@@ -165,6 +168,7 @@ async def test_build_e_compiler_construction_excludes_direct_sources_and_keeps_r
     }
 
 
+@pytest.mark.asserts_law("prompt.direct_sources_excluded_from_rag")
 @pytest.mark.asyncio
 async def test_build_e_compiler_rigor_excludes_direct_outline_and_paper(monkeypatch):
     index = SourceTaggedRagIndex()

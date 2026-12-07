@@ -26,6 +26,31 @@ def observed_route(metadata):
     ).model_dump(mode='json')
 
 
+def target_match(category):
+    """Map a post-Lean statement-alignment category to the benchmark verdict."""
+    if category == 'statement_alignment':
+        return 'matched'
+    return 'different_statement' if category == 'statement_downshifted' else 'unchecked'
+
+
+def add_usage(total, call):
+    """Add one answer's usage to a competitor's running total.
+
+    ``total`` is None once usage is unknown (a resumed record that predates usage
+    recording) and stays None. A call without a token count makes that token total
+    unknown, never zero.
+    """
+    if total is None or not isinstance(call, dict):
+        return total
+    result = {'model_calls': int(total.get('model_calls') or 0) + int(call.get('model_calls') or 0)}
+    for name in ('input_tokens', 'output_tokens'):
+        known = name not in total or total[name] is not None
+        value = call.get(name)
+        countable = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        result[name] = int(total.get(name) or 0) + value if known and countable else None
+    return result
+
+
 class CompetitionReporter:
     """Execution-local adapter; store snapshots supply recovery idempotency.
 
@@ -73,20 +98,30 @@ class CompetitionReporter:
                 provider=route.get('provider', 'unknown'), model_id=route.get('model_id', 'unknown'),
                 host=route.get('openrouter_provider'), reasoning_effort=route.get('openrouter_reasoning_effort'),
                 context_window=route.get('context_window'), max_output_tokens=route.get('max_output_tokens'),
+                temperature=route.get('temperature'),
                 supercharge=bool(route.get('supercharge_enabled')),
             ),
             effective_routes=event.get('effective_routes') or [],
             outcome=outcome, attempts_consumed=int(event.get('attempts_consumed') or 0),
-            interruption_kind=event.get('error_type'), context_revision=self.context_revision,
+            interruption_kind=event.get('error_type'),
+            context_revision=event.get('context_revision') or self.context_revision,
         )
+        usage = event.get('usage')
+        if isinstance(usage, dict):
+            row.model_calls = usage.get('model_calls')
+            row.input_tokens, row.output_tokens = usage.get('input_tokens'), usage.get('output_tokens')
         previous = self.rows.get(row.record_key)
         if previous:
             row.started_at = previous.started_at
             row.revision = previous.revision + 1
             row.proof_id = previous.proof_id
+            row.context_revision = row.context_revision or previous.context_revision
+            if not isinstance(usage, dict):
+                row.model_calls = previous.model_calls
+                row.input_tokens, row.output_tokens = previous.input_tokens, previous.output_tokens
             row.effective_routes = (previous.effective_routes + [route for route in row.effective_routes
                                     if route not in previous.effective_routes])[:100]
-            if previous.outcome in {'verified', 'exhausted', 'skipped'}:
+            if previous.outcome in {'verified', 'exhausted', 'skipped', 'integrity_rejected'}:
                 return
         if row.started_at is None and event.get('attempt_started') is True:
             row.started_at = now
@@ -101,8 +136,27 @@ class CompetitionReporter:
         await self.store.record(self.report_id, row)
         self.rows[row.record_key] = row
 
-    async def registered(self, *, winner, proof_id):
-        """Attach registration only to the exact successful execution occurrence."""
+    async def registered(self, *, winner, proof_id, alignment_category=None, novelty_tier=None):
+        """Attach registration only to the exact successful execution occurrence.
+
+        ``alignment_category`` is the post-Lean statement-alignment category: it
+        records whether the win proved the intended statement or another one.
+        """
+        update = {'proof_id': proof_id}
+        if alignment_category is not None:
+            update['target_match'] = target_match(alignment_category)
+        if novelty_tier:
+            update['novelty_tier'] = str(novelty_tier)[:100]
+        await self._update_winner(winner, update)
+
+    async def integrity_rejected(self, *, winner, category=''):
+        """Lean accepted the code but the integrity check refused it: not a win."""
+        await self._update_winner(winner, {
+            'outcome': 'integrity_rejected',
+            'interruption_kind': str(category or 'integrity_rejected')[:100],
+        })
+
+    async def _update_winner(self, winner, update):
         async with self.lock:
             await self._initialize()
             for key, existing in list(self.rows.items()):
@@ -116,6 +170,6 @@ class CompetitionReporter:
                             winner['route_revision'])
                 if identity != expected or existing.outcome != 'verified':
                     continue
-                row = existing.model_copy(update={'proof_id': proof_id, 'revision': existing.revision + 1})
+                row = existing.model_copy(update={**update, 'revision': existing.revision + 1})
                 await self.store.record(self.report_id, row)
                 self.rows[key] = row

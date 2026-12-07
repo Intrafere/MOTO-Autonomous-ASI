@@ -777,7 +777,7 @@ class VllmClient(SubscriptionApiKeyClient):
         *,
         model: str,
         messages: List[Dict[str, Any]],
-        temperature: float = 0.0,
+        temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, Any]] = None,
         reasoning_effort: Optional[str] = None,

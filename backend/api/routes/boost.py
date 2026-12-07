@@ -136,6 +136,7 @@ async def enable_boost(config: BoostConfig) -> Dict[str, Any]:
                 "model_id": config.boost_model_id,
                 "provider": config.boost_provider,
                 "reasoning_effort": config.boost_reasoning_effort,
+                "temperature": config.boost_temperature,
                 "context_window": config.boost_context_window,
                 "max_output_tokens": config.boost_max_output_tokens
             }
@@ -225,6 +226,7 @@ async def update_boost_model(config: BoostConfig) -> Dict[str, Any]:
                 "model_id": config.boost_model_id,
                 "provider": config.boost_provider,
                 "reasoning_effort": config.boost_reasoning_effort,
+                "temperature": config.boost_temperature,
                 "context_window": config.boost_context_window,
                 "max_output_tokens": config.boost_max_output_tokens
             },

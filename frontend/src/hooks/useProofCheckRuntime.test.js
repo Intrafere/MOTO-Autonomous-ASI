@@ -6,6 +6,7 @@ import {
   buildManualCompilerProofRuntimeConfig,
   isProofRunBusy,
   mergeProofRun,
+  proofCompetitionConfigProblem,
   proofRunStatusLabel,
   selectSourceProofRun,
   useProofCheckRuntime,
@@ -130,6 +131,50 @@ describe('proof check runtime Assistant snapshots', () => {
     expect(snapshot.assistant.max_output_tokens).toBe(999);
   });
 
+  test('autonomous Try to Prove snapshot carries the enabled backup proof models', () => {
+    const storeCompetition = (enabled, secondary) => localStorage.setItem('autonomous_research_settings', JSON.stringify({
+      localConfig: {
+        proof_competition: { enabled, secondaries: [secondary] },
+      },
+    }));
+    const backup = {
+      provider: 'claude_api',
+      model_id: 'backup-model',
+      context_window: 200000,
+      max_tokens: 32000,
+      supercharge_enabled: true,
+      temperature: 0.6,
+    };
+
+    storeCompetition(true, backup);
+    expect(buildCurrentProofRuntimeConfig().proof_competition).toEqual({
+      enabled: true,
+      secondaries: [{
+        provider: 'claude_api',
+        model_id: 'backup-model',
+        openrouter_provider: null,
+        openrouter_reasoning_effort: 'auto',
+        lm_studio_fallback_id: null,
+        context_window: 200000,
+        max_output_tokens: 32000,
+        supercharge_enabled: true,
+        // Sent even though Claude takes none: the backend leaves it out on the
+        // Claude route and uses it if the role falls back to a local model.
+        temperature: 0.6,
+      }],
+    });
+    storeCompetition(true, { ...backup, provider: 'lm_studio' });
+    expect(buildCurrentProofRuntimeConfig().proof_competition.secondaries[0].temperature).toBe(0.6);
+    expect(proofCompetitionConfigProblem(buildCurrentProofRuntimeConfig())).toBe('');
+
+    storeCompetition(false, backup);
+    expect(buildCurrentProofRuntimeConfig().proof_competition).toEqual({ enabled: false, secondaries: [] });
+
+    storeCompetition(true, { ...backup, model_id: '' });
+    expect(proofCompetitionConfigProblem(buildCurrentProofRuntimeConfig())).toContain('Secondary proof model 1');
+    expect(buildManualAggregatorProofRuntimeConfig().proof_competition).toBeUndefined();
+  });
+
   test('keeps persisted Supercharge without developer mode', () => {
     localStorage.setItem('aggregator_settings', JSON.stringify({
       validatorProvider: 'openrouter',
@@ -149,6 +194,32 @@ describe('proof check runtime Assistant snapshots', () => {
     const snapshot = buildManualAggregatorProofRuntimeConfig();
     expect(snapshot.brainstorm.supercharge_enabled).toBe(true);
     expect(snapshot.validator.supercharge_enabled).toBe(true);
+  });
+
+  test('an Assistant using the Validator model still sends its own temperature, like Start does', () => {
+    localStorage.setItem('aggregator_settings', JSON.stringify({
+      validatorProvider: 'openrouter',
+      validatorModel: 'validator',
+      validatorContextSize: 8192,
+      validatorMaxOutput: 1024,
+      validatorTemperature: null,
+      assistantModel: '',
+      assistantTemperature: 0.2,
+    }));
+    localStorage.setItem('compiler_settings', JSON.stringify({
+      validatorProvider: 'openrouter',
+      validatorModel: 'validator',
+      validatorTemperature: 0.9,
+      assistantModel: '',
+      assistantTemperature: null,
+    }));
+
+    const aggregator = buildManualAggregatorProofRuntimeConfig();
+    expect(aggregator.assistant.model_id).toBe('validator');
+    expect(aggregator.assistant.temperature).toBe(0.2);
+    const compiler = buildManualCompilerProofRuntimeConfig();
+    expect(compiler.assistant.model_id).toBe('validator');
+    expect(compiler.assistant.temperature).toBeNull();
   });
 });
 

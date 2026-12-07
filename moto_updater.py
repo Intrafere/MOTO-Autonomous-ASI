@@ -4,6 +4,7 @@ Build 1/2 updater helpers for the MOTO launcher.
 from __future__ import annotations
 
 import base64
+import contextlib
 from dataclasses import dataclass
 import json
 import os
@@ -34,7 +35,7 @@ _DEFAULT_MANIFEST = {
     "version": "0.0.0-dev",
     "build_commit": "dev",
     "update_channel": "main",
-    "api_contract_version": "build6-v126",
+    "api_contract_version": "build6-v127",
 }
 
 _DEFAULT_PRESERVED_ROOTS = {
@@ -501,6 +502,242 @@ def _is_pid_running(pid: int | None) -> bool:
     return True
 
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WINDOWS_KERNEL32 = None
+
+# Programs a launcher-recorded service window runs as on Windows. Launcher
+# state written before process start markers existed is checked against these
+# so a PID that Windows has since given to another program counts as gone.
+_BACKEND_IMAGE_PREFIX = "python"
+_FRONTEND_IMAGE_NAMES = frozenset({"cmd.exe", "node.exe"})
+
+
+def windows_kernel32():
+    """Return a private kernel32 binding with explicit 64-bit-safe prototypes."""
+    global _WINDOWS_KERNEL32
+    if _WINDOWS_KERNEL32 is None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        filetime_pointer = ctypes.POINTER(wintypes.FILETIME)
+        kernel32.GetProcessTimes.argtypes = (
+            wintypes.HANDLE,
+            filetime_pointer,
+            filetime_pointer,
+            filetime_pointer,
+            filetime_pointer,
+        )
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.GetProcessIoCounters.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+        kernel32.GetProcessIoCounters.restype = wintypes.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        _WINDOWS_KERNEL32 = kernel32
+    return _WINDOWS_KERNEL32
+
+
+@contextlib.contextmanager
+def windows_process_handle(pid: int):
+    """Open one Windows process for limited queries; yield None if it cannot be opened."""
+    kernel32 = windows_kernel32()
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    try:
+        yield handle or None
+    finally:
+        if handle:
+            kernel32.CloseHandle(handle)
+
+
+def windows_process_times(handle) -> tuple[int, int] | None:
+    """Return (creation time, kernel plus user CPU time), both in 100 ns units."""
+    import ctypes
+    from ctypes import wintypes
+
+    creation, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+    if not windows_kernel32().GetProcessTimes(
+        handle,
+        ctypes.byref(creation),
+        ctypes.byref(exited),
+        ctypes.byref(kernel),
+        ctypes.byref(user),
+    ):
+        return None
+
+    def as_int(value) -> int:
+        return (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
+
+    return as_int(creation), as_int(kernel) + as_int(user)
+
+
+def windows_process_table() -> dict[int, tuple[int, str]] | None:
+    """Map every Windows PID to (parent PID, lower-case program name).
+
+    Uses a process snapshot, so it also names processes this launcher is not
+    allowed to open, such as system processes or another account's programs.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class ProcessEntry(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        kernel32 = windows_kernel32()
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+            return None
+        try:
+            entry = ProcessEntry()
+            entry.dwSize = ctypes.sizeof(ProcessEntry)
+            table: dict[int, tuple[int, str]] = {}
+            found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while found:
+                table[int(entry.th32ProcessID)] = (
+                    int(entry.th32ParentProcessID),
+                    entry.szExeFile.lower(),
+                )
+                found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snapshot)
+    except (AttributeError, OSError, ValueError):
+        return None
+    return table or None
+
+
+def _windows_process_image_name(pid: int) -> str | None:
+    """Return the lower-case program file name of one Windows process, or None."""
+    image_path = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        with windows_process_handle(pid) as handle:
+            if handle is not None:
+                size = wintypes.DWORD(32768)
+                buffer = ctypes.create_unicode_buffer(size.value)
+                if windows_kernel32().QueryFullProcessImageNameW(
+                    handle, 0, buffer, ctypes.byref(size)
+                ):
+                    image_path = buffer.value
+    except (AttributeError, OSError, ValueError):
+        image_path = None
+    if image_path:
+        name = image_path.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        return name or None
+    table = windows_process_table()
+    entry = table.get(pid) if table else None
+    return entry[1] if entry and entry[1] else None
+
+
+def _process_start_marker(pid: int | None) -> str | None:
+    """Return an opaque value that changes when a PID is given to a new process."""
+    if not pid or pid <= 0:
+        return None
+    if sys.platform == "win32":
+        try:
+            with windows_process_handle(pid) as handle:
+                times = windows_process_times(handle) if handle is not None else None
+        except (AttributeError, OSError, ValueError):
+            return None
+        return f"win:{times[0]}" if times else None
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        # Fields after the parenthesised command name start at field 3 (state);
+        # field 22 is the start time in clock ticks since boot.
+        fields = stat_text.rpartition(")")[2].split()
+        if len(fields) < 20 or not boot_id:
+            return None
+        return f"linux:{boot_id}:{fields[19]}"
+    return None
+
+
+def is_backend_image(image: str) -> bool:
+    return image.startswith(_BACKEND_IMAGE_PREFIX) and image.endswith(".exe")
+
+
+def is_frontend_image(image: str) -> bool:
+    return image in _FRONTEND_IMAGE_NAMES
+
+
+def _recorded_process_is_alive(
+    pid: int | None,
+    start_marker: object,
+    *,
+    legacy_image_matches,
+) -> bool:
+    """Return whether a launcher-recorded service process is still the one it started.
+
+    Windows and Linux reuse PIDs, so a live PID alone can belong to an unrelated
+    program long after MOTO closed. A recorded start marker must match when the
+    process can be queried. Records without a marker, and processes this
+    launcher may not open (system processes, or another Windows account's MOTO
+    using the same folder), are judged on Windows by the program the service
+    runs as. Anything that cannot be judged counts as still running, so an
+    update never overwrites files a running MOTO uses.
+    """
+    if not _is_pid_running(pid):
+        return False
+    if isinstance(start_marker, str) and start_marker:
+        current_marker = _process_start_marker(pid)
+        if current_marker is not None:
+            return current_marker == start_marker
+    if sys.platform != "win32":
+        return True
+    image = _windows_process_image_name(pid)
+    return image is None or legacy_image_matches(image)
+
+
+def recorded_process_is_confirmed(
+    pid: int | None,
+    start_marker: object,
+    *,
+    legacy_image_matches,
+) -> bool:
+    """Strict identity check for ending a recorded service process.
+
+    Unlike `_recorded_process_is_alive`, anything that cannot be confirmed
+    counts as not this service, so a reused PID is never terminated.
+    """
+    if not _is_pid_running(pid):
+        return False
+    if isinstance(start_marker, str) and start_marker:
+        return _process_start_marker(pid) == start_marker
+    if sys.platform != "win32":
+        return True
+    image = _windows_process_image_name(pid)
+    return image is not None and legacy_image_matches(image)
+
 def _load_launcher_state() -> dict:
     payload = _read_json(LAUNCHER_STATE_PATH)
     if not isinstance(payload, dict):
@@ -517,6 +754,8 @@ def _save_launcher_state(payload: dict) -> None:
         "instance_id",
         "backend_window_pid",
         "frontend_window_pid",
+        "backend_window_started",
+        "frontend_window_started",
         "backend_port",
         "frontend_port",
         "data_root",
@@ -546,7 +785,15 @@ def cleanup_launcher_state(exclude_instance_id: str | None = None) -> list[dict]
             continue
         backend_pid = _coerce_int(instance.get("backend_window_pid"))
         frontend_pid = _coerce_int(instance.get("frontend_window_pid"))
-        if _is_pid_running(backend_pid) or _is_pid_running(frontend_pid):
+        if _recorded_process_is_alive(
+            backend_pid,
+            instance.get("backend_window_started"),
+            legacy_image_matches=is_backend_image,
+        ) or _recorded_process_is_alive(
+            frontend_pid,
+            instance.get("frontend_window_started"),
+            legacy_image_matches=is_frontend_image,
+        ):
             active_instances.append(dict(instance))
 
     _save_launcher_state({"instances": active_instances})
@@ -576,6 +823,8 @@ def register_active_instance(
             "instance_id": instance_id,
             "backend_window_pid": backend_window_pid,
             "frontend_window_pid": frontend_window_pid,
+            "backend_window_started": _process_start_marker(backend_window_pid),
+            "frontend_window_started": _process_start_marker(frontend_window_pid),
             "backend_port": backend_port,
             "frontend_port": frontend_port,
             "data_root": data_root,

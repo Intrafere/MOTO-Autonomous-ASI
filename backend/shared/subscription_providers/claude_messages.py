@@ -8,9 +8,10 @@ Completions shape the rest of MOTO consumes.
 - SDK retries are off. Every retry wait goes through the client's shared
   stop-aware wait seam, like every other provider.
 - Sampling parameters are never sent: current Claude models reject them, so
-  MOTO's temperature ladders do not apply to Claude.
+  a role's temperature setting does not apply to Claude.
 - Thinking is adaptive wherever the model supports it; the role's reasoning
-  effort maps to ``output_config.effort`` and is never raised above the request.
+  effort maps to ``output_config.effort``. ``auto`` sends the highest level the
+  model supports, and an explicit level is never raised above the request.
 - A tool-call turn is sent back with the exact blocks Claude produced (thinking
   blocks included), kept in memory only.
 - A refusal is a model outcome, not a provider failure: it returns whatever text
@@ -166,12 +167,16 @@ def known_claude_traits(model_id: str) -> Optional[ClaudeModelTraits]:
 
 
 def resolve_claude_effort(requested: Optional[str], traits: Optional[ClaudeModelTraits]) -> Optional[str]:
-    """Return the effort to send, or None to use the model's own default.
+    """Return the effort to send, or None to send none.
 
-    An explicit request is never raised: a level the model lacks falls to the
-    highest supported level below it.
+    ``auto`` is the highest level the model supports. An explicit request is never
+    raised: a level the model lacks falls to the highest supported level below it.
     """
     value = (requested or "").strip().lower()
+    if value == "auto":
+        # A model whose levels are unknown keeps its own default; MOTO never guesses one.
+        supported = traits.efforts if traits else ()
+        return next((level for level in reversed(EFFORT_LEVELS) if level in supported), None)
     value = _EFFORT_ALIASES.get(value, value)
     if value not in EFFORT_LEVELS:
         return None
@@ -846,7 +851,7 @@ class ClaudeMessagesWire:
         reasoning_effort: Optional[str],
         tools: Optional[List[Dict[str, Any]]],
         tool_choice: Optional[Any],
-        temperature: float = 0.0,
+        temperature: Optional[float] = None,
         cache_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         client = self._client

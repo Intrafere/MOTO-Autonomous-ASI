@@ -8,7 +8,8 @@ far, chooses the longest natural part of the next untranslated units it can
 translate without error, translates it, and may correct units translated
 earlier by editing them. The
 single translator validator judges every attempt, and its feedback reaches the
-next attempt. Attempts run strictly in series at temperature 0.0. A part is
+next attempt. Attempts run strictly in series at each role's own temperature
+(none by default, so the model's default applies). A part is
 final once the validator has accepted three attempts, or once at least one is
 accepted and the translator then answers "keep" twice in a row. Rejected text
 never enters the translation, and rounds have no cap.
@@ -3511,7 +3512,6 @@ class TranslationService:
                     role=role,
                     task_id=task_id,
                     messages=[{"role": "user", "content": fitted.prompt}],
-                    temperature=0.0,
                     context_shed_pending=refitted is not None,
                 )
                 break
@@ -3631,7 +3631,6 @@ class TranslationService:
                     role=role,
                     task_id=task_id,
                     messages=[{"role": "user", "content": fitted.prompt}],
-                    temperature=0.0,
                     context_shed_pending=refitted is not None,
                 )
             except _ContextRejected as rejected:
@@ -3794,7 +3793,6 @@ class TranslationService:
                     role=role,
                     task_id=f"{task_id}_repair",
                     messages=messages,
-                    temperature=0.0,
                     # A later message set that fits is the smaller retry after a context rejection.
                     context_shed_pending=any(fits[index + 1 :]),
                 )
@@ -3819,7 +3817,6 @@ class TranslationService:
         role_id: str,
         role: TranslationRoleConfig,
         messages: List[Dict[str, str]],
-        temperature: float,
         context_shed_pending: bool = False,
     ) -> _CallResult:
         """``context_shed_pending`` is True when a context rejection would lead to a smaller retry."""
@@ -3829,7 +3826,6 @@ class TranslationService:
                 role_id=role_id,
                 model=role.model_id,
                 messages=messages,
-                temperature=temperature,
                 max_tokens=role.max_output_tokens,
                 _moto_disable_supercharge=True,
                 _moto_force_boost_mode="__none__",
@@ -3868,7 +3864,6 @@ class TranslationService:
         role: TranslationRoleConfig,
         task_id: str,
         messages: List[Dict[str, str]],
-        temperature: float,
         context_shed_pending: bool = False,
     ) -> _CallResult:
         """Call the model, recovering from provider failures until it succeeds or the job stops.
@@ -3886,7 +3881,6 @@ class TranslationService:
                     role_id=role_id,
                     role=role,
                     messages=messages,
-                    temperature=temperature,
                     context_shed_pending=context_shed_pending,
                 )
             except asyncio.CancelledError:
@@ -4877,7 +4871,6 @@ class TranslationService:
             role_id=role_id,
             role=role,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.0,
         )
         try:
             return parse_probe_response(result.text)
@@ -4896,7 +4889,6 @@ class TranslationService:
                 role_id=role_id,
                 role=role,
                 messages=messages,
-                temperature=0.0,
             )
             return parse_probe_response(repaired.text)
 

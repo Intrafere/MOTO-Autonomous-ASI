@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { normalizeRoleTemperature } from '../utils/roleTemperature';
 import { createPortal } from 'react-dom';
 import './critique-modal.css';
 
@@ -81,6 +82,7 @@ function readStoredValidatorConfig(paperType) {
         validator_openrouter_provider: config.validatorOpenrouterProvider,
         validator_openrouter_reasoning_effort: config.validatorOpenrouterReasoningEffort || 'auto',
         validator_supercharge_enabled: Boolean(config.validatorSuperchargeEnabled),
+        validator_temperature: normalizeRoleTemperature(config.validatorTemperature),
       };
     }
 
@@ -106,6 +108,7 @@ function readStoredValidatorConfig(paperType) {
       validator_openrouter_provider: localConfig.validator_openrouter_provider,
       validator_openrouter_reasoning_effort: localConfig.validator_openrouter_reasoning_effort || 'auto',
       validator_supercharge_enabled: Boolean(localConfig.validator_supercharge_enabled),
+      validator_temperature: normalizeRoleTemperature(localConfig.validator_temperature),
     };
   } catch (error) {
     console.warn('Could not read validator config from localStorage:', error);

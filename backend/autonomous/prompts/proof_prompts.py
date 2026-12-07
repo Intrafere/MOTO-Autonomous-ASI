@@ -535,7 +535,7 @@ MOTO's goal is to push the frontier of mathematical knowledge in service of the 
 
 TARGET SELECTION:
 - Seek the most impactful new or novel proof targets possible for the USER RESEARCH PROMPT.
-- Prefer proof targets that directly solve the prompt, rule out an impossible prompt, establish a decisive reduction, prove a new obstruction, or otherwise make major progress on the requested problem.
+- Prefer proof targets that directly solve the prompt. While a direct solution is still possible, even if uncertain, targets that rule out an impossible prompt or give a counterexample come second, followed by targets that establish a decisive reduction, prove a new obstruction, or otherwise make major progress on the requested problem.
 - Routine helper lemmas, local facts, trivial/easy proofs, and supporting lemmas without new mathematical content are NEVER valid proof targets, even as a fallback or last resort.
 - Do not settle for a minor reformulation, local formalization, or easy-to-prove fact.
 {target_budget_block}
@@ -554,7 +554,7 @@ WHAT TO REJECT (never extract these):
 Rules:
 - Return TRUE only when at least one prompt-relevant theorem candidate is expected to be new or novel enough to be worth Lean 4 verification.
 - Return FALSE if the source contains no novel theorem that would directly or indirectly help answer, support, or advance the USER RESEARCH PROMPT.
-- Order candidates by impact on the USER RESEARCH PROMPT: direct solutions or decisive impossibility results first, then the strongest reductions, obstructions, or structural theorems, then novel intermediate or indirect results that plausibly advance the requested problem. This ordering is not a cap.
+- Order candidates by impact on the USER RESEARCH PROMPT: direct solutions first whenever a direct solution is still possible, even if uncertain, then decisive impossibility results or counterexamples, then the strongest reductions, obstructions, or structural theorems, then novel intermediate or indirect results that plausibly advance the requested problem. This ordering is not a cap.
 - Return every novel prompt-relevant theorem worth attempting, including incremental or indirect steps. A theorem is worth attempting only when it has a reasonable chance of being fully proved within the Lean 4 attempt budget.
 - For each candidate, set expected_novelty_tier to one of: major_mathematical_discovery, mathematical_discovery, novel_variant, novel_formulation.
 - For each candidate, include prompt_relevance_rationale, novelty_rationale, and why_not_standard_known_result. The prompt_relevance_rationale must explicitly say whether the candidate directly solves the USER RESEARCH PROMPT or how it builds toward solving it. If you cannot explain that, or cannot explain why it is not merely standard known mathematics, reject it.

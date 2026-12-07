@@ -31,6 +31,19 @@ TRUNCATED_FINISH_REASONS = frozenset({
 })
 
 
+class ReasoningFieldText(str):
+    """Text taken from a provider reasoning field because ``content`` was empty.
+
+    It may be parsed as the current reply's answer, but it is private reasoning
+    as far as later prompts are concerned: the retry-context sanitizer turns it
+    into the empty-output placeholder, so it is never replayed or stored as
+    feedback, memory, or synthesis material. The marker survives being passed
+    around unchanged; any string operation returns a plain ``str``.
+    """
+
+    __slots__ = ()
+
+
 def _coerce_text(value: Any) -> str:
     """Return text from common OpenAI-compatible content shapes."""
     if value is None:
@@ -118,7 +131,7 @@ def extract_message_text(
                 field,
                 len(fallback_text),
             )
-            return fallback_text
+            return ReasoningFieldText(fallback_text)
 
     return ""
 

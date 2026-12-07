@@ -357,6 +357,7 @@ class AutonomousCoordinator:
         self._validator_openrouter_reasoning_effort: str = "auto"
         self._validator_lm_studio_fallback: Optional[str] = None
         self._validator_supercharge_enabled: bool = False
+        self._validator_temperature: Optional[float] = None
         
         # Compiler models (separate from aggregator submitters)
         self._writer_model: str = ""
@@ -370,11 +371,13 @@ class AutonomousCoordinator:
         self._writer_openrouter_reasoning_effort: str = "auto"
         self._writer_lm_studio_fallback: Optional[str] = None
         self._writer_supercharge_enabled: bool = False
+        self._writer_temperature: Optional[float] = None
         self._high_param_provider: str = "lm_studio"
         self._high_param_openrouter_provider: Optional[str] = None
         self._high_param_openrouter_reasoning_effort: str = "auto"
         self._high_param_lm_studio_fallback: Optional[str] = None
         self._high_param_supercharge_enabled: bool = False
+        self._high_param_temperature: Optional[float] = None
         self._critique_submitter_model: str = ""
         self._critique_submitter_context: int = 0
         self._critique_submitter_max_tokens: int = 0
@@ -383,6 +386,7 @@ class AutonomousCoordinator:
         self._critique_submitter_openrouter_reasoning_effort: str = "auto"
         self._critique_submitter_lm_studio_fallback: Optional[str] = None
         self._critique_submitter_supercharge_enabled: bool = False
+        self._critique_submitter_temperature: Optional[float] = None
         self._assistant_provider: str = "lm_studio"
         self._assistant_model: str = ""
         self._assistant_openrouter_provider: Optional[str] = None
@@ -391,6 +395,7 @@ class AutonomousCoordinator:
         self._assistant_context: int = 0
         self._assistant_max_tokens: int = 0
         self._assistant_supercharge_enabled: bool = False
+        self._assistant_temperature: Optional[float] = None
         
         # Agents (initialized during setup)
         self._topic_selector: Optional[TopicSelectorAgent] = None
@@ -860,6 +865,7 @@ class AutonomousCoordinator:
             context_window=self._high_param_context,
             max_output_tokens=self._high_param_max_tokens,
             supercharge_enabled=self._high_param_supercharge_enabled,
+            temperature=self._high_param_temperature,
         )
         validator_config = ProofRoleConfigSnapshot(
             provider=self._validator_provider,
@@ -870,6 +876,7 @@ class AutonomousCoordinator:
             context_window=self._validator_context,
             max_output_tokens=self._validator_max_tokens,
             supercharge_enabled=self._validator_supercharge_enabled,
+            temperature=self._validator_temperature,
         )
         assistant_config = ProofRoleConfigSnapshot(
             provider=self._assistant_provider,
@@ -880,6 +887,7 @@ class AutonomousCoordinator:
             context_window=self._assistant_context,
             max_output_tokens=self._assistant_max_tokens,
             supercharge_enabled=self._assistant_supercharge_enabled,
+            temperature=self._assistant_temperature,
         )
         return ProofRuntimeConfigSnapshot(
             brainstorm=rigor_config,
@@ -1006,7 +1014,6 @@ class AutonomousCoordinator:
             model=first_submitter.model_id,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=first_submitter.max_output_tokens,
-            temperature=0.0,
         )
         unresolved = False
         try:
@@ -1229,6 +1236,8 @@ class AutonomousCoordinator:
                 "context": submitter_context,
                 "max_output": submitter_max_tokens,
                 "supercharge_enabled": self._high_param_supercharge_enabled,
+                # Left out when blank so fingerprints saved before roles had a temperature still match.
+                **({"temperature": self._high_param_temperature} if self._high_param_temperature is not None else {}),
                 "recovery_policy_version": "proof-truncation-v1",
             }
         )
@@ -1242,6 +1251,8 @@ class AutonomousCoordinator:
                 "context": self._validator_context,
                 "max_output": self._validator_max_tokens,
                 "supercharge_enabled": self._validator_supercharge_enabled,
+                # Left out when blank so fingerprints saved before roles had a temperature still match.
+                **({"temperature": self._validator_temperature} if self._validator_temperature is not None else {}),
             }
         )
 
@@ -1946,10 +1957,15 @@ class AutonomousCoordinator:
         allow_research_papers: bool = True,
         proof_competition: Optional[ProofCompetitionConfig] = None,
         validator_supercharge_enabled: bool = False,
+        validator_temperature: Optional[float] = None,
         writer_supercharge_enabled: bool = False,
+        writer_temperature: Optional[float] = None,
         high_param_supercharge_enabled: bool = False,
+        high_param_temperature: Optional[float] = None,
         critique_submitter_supercharge_enabled: bool = False,
+        critique_submitter_temperature: Optional[float] = None,
         assistant_supercharge_enabled: bool = False,
+        assistant_temperature: Optional[float] = None,
     ) -> None:
         """Initialize the coordinator with configuration."""
         # Use first submitter config for autonomous agents (topic selector, etc.)
@@ -2040,6 +2056,9 @@ class AutonomousCoordinator:
         self._assistant_supercharge_enabled = (
             assistant_supercharge_enabled if assistant_model else validator_supercharge_enabled
         )
+        self._assistant_temperature = (
+            assistant_temperature if assistant_model else validator_temperature
+        )
         self._allow_mathematical_proofs = bool(allow_mathematical_proofs)
         self._proof_competition = (
             ProofCompetitionConfig.model_validate(proof_competition or {}).model_copy(deep=True)
@@ -2055,9 +2074,13 @@ class AutonomousCoordinator:
         self._tier3_enabled = bool(tier3_enabled and self._allow_research_papers)
         self._creativity_emphasis_boost_enabled = creativity_emphasis_boost_enabled
         self._validator_supercharge_enabled = validator_supercharge_enabled
+        self._validator_temperature = validator_temperature
         self._writer_supercharge_enabled = writer_supercharge_enabled
+        self._writer_temperature = writer_temperature
         self._high_param_supercharge_enabled = high_param_supercharge_enabled
+        self._high_param_temperature = high_param_temperature
         self._critique_submitter_supercharge_enabled = self._high_param_supercharge_enabled
+        self._critique_submitter_temperature = self._high_param_temperature
         
         logger.info(f"Autonomous coordinator initializing with {len(submitter_configs)} submitters")
         for config in submitter_configs:
@@ -2240,6 +2263,7 @@ class AutonomousCoordinator:
         # Configure first submitter (used by topic selector, completion reviewer, reference selector, title selector)
         first_config = submitter_configs[0] if submitter_configs else SubmitterConfig(submitter_id=1, model_id=first_submitter_model)
         first_supercharge_enabled = first_config.supercharge_enabled if hasattr(first_config, 'supercharge_enabled') else False
+        first_temperature = getattr(first_config, 'temperature', None)
         first_reasoning_effort = getattr(first_config, "openrouter_reasoning_effort", "auto")
         api_client_manager.configure_role(
             "autonomous_topic_selector",
@@ -2252,7 +2276,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=first_config.lm_studio_fallback_id if hasattr(first_config, 'lm_studio_fallback_id') else None,
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
-                supercharge_enabled=first_supercharge_enabled
+                supercharge_enabled=first_supercharge_enabled,
+                temperature=first_temperature
             )
         )
         
@@ -2267,7 +2292,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=first_config.lm_studio_fallback_id if hasattr(first_config, 'lm_studio_fallback_id') else None,
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
-                supercharge_enabled=first_supercharge_enabled
+                supercharge_enabled=first_supercharge_enabled,
+                temperature=first_temperature
             )
         )
         
@@ -2282,7 +2308,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=first_config.lm_studio_fallback_id if hasattr(first_config, 'lm_studio_fallback_id') else None,
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
-                supercharge_enabled=first_supercharge_enabled
+                supercharge_enabled=first_supercharge_enabled,
+                temperature=first_temperature
             )
         )
         
@@ -2297,7 +2324,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=first_config.lm_studio_fallback_id if hasattr(first_config, 'lm_studio_fallback_id') else None,
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
-                supercharge_enabled=first_supercharge_enabled
+                supercharge_enabled=first_supercharge_enabled,
+                temperature=first_temperature
             )
         )
         api_client_manager.configure_role(
@@ -2311,7 +2339,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=validator_lm_studio_fallback,
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
-                supercharge_enabled=validator_supercharge_enabled
+                supercharge_enabled=validator_supercharge_enabled,
+                temperature=validator_temperature
             )
         )
         
@@ -2327,7 +2356,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=validator_lm_studio_fallback,
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
-                supercharge_enabled=validator_supercharge_enabled
+                supercharge_enabled=validator_supercharge_enabled,
+                temperature=validator_temperature
             )
         )
         
@@ -2342,7 +2372,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=validator_lm_studio_fallback,
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
-                supercharge_enabled=validator_supercharge_enabled
+                supercharge_enabled=validator_supercharge_enabled,
+                temperature=validator_temperature
             )
         )
 
@@ -2356,6 +2387,7 @@ class AutonomousCoordinator:
             context_window=self._assistant_context,
             max_output_tokens=self._assistant_max_tokens,
             supercharge_enabled=self._assistant_supercharge_enabled,
+            temperature=self._assistant_temperature,
         )
         api_client_manager.configure_role("autonomous_assistant", autonomous_assistant_config)
         # Autonomous topic/title/Tier 1 brainstorm phases use child Aggregator
@@ -2375,7 +2407,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2390,7 +2423,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2405,7 +2439,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=first_config.lm_studio_fallback_id if hasattr(first_config, 'lm_studio_fallback_id') else None,
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
-                supercharge_enabled=first_supercharge_enabled
+                supercharge_enabled=first_supercharge_enabled,
+                temperature=first_temperature
             )
         )
 
@@ -2420,7 +2455,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2435,7 +2471,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2450,7 +2487,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2465,7 +2503,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2479,6 +2518,7 @@ class AutonomousCoordinator:
             context_window=validator_context_window,
             max_output_tokens=validator_max_tokens,
             supercharge_enabled=validator_supercharge_enabled,
+            temperature=validator_temperature,
         )
         # ProofVerificationStage scopes automatic validator calls by source type.
         # Configure every ID it can emit so a scoped call cannot silently fall
@@ -2505,7 +2545,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2520,7 +2561,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2535,7 +2577,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2550,7 +2593,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2565,7 +2609,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2580,7 +2625,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=high_param_lm_studio_fallback,
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
-                supercharge_enabled=high_param_supercharge_enabled
+                supercharge_enabled=high_param_supercharge_enabled,
+                temperature=high_param_temperature
             )
         )
 
@@ -2599,7 +2645,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=first_config.lm_studio_fallback_id if hasattr(first_config, 'lm_studio_fallback_id') else None,
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
-                supercharge_enabled=first_supercharge_enabled
+                supercharge_enabled=first_supercharge_enabled,
+                temperature=first_temperature
             )
         )
         tier3_validator_config = ModelConfig(
@@ -2612,6 +2659,7 @@ class AutonomousCoordinator:
             context_window=validator_context_window,
             max_output_tokens=validator_max_tokens,
             supercharge_enabled=validator_supercharge_enabled,
+            temperature=validator_temperature,
         )
         api_client_manager.configure_role(
             "autonomous_certainty_assessor_validator",
@@ -2629,7 +2677,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=first_config.lm_studio_fallback_id if hasattr(first_config, 'lm_studio_fallback_id') else None,
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
-                supercharge_enabled=first_supercharge_enabled
+                supercharge_enabled=first_supercharge_enabled,
+                temperature=first_temperature
             )
         )
         api_client_manager.configure_role(
@@ -2648,7 +2697,8 @@ class AutonomousCoordinator:
                 lm_studio_fallback_id=first_config.lm_studio_fallback_id if hasattr(first_config, 'lm_studio_fallback_id') else None,
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
-                supercharge_enabled=first_supercharge_enabled
+                supercharge_enabled=first_supercharge_enabled,
+                temperature=first_temperature
             )
         )
         api_client_manager.configure_role(
@@ -3666,6 +3716,7 @@ class AutonomousCoordinator:
                 context_window=primary.context_window,
                 max_output_tokens=primary.max_output_tokens,
                 supercharge_enabled=primary.supercharge_enabled,
+                temperature=primary.temperature,
             ),
         )
         question = self._base_user_research_prompt or self._user_research_prompt
@@ -3701,7 +3752,6 @@ class AutonomousCoordinator:
                     model=primary.model_id,
                     messages=messages,
                     max_tokens=primary.max_output_tokens,
-                    temperature=0.0,
                 )
                 answer_text = sanitize_model_output_for_retry_context(
                     extract_message_text(response["choices"][0]["message"]),
@@ -4008,6 +4058,7 @@ class AutonomousCoordinator:
                 context_window=primary.context_window,
                 max_output_tokens=primary.max_output_tokens,
                 supercharge_enabled=primary.supercharge_enabled,
+                temperature=primary.temperature,
             ),
         )
 
@@ -4026,7 +4077,6 @@ class AutonomousCoordinator:
                     model=primary.model_id,
                     messages=messages,
                     max_tokens=primary.max_output_tokens,
-                    temperature=0.0,
                 )
 
             return await review_with_json_retry(
@@ -5398,6 +5448,7 @@ class AutonomousCoordinator:
             "validator_openrouter_provider": self._validator_openrouter_provider,
             "validator_openrouter_reasoning_effort": self._validator_openrouter_reasoning_effort,
             "validator_supercharge_enabled": self._validator_supercharge_enabled,
+            "validator_temperature": self._validator_temperature,
         }
 
     def get_proof_runtime_config(self) -> Optional[Dict[str, Any]]:
@@ -5478,6 +5529,7 @@ class AutonomousCoordinator:
                 validator_openrouter_reasoning_effort=self._validator_openrouter_reasoning_effort,
                 validator_lm_studio_fallback=self._validator_lm_studio_fallback,
                 validator_supercharge_enabled=self._validator_supercharge_enabled,
+                validator_temperature=self._validator_temperature,
                 creativity_emphasis_boost_enabled=self._creativity_emphasis_boost_enabled,
                 enable_cleanup_review=False,
                 proof_database_store=proof_database,
@@ -5963,7 +6015,6 @@ class AutonomousCoordinator:
                                     role_id=CONTINUATION_ROLE_ID,
                                     model=self._topic_selector.model_id,
                                     messages=[{"role": "user", "content": prompt}],
-                                    temperature=0.0,
                                     max_tokens=self._topic_selector.max_output_tokens,
                                     _moto_context_shed_pending=len(retained_rejections) > 1,
                                 )
@@ -6243,7 +6294,6 @@ class AutonomousCoordinator:
                 model=reference_model,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self._submitter_configs[0].max_output_tokens if self._submitter_configs else self._writer_max_tokens,
-                temperature=0.0,
             )
             if self._reference_selector:
                 self._reference_selector.task_sequence += 1
@@ -6483,6 +6533,7 @@ class AutonomousCoordinator:
                 validator_openrouter_reasoning_effort=self._validator_openrouter_reasoning_effort,
                 validator_lm_studio_fallback=self._validator_lm_studio_fallback,
                 validator_supercharge_enabled=self._validator_supercharge_enabled,
+                validator_temperature=self._validator_temperature,
                 creativity_emphasis_boost_enabled=self._creativity_emphasis_boost_enabled,
                 max_total_acceptances=_BRAINSTORM_ACCEPTANCE_HARD_LIMIT,
                 acceptance_count_offset=max(0, self._acceptance_count),
@@ -7637,6 +7688,7 @@ class AutonomousCoordinator:
                     validator_openrouter_reasoning_effort=self._validator_openrouter_reasoning_effort,
                     validator_lm_studio_fallback=self._validator_lm_studio_fallback,
                     validator_supercharge_enabled=self._validator_supercharge_enabled,
+                    validator_temperature=self._validator_temperature,
                     creativity_emphasis_boost_enabled=self._creativity_emphasis_boost_enabled,
                     enable_cleanup_review=False,
                     proof_database_store=proof_database,
@@ -7890,9 +7942,13 @@ class AutonomousCoordinator:
                 critique_submitter_openrouter_reasoning_effort=self._critique_submitter_openrouter_reasoning_effort,
                 critique_submitter_lm_studio_fallback=self._critique_submitter_lm_studio_fallback,
                 validator_supercharge_enabled=self._validator_supercharge_enabled,
+                validator_temperature=self._validator_temperature,
                 writer_supercharge_enabled=self._writer_supercharge_enabled,
+                writer_temperature=self._writer_temperature,
                 high_param_supercharge_enabled=self._high_param_supercharge_enabled,
+                high_param_temperature=self._high_param_temperature,
                 critique_submitter_supercharge_enabled=self._critique_submitter_supercharge_enabled,
+                critique_submitter_temperature=self._critique_submitter_temperature,
                 proof_context_requesting_run_id=(
                     self._run_id or getattr(session_manager, "session_id", "") or ""
                 ),
@@ -8504,7 +8560,8 @@ class AutonomousCoordinator:
                     lm_studio_fallback_id=self._validator_lm_studio_fallback,
                     context_window=self._validator_context,
                     max_output_tokens=self._validator_max_tokens,
-                    supercharge_enabled=self._validator_supercharge_enabled
+                    supercharge_enabled=self._validator_supercharge_enabled,
+                    temperature=self._validator_temperature
                 )
             )
             
@@ -9572,9 +9629,13 @@ class AutonomousCoordinator:
                 critique_submitter_openrouter_reasoning_effort=self._critique_submitter_openrouter_reasoning_effort,
                 critique_submitter_lm_studio_fallback=self._critique_submitter_lm_studio_fallback,
                 validator_supercharge_enabled=self._validator_supercharge_enabled,
+                validator_temperature=self._validator_temperature,
                 writer_supercharge_enabled=self._writer_supercharge_enabled,
+                writer_temperature=self._writer_temperature,
                 high_param_supercharge_enabled=self._high_param_supercharge_enabled,
+                high_param_temperature=self._high_param_temperature,
                 critique_submitter_supercharge_enabled=self._critique_submitter_supercharge_enabled,
+                critique_submitter_temperature=self._critique_submitter_temperature,
                 proof_context_requesting_run_id=(
                     self._run_id or getattr(session_manager, "session_id", "") or ""
                 ),

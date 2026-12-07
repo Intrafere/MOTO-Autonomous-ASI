@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import urllib.error
-from unittest import TestCase, main, mock
+from unittest import TestCase, main, mock, skipUnless
 import zipfile
 
 import moto_updater
@@ -85,6 +85,151 @@ class WindowsProcessStatusTests(TestCase):
              mock.patch.object(os, "kill", side_effect=AssertionError("must not use os.kill")):
             self.assertTrue(moto_updater._is_pid_running(4242))
         kernel32.CloseHandle.assert_called_once_with(99)
+
+
+class RecordedProcessIdentityTests(TestCase):
+    """A launcher-recorded PID counts only while it is still the process MOTO started."""
+
+    def _alive(self, *, marker, current_marker=None, image=None, platform="win32", running=True,
+               legacy=moto_updater.is_backend_image) -> bool:
+        with mock.patch.object(moto_updater.sys, "platform", platform), \
+             mock.patch.object(moto_updater, "_is_pid_running", return_value=running), \
+             mock.patch.object(moto_updater, "_process_start_marker", return_value=current_marker), \
+             mock.patch.object(moto_updater, "_windows_process_image_name", return_value=image):
+            return moto_updater._recorded_process_is_alive(4242, marker, legacy_image_matches=legacy)
+
+    def test_matching_start_marker_is_alive(self) -> None:
+        self.assertTrue(self._alive(marker="win:1", current_marker="win:1"))
+
+    def test_reused_pid_with_different_start_is_gone(self) -> None:
+        self.assertFalse(self._alive(marker="win:1", current_marker="win:2"))
+
+    def test_unqueryable_process_is_judged_by_its_program(self) -> None:
+        # Access denied: a system process now has the PID, so the record is stale.
+        self.assertFalse(self._alive(marker="win:1", current_marker=None, image="system"))
+        self.assertFalse(self._alive(marker="win:1", current_marker=None, image="csrss.exe"))
+        # Another Windows account's MOTO using the same folder keeps counting.
+        self.assertTrue(self._alive(marker="win:1", current_marker=None, image="python.exe"))
+
+    def test_exited_process_is_gone_even_with_a_marker(self) -> None:
+        self.assertFalse(self._alive(marker="win:1", current_marker="win:1", running=False))
+
+    def test_legacy_record_keeps_the_matching_service_program(self) -> None:
+        self.assertTrue(self._alive(marker=None, image="python.exe"))
+        self.assertTrue(self._alive(marker=None, image="python3.12.exe"))
+        self.assertTrue(
+            self._alive(marker=None, image="cmd.exe", legacy=moto_updater.is_frontend_image)
+        )
+        self.assertTrue(
+            self._alive(marker=None, image="node.exe", legacy=moto_updater.is_frontend_image)
+        )
+
+    def test_legacy_record_drops_a_pid_reused_by_another_program(self) -> None:
+        self.assertFalse(self._alive(marker=None, image="chrome.exe"))
+        self.assertFalse(
+            self._alive(marker=None, image="python.exe", legacy=moto_updater.is_frontend_image)
+        )
+
+    def test_process_that_cannot_be_named_still_counts_as_running(self) -> None:
+        self.assertTrue(self._alive(marker=None, image=None))
+
+    def test_legacy_record_off_windows_keeps_previous_behavior(self) -> None:
+        self.assertTrue(self._alive(marker=None, image=None, platform="linux"))
+
+    def test_stale_legacy_state_no_longer_blocks_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / ".moto_launcher_state.json"
+            state_path.write_text(
+                json.dumps({"instances": [
+                    {"instance_id": "default", "backend_window_pid": 4, "frontend_window_pid": 640},
+                ]}),
+                encoding="utf-8",
+            )
+            images = {4: "system", 640: "svchost.exe"}
+            with mock.patch.object(moto_updater, "LAUNCHER_STATE_PATH", state_path), \
+                 mock.patch.object(moto_updater.sys, "platform", "win32"), \
+                 mock.patch.object(moto_updater, "_is_pid_running", return_value=True), \
+                 mock.patch.object(moto_updater, "_windows_process_image_name", side_effect=images.get):
+                active = moto_updater.cleanup_launcher_state()
+                state_left = state_path.exists()
+
+        self.assertEqual(active, [])
+        self.assertFalse(state_left)
+
+    def test_cleanup_checks_each_service_with_its_own_marker_and_program(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / ".moto_launcher_state.json"
+            state_path.write_text(
+                json.dumps({"instances": [
+                    # Backend PID reused; the frontend window is still the original.
+                    {"instance_id": "marked", "backend_window_pid": 10, "frontend_window_pid": 11,
+                     "backend_window_started": "win:1", "frontend_window_started": "win:2"},
+                    # Both PIDs reused, each by a program the other service runs as.
+                    {"instance_id": "swapped", "backend_window_pid": 20, "frontend_window_pid": 21},
+                    # Legacy record whose services are still running.
+                    {"instance_id": "legacy", "backend_window_pid": 30, "frontend_window_pid": 31},
+                ]}),
+                encoding="utf-8",
+            )
+            markers = {10: "win:9", 11: "win:2", 20: None, 21: None, 30: None, 31: None}
+            images = {10: "python.exe", 11: "cmd.exe", 20: "cmd.exe", 21: "python.exe",
+                      30: "python.exe", 31: "cmd.exe"}
+            with mock.patch.object(moto_updater, "LAUNCHER_STATE_PATH", state_path),                  mock.patch.object(moto_updater.sys, "platform", "win32"),                  mock.patch.object(moto_updater, "_is_pid_running", return_value=True),                  mock.patch.object(moto_updater, "_process_start_marker", side_effect=markers.get),                  mock.patch.object(moto_updater, "_windows_process_image_name", side_effect=images.get):
+                active = moto_updater.cleanup_launcher_state()
+
+        self.assertEqual([item["instance_id"] for item in active], ["marked", "legacy"])
+
+    def test_strict_check_never_confirms_an_unidentified_process(self) -> None:
+        with mock.patch.object(moto_updater.sys, "platform", "win32"),              mock.patch.object(moto_updater, "_is_pid_running", return_value=True),              mock.patch.object(moto_updater, "_process_start_marker", return_value=None),              mock.patch.object(moto_updater, "_windows_process_image_name", return_value=None):
+            self.assertFalse(moto_updater.recorded_process_is_confirmed(
+                5, "win:1", legacy_image_matches=moto_updater.is_frontend_image
+            ))
+            self.assertFalse(moto_updater.recorded_process_is_confirmed(
+                5, None, legacy_image_matches=moto_updater.is_frontend_image
+            ))
+
+    def test_register_records_each_service_start_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / ".moto_launcher_state.json"
+            markers = {100: "win:11", 101: "win:12"}
+            with mock.patch.object(moto_updater, "LAUNCHER_STATE_PATH", state_path), \
+                 mock.patch.object(moto_updater, "_process_start_marker", side_effect=markers.get):
+                moto_updater.register_active_instance(
+                    instance_id="default",
+                    backend_window_pid=100,
+                    frontend_window_pid=101,
+                    backend_port=8000,
+                    frontend_port=5173,
+                    data_root="data",
+                    log_root="logs",
+                    storage_prefix=None,
+                )
+                saved = json.loads(state_path.read_text(encoding="utf-8"))["instances"][0]
+
+        self.assertEqual(saved["backend_window_started"], "win:11")
+        self.assertEqual(saved["frontend_window_started"], "win:12")
+
+    @skipUnless(moto_updater.sys.platform == "win32", "Windows process query")
+    def test_real_windows_process_identity(self) -> None:
+        own_pid = os.getpid()
+        marker = moto_updater._process_start_marker(own_pid)
+        self.assertTrue(marker and marker.startswith("win:"))
+        self.assertEqual(moto_updater._process_start_marker(own_pid), marker)
+        self.assertTrue(moto_updater._recorded_process_is_alive(
+            own_pid, marker, legacy_image_matches=moto_updater.is_backend_image
+        ))
+        self.assertFalse(moto_updater._recorded_process_is_alive(
+            own_pid, "win:1", legacy_image_matches=moto_updater.is_backend_image
+        ))
+        # The System process (PID 4) always exists but cannot be opened; it is
+        # still named through the process snapshot, so it is not MOTO.
+        self.assertEqual(moto_updater._windows_process_image_name(4), "system")
+        self.assertFalse(moto_updater._recorded_process_is_alive(
+            4, "win:1", legacy_image_matches=moto_updater.is_backend_image
+        ))
+        self.assertFalse(moto_updater._recorded_process_is_alive(
+            4, None, legacy_image_matches=moto_updater.is_backend_image
+        ))
 
 
 class RepoSlugTests(TestCase):
@@ -446,11 +591,11 @@ class LauncherStateTests(TestCase):
                 encoding="utf-8",
             )
 
-            def fake_is_pid_running(pid: int | None) -> bool:
+            def fake_is_alive(pid: int | None, _marker: object, *, legacy_image_matches) -> bool:
                 return pid in {100, 101}
 
             with mock.patch.object(moto_updater, "LAUNCHER_STATE_PATH", state_path):
-                with mock.patch.object(moto_updater, "_is_pid_running", side_effect=fake_is_pid_running):
+                with mock.patch.object(moto_updater, "_recorded_process_is_alive", side_effect=fake_is_alive):
                     instances = moto_updater.cleanup_launcher_state()
 
             self.assertEqual(len(instances), 1)
@@ -471,11 +616,11 @@ class LauncherStateTests(TestCase):
                 encoding="utf-8",
             )
 
-            def fake_is_pid_running(pid: int | None) -> bool:
+            def fake_is_alive(pid: int | None, _marker: object, *, legacy_image_matches) -> bool:
                 return pid in {100, 101, 200, 201}
 
             with mock.patch.object(moto_updater, "LAUNCHER_STATE_PATH", state_path):
-                with mock.patch.object(moto_updater, "_is_pid_running", side_effect=fake_is_pid_running):
+                with mock.patch.object(moto_updater, "_recorded_process_is_alive", side_effect=fake_is_alive):
                     instances = moto_updater.cleanup_launcher_state(exclude_instance_id="current")
                     saved_payload = json.loads(state_path.read_text(encoding="utf-8"))
 
@@ -515,6 +660,8 @@ class LauncherStateTests(TestCase):
                 "instance_id",
                 "backend_window_pid",
                 "frontend_window_pid",
+                "backend_window_started",
+                "frontend_window_started",
                 "backend_port",
                 "frontend_port",
                 "data_root",

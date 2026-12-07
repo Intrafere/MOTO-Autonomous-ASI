@@ -1,15 +1,21 @@
 {
   "adapter": "real_coordinator",
   "artifact_type": "result",
-  "asserted_invariants": [],
-  "blocked_dependencies": [
-    "lifecycle generation interleaving"
+  "asserted_invariants": [
+    "proof_pruning.commit_lifecycle_fenced"
   ],
-  "diagnostics": {
-    "reason": "The focused snapshot test proves target/revision rechecks, but not the lifecycle-generation fence included in the invariant."
-  },
-  "evidence": [],
-  "faked_dependencies": [],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "stop_during_validation",
+    "clear_during_validation",
+    "target_changed",
+    "support_changed",
+    "store_run_generation_fences"
+  ],
+  "faked_dependencies": [
+    "proposer and Validator model replies"
+  ],
   "fields": [
     "proof_pruning",
     "runtime_exclusivity",
@@ -18,19 +24,22 @@
   "invariants": [
     "proof_pruning.commit_lifecycle_fenced"
   ],
-  "observed_transition": null,
+  "observed_transition": "an accepted prune is not committed after Stop, Clear, a changed target or support, or under another store, run or lifecycle generation; the same intent commits once every fence matches",
   "real_components": [
     "backend/autonomous/core/proof_pruning_coordinator.py",
-    "backend/autonomous/memory/proof_database.py"
+    "backend/autonomous/memory/proof_database.py",
+    "backend/autonomous/agents/proof_pruning_agent.py"
   ],
   "replay": [],
-  "result": "blocked",
-  "runner": null,
+  "result": "passed",
+  "runner": "pytest",
   "scenario_id": "real_prune_commit_rechecks_lifecycle_and_revision",
   "schema_version": 2,
   "seed": null,
   "source": "real_adapter",
-  "source_identity": "workflow-source-v1:2f653745309381f01a73825865bd3f17ec7df3af6f5a05278af30f770513ce98",
-  "test_file": "tests/workflow_real_adapters/test_build_07_source_mappings.py",
-  "test_selectors": []
+  "source_identity": "workflow-source-v1:dd52c9e0809dcb8fa1a643eaf0a7d4b9bda7bc4bdb1dc58fa73f16ed3d51eb1a",
+  "test_file": "tests/workflow_real_adapters/test_proof_pruning_laws.py",
+  "test_selectors": [
+    "tests/workflow_real_adapters/test_proof_pruning_laws.py::test_accepted_prune_is_not_committed_after_stop_clear_or_changed_evidence"
+  ]
 }

@@ -418,6 +418,7 @@ async def test_overflow_candidate_settles_as_open_target_while_sibling_continues
     assert sorted(checkpoints[-1]["processed_candidate_ids"]) == ["overflow", "sibling"]
 
 
+@pytest.mark.asserts_law("events.autonomous_mandatory_overflow_checkpoint_preserved")
 @pytest.mark.asyncio
 async def test_autonomous_overflow_lets_running_sibling_finish(monkeypatch):
     candidates = [
@@ -484,6 +485,7 @@ async def test_overflow_does_not_block_queued_later_batch_candidate(monkeypatch)
     assert result.context_overflow_blocked is False
 
 
+@pytest.mark.asserts_law("events.autonomous_mandatory_overflow_checkpoint_preserved")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owned_by_autonomous_workflow", [True, False])
 async def test_round_is_blocked_only_when_no_candidate_reached_the_model(

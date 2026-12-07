@@ -510,7 +510,6 @@ async def verify_brainstorm_proof_candidate(
                 role_id=role_id,
                 model=model_id,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
                 max_tokens=max_tokens,
             )
             if not response or not response.get("choices"):

@@ -441,7 +441,6 @@ class SakanaFuguAPIClientManagerTests(IsolatedAsyncioTestCase):
                 role_id="agg_sub1",
                 model="fugu",
                 messages=[{"role": "user", "content": "hello"}],
-                temperature=0.0,
                 max_tokens=200,
             )
 

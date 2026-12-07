@@ -50,6 +50,7 @@ from backend.shared.activity import fill_missing_activity_metadata
 from backend.shared.api_client_manager import RetryableProviderError, api_client_manager
 from backend.shared.brainstorm_proof_gate import is_lean_proof_submission, verify_brainstorm_proof_candidate
 from backend.shared.config import rag_config, system_config
+from backend.shared.role_temperature import duplicate_variants
 from backend.shared.context_overflow import (
     CONTEXT_OVERFLOW_RESOLUTION,
     CONTEXT_OVERFLOW_STOP_MESSAGE,
@@ -209,6 +210,11 @@ def _solution_path_call_kind(task_prefix: str, role_id: str) -> str:
     if role_id in _SOLUTION_PATH_SOLVER_ROLES:
         return "solver"
     return "excluded"
+
+
+def _submitter_temperature_variant(request: LeanOJStartRequest, submitter_index: int) -> int:
+    """Spread copy of this submitter among submitters running the same model (0 for the first)."""
+    return duplicate_variants(enumerate(request.brainstorm_submitters, start=1)).get(submitter_index, 0)
 
 
 class LeanOJConfigurationError(RuntimeError):
@@ -674,7 +680,6 @@ class LeanOJCoordinator:
                     model=primary.model_id,
                     messages=messages,
                     max_tokens=primary.max_output_tokens,
-                    temperature=0.0,
                 )
 
             return await review_with_json_retry(
@@ -1351,7 +1356,7 @@ class LeanOJCoordinator:
                     task_prefix,
                     role_id,
                     prompt,
-                    temperature=api_client_manager.parallel_brainstorm_submitter_temperature(submitter_index),
+                    temperature_variant=_submitter_temperature_variant(request, submitter_index),
                 )
 
                 topic = str(raw.get("topic") or "").strip()
@@ -1977,7 +1982,7 @@ class LeanOJCoordinator:
                     task_prefix,
                     role_id,
                     prompt,
-                    temperature=api_client_manager.parallel_brainstorm_submitter_temperature(submitter_index),
+                    temperature_variant=_submitter_temperature_variant(request, submitter_index),
                 )
                 if not self._owns_control_generation(submission_generation):
                     return
@@ -5406,7 +5411,7 @@ class LeanOJCoordinator:
         task_prefix: str,
         role_id: str,
         prompt: str,
-        temperature: float = 0.0,
+        temperature_variant: int = 0,
         context_rejection_prompts: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         if not config.model_id:
@@ -5454,7 +5459,7 @@ class LeanOJCoordinator:
                 "model": config.model_id,
                 "context_window": config.context_window,
                 "max_output_tokens": config.max_output_tokens,
-                "temperature": temperature,
+                "temperature_variant": temperature_variant,
             }
             logger.debug(
                 "Proof Solver model call started (role=%s, task=%s, phase=%s, provider=%s, model=%s, attempt=%s)",
@@ -5493,7 +5498,7 @@ class LeanOJCoordinator:
                     model=config.model_id,
                     messages=[{"role": "user", "content": current_prompt}],
                     max_tokens=config.max_output_tokens,
-                    temperature=temperature,
+                    temperature_variant=temperature_variant,
                     _moto_context_shed_pending=bool(remaining_context_rejection_prompts),
                 )
                 if self._pending_final_solver_assistant_target_hash:
@@ -5860,6 +5865,7 @@ class LeanOJCoordinator:
                 context_window=config.context_window,
                 max_output_tokens=config.max_output_tokens,
                 supercharge_enabled=config.supercharge_enabled,
+                temperature=config.temperature,
             ),
         )
 

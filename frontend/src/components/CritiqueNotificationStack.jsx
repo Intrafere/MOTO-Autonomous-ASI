@@ -48,23 +48,21 @@ function getRatingColor(rating) {
  * - onDismiss: (id) => void - callback when notification is dismissed
  * - onClickNotification: (paper_id, paper_title, seenKey, paper_type) => void - callback when notification is clicked
  */
-export default function CritiqueNotificationStack({ notifications, onDismiss, onClickNotification, panelCollapsed }) {
+export default function CritiqueNotificationStack({ notifications, onDismiss, onClickNotification }) {
   if (!notifications || notifications.length === 0) {
     return null;
   }
 
+  // Rendered at the bottom of the app's bottom-right notification lane, which
+  // owns the fixed position.
   return (
     <div
       style={{
-        position: 'fixed',
-        bottom: '20px',
-        right: panelCollapsed ? '20px' : '340px',
-        zIndex: 999999,
+        flex: '0 0 auto',
         display: 'flex',
         flexDirection: 'column',
         gap: scalePx(8),
         pointerEvents: 'none',
-        transition: 'right 0.15s ease',
       }}
     >
       {notifications.map((notification, index) => (

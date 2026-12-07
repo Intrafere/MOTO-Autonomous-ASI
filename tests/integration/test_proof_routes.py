@@ -6,6 +6,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase, mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+import pytest
 
 from backend.api.routes import proofs as proofs_route
 from backend.autonomous.memory.proof_database import (
@@ -324,6 +325,7 @@ class ProofBuild01PersistenceTests(IsolatedAsyncioTestCase):
                     reason="",
                 )
 
+    @pytest.mark.asserts_law("bulk_mutation.atomic_revision_fenced")
     async def test_bulk_live_context_validation_failure_changes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             database = ProofDatabase()
@@ -365,6 +367,7 @@ class ProofBuild01PersistenceTests(IsolatedAsyncioTestCase):
             )
             self.assertEqual(await database.get_proof_set_revision(), revision)
 
+    @pytest.mark.asserts_law("bulk_mutation.atomic_revision_fenced")
     async def test_bulk_live_context_rolls_back_all_records_on_index_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             database = ProofDatabase()
@@ -728,6 +731,23 @@ class ManualProofScopeRouteTests(TestCase):
         self.assertEqual(body["events"][0]["data"]["proof_run_activity_sequence"], 2)
         self.assertEqual(missing.status_code, 404)
         self.assertEqual(bad.status_code, 400)
+
+    def test_path_unsafe_proof_ids_are_not_found_instead_of_server_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proof_db = ProofDatabase()
+            proof_db.set_base_dir(Path(tmpdir))
+            with mock.patch.object(proofs_route, "proof_database", proof_db), mock.patch.object(
+                proofs_route.system_config, "lean4_enabled", True
+            ):
+                for proof_id in ("..%5C..%5CWindows%5Csystem.ini", "c:%5C", "WEB-INF%5Cweb.xml"):
+                    for suffix in ("", "/master-proof", "/dependencies"):
+                        response = self.client.get(f"/api/proofs/{proof_id}{suffix}")
+                        self.assertEqual(
+                            response.status_code,
+                            404,
+                            f"/api/proofs/{proof_id}{suffix}",
+                        )
+                        self.assertEqual(response.json()["detail"], "Proof not found")
 
     def test_proof_run_source_lookup_rejects_path_components(self) -> None:
         response = self.client.get(

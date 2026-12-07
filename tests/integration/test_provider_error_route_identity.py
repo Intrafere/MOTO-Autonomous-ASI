@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 from unittest import IsolatedAsyncioTestCase, mock
 
 import httpx
+import pytest
 
 import backend.shared.api_client_manager as api_manager_module
 import backend.shared.free_model_manager as free_model_manager_module
@@ -274,6 +275,7 @@ class ProviderErrorRouteIdentityTests(IsolatedAsyncioTestCase):
                 self.assertNotIn(display_value, payload["event_id"])
                 self.assertNotIn(display_value, payload["correlation_id"])
 
+    @pytest.mark.asserts_law("live_activity.provider_error_route_identity")
     async def test_openrouter_no_choices_retries_carry_mode_role_model_and_upstream_host(self) -> None:
         self._configure_role()
         self.transport.script(MODEL, _response(200, json=UPSTREAM_ERROR_BODY))

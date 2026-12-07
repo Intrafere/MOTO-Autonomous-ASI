@@ -42,6 +42,8 @@ import {
 import CloudProviderModelErrors from '../CloudProviderModelErrors';
 import CloudReasoningControl from '../CloudReasoningControl';
 import TokenCountNote from '../TokenCountNote';
+import RoleAdvancedSettings, { AdvancedLast } from '../RoleAdvancedSettings';
+import { normalizeRoleTemperature } from '../../utils/roleTemperature';
 import HelpTooltip from '../HelpTooltip';
 import HighlightedModelsSidebar from '../HighlightedModelsSidebar';
 import OpenRouterFreeModelsControl from '../OpenRouterFreeModelsControl';
@@ -70,6 +72,11 @@ const ModelSelector = ({
   onOpenrouterProviderChange,
   onOpenrouterReasoningEffortChange,
   onFallbackChange,
+  temperature = null,
+  onTemperatureChange,
+  showDuplicateTemperatureNote = false,
+  section = 'main',
+  roleName = '',
   lmStudioModels,
   openRouterModels,
   cloudProviders,
@@ -95,6 +102,52 @@ const ModelSelector = ({
   const selectedModelMissing = Boolean(
     modelId && !currentModels.some((model) => model.id === modelId)
   );
+
+  const advanced = modelId ? (
+    <RoleAdvancedSettings
+      roleName={roleName}
+      temperature={temperature}
+      onTemperatureChange={onTemperatureChange}
+      provider={effectiveProvider}
+      modelId={modelId}
+      openRouterModel={effectiveProvider === 'openrouter' ? currentModels.find((m) => m.id === modelId) : null}
+      disabled={isRunning}
+      showDuplicateNote={showDuplicateTemperatureNote}
+      localFallbackAvailable={lmStudioEnabled}
+    >
+      {effectiveProvider === 'openrouter' && (
+        <div className="settings-row">
+          <label>Reasoning Effort</label>
+          <select
+            value={normalizeOpenRouterReasoningEffort(openrouterReasoningEffort)}
+            onChange={(e) => onOpenrouterReasoningEffortChange(e.target.value)}
+            disabled={isRunning}
+          >
+            {OPENROUTER_REASONING_EFFORT_OPTIONS.map(option => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+          <small className="settings-hint">
+            {reasoningInfo.hasEndpointMetadata && !reasoningInfo.supportsReasoning
+              ? 'This selected host does not advertise reasoning support; OpenRouter may ignore the setting.'
+              : 'Auto sends OpenRouter max reasoning effort by default.'}
+          </small>
+        </div>
+      )}
+
+      {isCloudAccessProvider(effectiveProvider) && (
+        <CloudReasoningControl
+          provider={effectiveProvider}
+          modelId={modelId}
+          models={currentModels}
+          value={openrouterReasoningEffort}
+          disabled={isRunning}
+          onChange={onOpenrouterReasoningEffortChange}
+        />
+      )}
+    </RoleAdvancedSettings>
+  ) : null;
+  if (section === 'advanced') return advanced;
 
   return (
     <>
@@ -211,37 +264,6 @@ const ModelSelector = ({
         </div>
       )}
 
-      {effectiveProvider === 'openrouter' && modelId && (
-        <div className="settings-row">
-          <label>Reasoning Effort</label>
-          <select
-            value={normalizeOpenRouterReasoningEffort(openrouterReasoningEffort)}
-            onChange={(e) => onOpenrouterReasoningEffortChange(e.target.value)}
-            disabled={isRunning}
-          >
-            {OPENROUTER_REASONING_EFFORT_OPTIONS.map(option => (
-              <option key={option.value} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-          <small className="settings-hint">
-            {reasoningInfo.hasEndpointMetadata && !reasoningInfo.supportsReasoning
-              ? 'This selected host does not advertise reasoning support; OpenRouter may ignore the setting.'
-              : 'Auto sends OpenRouter max reasoning effort by default.'}
-          </small>
-        </div>
-      )}
-
-      {isCloudAccessProvider(effectiveProvider) && (
-        <CloudReasoningControl
-          provider={effectiveProvider}
-          modelId={modelId}
-          models={currentModels}
-          value={openrouterReasoningEffort}
-          disabled={isRunning}
-          onChange={onOpenrouterReasoningEffortChange}
-        />
-      )}
-
       {/* Local fallback: an LM Studio or vLLM model (not for LM Studio roles) */}
       {effectiveProvider !== 'lm_studio' && lmStudioEnabled && (
         <div className="settings-row">
@@ -296,6 +318,7 @@ const RoleConfig = ({
   const contextWindow = localConfig[`${rolePrefix}_context_window`] ?? '';
   const maxTokens = localConfig[`${rolePrefix}_max_tokens`] ?? '';
   const superchargeEnabled = Boolean(localConfig[`${rolePrefix}_supercharge_enabled`]);
+  const temperature = normalizeRoleTemperature(localConfig[`${rolePrefix}_temperature`]);
 
   return (
     <div
@@ -317,75 +340,83 @@ const RoleConfig = ({
         </p>
       )}
 
-      <ModelSelector
-        provider={provider}
-        modelId={modelId}
-        openrouterProv={openrouterProv}
-        openrouterReasoningEffort={openrouterReasoningEffort}
-        fallback={fallback}
-        onProviderChange={(p) => handleProviderChange(rolePrefix, p)}
-        onModelChange={(m) => handleModelChange(rolePrefix, m)}
-        onOpenrouterProviderChange={(p) => handleOpenRouterProviderChange(rolePrefix, p)}
-        onOpenrouterReasoningEffortChange={(effort) => handleChange(`${rolePrefix}_openrouter_reasoning_effort`, normalizeOpenRouterReasoningEffort(effort, provider))}
-        onFallbackChange={(f) => handleChange(`${rolePrefix}_lm_studio_fallback`, f)}
-        lmStudioModels={lmStudioModels}
-        openRouterModels={openRouterModels}
-        cloudProviders={cloudProviders}
-        modelProviders={modelProviders}
-        hasOpenRouterKey={hasOpenRouterKey}
-        isRunning={isRunning || disabled}
-        lmStudioEnabled={lmStudioEnabled}
-      />
-
-      <div className="settings-row">
-        <label>Context Window</label>
-        <input
-          type="number"
-          value={contextWindow}
-          onChange={(e) => handleChange(`${rolePrefix}_context_window`, e.target.value)}
-          onBlur={(e) => handleNumericBlur(`${rolePrefix}_context_window`, e.target.value)}
-          disabled={isRunning || disabled}
-          min={4096}
-          max={50000000}
-          step={1024}
-        />
-        <TokenCountNote provider={provider} modelId={modelId} contextWindow={contextWindow} />
-      </div>
-
-      <div className="settings-row">
-        <label>Max Output Tokens</label>
-        <input
-          type="number"
-          value={maxTokens}
-          onChange={(e) => handleChange(`${rolePrefix}_max_tokens`, e.target.value)}
-          onBlur={(e) => handleNumericBlur(`${rolePrefix}_max_tokens`, e.target.value)}
-          disabled={isRunning || disabled}
-          min={1000}
-          max={50000000}
-          step={1000}
-        />
-      </div>
-
-      <div className="settings-row settings-row--inline-checkbox">
-        <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-          <input
-            type="checkbox"
-            checked={superchargeEnabled}
-            onChange={(e) => handleChange(`${rolePrefix}_supercharge_enabled`, e.target.checked)}
-            disabled={isRunning || disabled}
+      <AdvancedLast
+        selector={(
+          <ModelSelector
+            roleName={typeof title === 'string' ? title : ''}
+            provider={provider}
+            modelId={modelId}
+            openrouterProv={openrouterProv}
+            openrouterReasoningEffort={openrouterReasoningEffort}
+            fallback={fallback}
+            onProviderChange={(p) => handleProviderChange(rolePrefix, p)}
+            onModelChange={(m) => handleModelChange(rolePrefix, m)}
+            onOpenrouterProviderChange={(p) => handleOpenRouterProviderChange(rolePrefix, p)}
+            onOpenrouterReasoningEffortChange={(effort) => handleChange(`${rolePrefix}_openrouter_reasoning_effort`, normalizeOpenRouterReasoningEffort(effort, provider))}
+            onFallbackChange={(f) => handleChange(`${rolePrefix}_lm_studio_fallback`, f)}
+            temperature={temperature}
+            onTemperatureChange={(value) => handleChange(`${rolePrefix}_temperature`, value)}
+            lmStudioModels={lmStudioModels}
+            openRouterModels={openRouterModels}
+            cloudProviders={cloudProviders}
+            modelProviders={modelProviders}
+            hasOpenRouterKey={hasOpenRouterKey}
+            isRunning={isRunning || disabled}
+            lmStudioEnabled={lmStudioEnabled}
           />
-          <HelpTooltip
-            label="Learn about Supercharge"
-            buttonContent="Supercharge"
-            buttonClassName="help-tooltip-btn--text"
-            popupClassName="help-tooltip-popup--fixed"
-            useFixedPosition
-          >
-            {SUPERCHARGE_TOOLTIP}
-          </HelpTooltip>
-        </label>
-        <UsageLevelBadge featureId="roles.supercharge" />
-      </div>
+        )}
+      >
+
+        <div className="settings-row">
+          <label>Context Window</label>
+          <input
+            type="number"
+            value={contextWindow}
+            onChange={(e) => handleChange(`${rolePrefix}_context_window`, e.target.value)}
+            onBlur={(e) => handleNumericBlur(`${rolePrefix}_context_window`, e.target.value)}
+            disabled={isRunning || disabled}
+            min={4096}
+            max={50000000}
+            step={1024}
+          />
+          <TokenCountNote provider={provider} modelId={modelId} contextWindow={contextWindow} />
+        </div>
+
+        <div className="settings-row">
+          <label>Max Output Tokens</label>
+          <input
+            type="number"
+            value={maxTokens}
+            onChange={(e) => handleChange(`${rolePrefix}_max_tokens`, e.target.value)}
+            onBlur={(e) => handleNumericBlur(`${rolePrefix}_max_tokens`, e.target.value)}
+            disabled={isRunning || disabled}
+            min={1000}
+            max={50000000}
+            step={1000}
+          />
+        </div>
+
+        <div className="settings-row settings-row--inline-checkbox">
+          <label className="settings-checkbox-label settings-checkbox-label--supercharge">
+            <input
+              type="checkbox"
+              checked={superchargeEnabled}
+              onChange={(e) => handleChange(`${rolePrefix}_supercharge_enabled`, e.target.checked)}
+              disabled={isRunning || disabled}
+            />
+            <HelpTooltip
+              label="Learn about Supercharge"
+              buttonContent="Supercharge"
+              buttonClassName="help-tooltip-btn--text"
+              popupClassName="help-tooltip-popup--fixed"
+              useFixedPosition
+            >
+              {SUPERCHARGE_TOOLTIP}
+            </HelpTooltip>
+          </label>
+          <UsageLevelBadge featureId="roles.supercharge" />
+        </div>
+      </AdvancedLast>
     </div>
   );
 };
@@ -395,10 +426,12 @@ const COMPETITION_FIELDS = {
   max_tokens: 'max_tokens', openrouter_provider: 'openrouter_provider',
   openrouter_reasoning_effort: 'openrouter_reasoning_effort',
   lm_studio_fallback: 'lm_studio_fallback_id', supercharge_enabled: 'supercharge_enabled',
+  temperature: 'temperature',
 };
 
+// primaryRoleHandlers are the Rigor & Proofs role handlers: the primary card edits that role directly.
 export const ProofCompetitionSettings = ({ localConfig, onChange, getAutoSettingsForModel,
-  getCloudAccessAutoSettingsForModel, ...roleProps }) => {
+  getCloudAccessAutoSettingsForModel, primaryRoleHandlers, ...roleProps }) => {
   const competition = normalizeProofCompetition(localConfig.proof_competition);
   const requestGeneration = useRef(0);
   useEffect(() => { requestGeneration.current += 1; }, [localConfig.high_param_model]);
@@ -431,13 +464,20 @@ export const ProofCompetitionSettings = ({ localConfig, onChange, getAutoSetting
       ...(settings.outputCapKnown ? { max_tokens: settings.maxOutputTokens } : {}),
     }, { provider, model_id, openrouter_provider });
   };
-  const renderRole = (role, index, locked = false) => <RoleConfig
+  const renderPrimary = () => <RoleConfig
     {...roleProps}
-    title={locked ? 'Primary proof model (mirrors Rigor & Proofs)' : `Secondary proof model ${index + 1}`}
+    {...primaryRoleHandlers}
+    title="Primary proof model (same as Rigor & Proofs)"
+    hint="Changing this model also changes the Rigor & Proofs Submitter above, which keeps discovery and critique."
+    rolePrefix="high_param"
+    localConfig={localConfig}
+  />;
+  const renderRole = (role, index) => <RoleConfig
+    {...roleProps}
+    title={`Secondary proof model ${index + 1}`}
     rolePrefix="competitor"
     localConfig={Object.fromEntries(Object.entries(COMPETITION_FIELDS)
       .map(([suffix, field]) => [`competitor_${suffix}`, role[field]]))}
-    isRunning={roleProps.isRunning || locked}
     handleChange={(field, value) => update(index, { [COMPETITION_FIELDS[field.replace('competitor_', '')]]: value })}
     handleNumericBlur={(field, value) => update(index, { [COMPETITION_FIELDS[field.replace('competitor_', '')]]: value === '' ? '' : Number(value) })}
     handleProviderChange={(_, provider) => update(index, { provider, model_id: '', openrouter_provider: null,
@@ -466,9 +506,9 @@ export const ProofCompetitionSettings = ({ localConfig, onChange, getAutoSetting
       the primary move ahead while secondaries work, increasing concurrent model work and potentially API usage and cost.
       Added models perform formalization only; discovery and critique remain with Rigor & Proofs. Lean checks stay serialized.
     </HelpTooltip>
-    {competition.enabled && !primary.model_id && <p>Select a primary Rigor & Proofs model to configure competitors.</p>}
-    {competition.enabled && primary.model_id && <>
-      {renderRole(primary, -1, true)}
+    {competition.enabled && <>
+      {renderPrimary()}
+      {!primary.model_id && <p className="settings-hint">Select a primary proof model to run with competitors.</p>}
       {competition.secondaries.map((role, index) => <div key={index}>
         {renderRole(role, index)}
         <button type="button" disabled={roleProps.isRunning} aria-label={`Remove secondary proof model ${index + 1}`}
@@ -571,6 +611,7 @@ const AutonomousResearchSettings = ({
       ...c,
       submitterId: idx + 1,
       openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(c.openrouterReasoningEffort || c.openrouter_reasoning_effort, c.provider),
+      temperature: normalizeRoleTemperature(c.temperature),
     }));
   };
 
@@ -1278,6 +1319,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         contextWindow: template?.contextWindow,
         maxOutputTokens: template?.maxOutputTokens,
         superchargeEnabled: Boolean(template?.superchargeEnabled),
+        temperature: normalizeRoleTemperature(template?.temperature),
       });
     }
     const slicedConfigs = newConfigs.slice(0, count);
@@ -1479,7 +1521,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         lmStudioFallbackId: main.lmStudioFallbackId,
         contextWindow: main.contextWindow,
         maxOutputTokens: main.maxOutputTokens,
-        superchargeEnabled: Boolean(main.superchargeEnabled)
+        superchargeEnabled: Boolean(main.superchargeEnabled),
+        temperature: normalizeRoleTemperature(main.temperature),
       }));
       markProfileAsCustom();
       setSubmitterConfigs(newConfigs);
@@ -1596,7 +1639,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         lmStudioFallbackId: cfg.lmStudioFallbackId,
         contextWindow: cfg.contextWindow,
         maxOutputTokens: cfg.maxOutputTokens,
-        superchargeEnabled: Boolean(cfg.superchargeEnabled)
+        superchargeEnabled: Boolean(cfg.superchargeEnabled),
+        temperature: normalizeRoleTemperature(cfg.temperature),
       })),
       validator: {
         modelId: localConfig.validator_model,
@@ -1606,7 +1650,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         lmStudioFallbackId: localConfig.validator_lm_studio_fallback,
         contextWindow: localConfig.validator_context_window,
         maxOutputTokens: localConfig.validator_max_tokens,
-        superchargeEnabled: Boolean(localConfig.validator_supercharge_enabled)
+        superchargeEnabled: Boolean(localConfig.validator_supercharge_enabled),
+        temperature: normalizeRoleTemperature(localConfig.validator_temperature),
       },
       assistant: {
         modelId: localConfig.assistant_model,
@@ -1616,7 +1661,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         lmStudioFallbackId: localConfig.assistant_lm_studio_fallback,
         contextWindow: localConfig.assistant_context_window,
         maxOutputTokens: localConfig.assistant_max_tokens,
-        superchargeEnabled: Boolean(localConfig.assistant_supercharge_enabled)
+        superchargeEnabled: Boolean(localConfig.assistant_supercharge_enabled),
+        temperature: normalizeRoleTemperature(localConfig.assistant_temperature),
       },
       writer: {
         modelId: localConfig.writer_model,
@@ -1626,7 +1672,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         lmStudioFallbackId: localConfig.writer_lm_studio_fallback,
         contextWindow: localConfig.writer_context_window,
         maxOutputTokens: localConfig.writer_max_tokens,
-        superchargeEnabled: Boolean(localConfig.writer_supercharge_enabled)
+        superchargeEnabled: Boolean(localConfig.writer_supercharge_enabled),
+        temperature: normalizeRoleTemperature(localConfig.writer_temperature),
       },
       highParam: {
         modelId: localConfig.high_param_model,
@@ -1636,7 +1683,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         lmStudioFallbackId: localConfig.high_param_lm_studio_fallback,
         contextWindow: localConfig.high_param_context_window,
         maxOutputTokens: localConfig.high_param_max_tokens,
-        superchargeEnabled: Boolean(localConfig.high_param_supercharge_enabled)
+        superchargeEnabled: Boolean(localConfig.high_param_supercharge_enabled),
+        temperature: normalizeRoleTemperature(localConfig.high_param_temperature),
       }
     };
 
@@ -2016,75 +2064,84 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
               {effectiveProvider === 'openrouter' && <span className="provider-badge-inline">[OpenRouter]</span>}
             </h5>
             
-            <ModelSelector
-              provider={cfg.provider}
-              modelId={cfg.modelId}
-              openrouterProv={cfg.openrouterProvider}
-              openrouterReasoningEffort={cfg.openrouterReasoningEffort}
-              fallback={cfg.lmStudioFallbackId}
-              onProviderChange={(p) => handleSubmitterConfigChange(idx, 'provider', p)}
-              onModelChange={(m) => handleSubmitterModelChange(idx, m)}
-              onOpenrouterProviderChange={(p) => handleSubmitterOpenRouterProviderChange(idx, p)}
-              onOpenrouterReasoningEffortChange={(effort) => handleSubmitterConfigChange(idx, 'openrouterReasoningEffort', normalizeOpenRouterReasoningEffort(effort, cfg.provider))}
-              onFallbackChange={(f) => handleSubmitterConfigChange(idx, 'lmStudioFallbackId', f)}
-              lmStudioModels={lmStudioModels}
-              openRouterModels={openRouterModels}
-              cloudProviders={cloudProviders}
-              modelProviders={modelProviders}
-              hasOpenRouterKey={hasOpenRouterKey}
-              isRunning={isRunning}
-              lmStudioEnabled={lmStudioEnabled}
-            />
-
-            <div className="settings-row">
-              <label title="Context window for this submitter">Context Window</label>
-              <input
-                type="number"
-                value={cfg.contextWindow}
-                onChange={(e) => handleSubmitterConfigChange(idx, 'contextWindow', e.target.value)}
-                onBlur={(e) => handleSubmitterNumericBlur(idx, 'contextWindow', e.target.value)}
-                disabled={isRunning}
-                min={4096}
-                max={50000000}
-                step={1024}
-              />
-              <TokenCountNote provider={cfg.provider} modelId={cfg.modelId} contextWindow={cfg.contextWindow} />
-            </div>
-
-            <div className="settings-row">
-              <label title="Max output tokens for this submitter">Max Output Tokens</label>
-              <input
-                type="number"
-                value={cfg.maxOutputTokens}
-                onChange={(e) => handleSubmitterConfigChange(idx, 'maxOutputTokens', e.target.value)}
-                onBlur={(e) => handleSubmitterNumericBlur(idx, 'maxOutputTokens', e.target.value)}
-                disabled={isRunning}
-                min={1000}
-                max={50000000}
-                step={1000}
-              />
-            </div>
-
-            <div className="settings-row settings-row--inline-checkbox">
-              <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-                <input
-                  type="checkbox"
-                  checked={Boolean(cfg.superchargeEnabled)}
-                  onChange={(e) => handleSubmitterConfigChange(idx, 'superchargeEnabled', e.target.checked)}
-                  disabled={isRunning}
+            <AdvancedLast
+              selector={(
+                <ModelSelector
+                  roleName={`Submitter ${idx + 1}`}
+                  provider={cfg.provider}
+                  modelId={cfg.modelId}
+                  openrouterProv={cfg.openrouterProvider}
+                  openrouterReasoningEffort={cfg.openrouterReasoningEffort}
+                  fallback={cfg.lmStudioFallbackId}
+                  onProviderChange={(p) => handleSubmitterConfigChange(idx, 'provider', p)}
+                  onModelChange={(m) => handleSubmitterModelChange(idx, m)}
+                  onOpenrouterProviderChange={(p) => handleSubmitterOpenRouterProviderChange(idx, p)}
+                  onOpenrouterReasoningEffortChange={(effort) => handleSubmitterConfigChange(idx, 'openrouterReasoningEffort', normalizeOpenRouterReasoningEffort(effort, cfg.provider))}
+                  onFallbackChange={(f) => handleSubmitterConfigChange(idx, 'lmStudioFallbackId', f)}
+                  temperature={cfg.temperature}
+                  onTemperatureChange={(value) => handleSubmitterConfigChange(idx, 'temperature', value)}
+                  showDuplicateTemperatureNote={numSubmitters > 1}
+                  lmStudioModels={lmStudioModels}
+                  openRouterModels={openRouterModels}
+                  cloudProviders={cloudProviders}
+                  modelProviders={modelProviders}
+                  hasOpenRouterKey={hasOpenRouterKey}
+                  isRunning={isRunning}
+                  lmStudioEnabled={lmStudioEnabled}
                 />
-                <HelpTooltip
-                  label="Learn about Supercharge"
-                  buttonContent="Supercharge"
-                  buttonClassName="help-tooltip-btn--text"
-                  popupClassName="help-tooltip-popup--fixed"
-                  useFixedPosition
-                >
-                  {SUPERCHARGE_TOOLTIP}
-                </HelpTooltip>
-              </label>
-              <UsageLevelBadge featureId="roles.supercharge" />
-            </div>
+              )}
+            >
+
+              <div className="settings-row">
+                <label title="Context window for this submitter">Context Window</label>
+                <input
+                  type="number"
+                  value={cfg.contextWindow}
+                  onChange={(e) => handleSubmitterConfigChange(idx, 'contextWindow', e.target.value)}
+                  onBlur={(e) => handleSubmitterNumericBlur(idx, 'contextWindow', e.target.value)}
+                  disabled={isRunning}
+                  min={4096}
+                  max={50000000}
+                  step={1024}
+                />
+                <TokenCountNote provider={cfg.provider} modelId={cfg.modelId} contextWindow={cfg.contextWindow} />
+              </div>
+
+              <div className="settings-row">
+                <label title="Max output tokens for this submitter">Max Output Tokens</label>
+                <input
+                  type="number"
+                  value={cfg.maxOutputTokens}
+                  onChange={(e) => handleSubmitterConfigChange(idx, 'maxOutputTokens', e.target.value)}
+                  onBlur={(e) => handleSubmitterNumericBlur(idx, 'maxOutputTokens', e.target.value)}
+                  disabled={isRunning}
+                  min={1000}
+                  max={50000000}
+                  step={1000}
+                />
+              </div>
+
+              <div className="settings-row settings-row--inline-checkbox">
+                <label className="settings-checkbox-label settings-checkbox-label--supercharge">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(cfg.superchargeEnabled)}
+                    onChange={(e) => handleSubmitterConfigChange(idx, 'superchargeEnabled', e.target.checked)}
+                    disabled={isRunning}
+                  />
+                  <HelpTooltip
+                    label="Learn about Supercharge"
+                    buttonContent="Supercharge"
+                    buttonClassName="help-tooltip-btn--text"
+                    popupClassName="help-tooltip-popup--fixed"
+                    useFixedPosition
+                  >
+                    {SUPERCHARGE_TOOLTIP}
+                  </HelpTooltip>
+                </label>
+                <UsageLevelBadge featureId="roles.supercharge" />
+              </div>
+            </AdvancedLast>
           </div>
             );
           })()
@@ -2190,6 +2247,13 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           }}
           getAutoSettingsForModel={getAutoSettingsForModel}
           getCloudAccessAutoSettingsForModel={getCloudAccessAutoSettingsForModel}
+          primaryRoleHandlers={{
+            handleProviderChange,
+            handleModelChange,
+            handleOpenRouterProviderChange,
+            handleChange,
+            handleNumericBlur,
+          }}
           isRunning={isRunning}
           lmStudioModels={lmStudioModels}
           openRouterModels={openRouterModels}

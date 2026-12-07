@@ -2,6 +2,7 @@ import importlib
 from unittest import IsolatedAsyncioTestCase, mock
 
 from fastapi import HTTPException
+import pytest
 
 from backend.api.routes import autonomous as autonomous_route
 from backend.api.routes import compiler as compiler_route
@@ -24,6 +25,7 @@ api_client_manager_module = importlib.import_module("backend.shared.api_client_m
 
 
 class AutonomousProofFramingAllowedOutputTests(IsolatedAsyncioTestCase):
+    @pytest.mark.asserts_law("proof_framing.allowed_outputs_gate")
     async def test_proof_framing_gate_is_not_called_when_proof_output_is_disabled(self) -> None:
         coordinator = AutonomousCoordinator()
         coordinator._allow_mathematical_proofs = False
@@ -41,6 +43,7 @@ class AutonomousProofFramingAllowedOutputTests(IsolatedAsyncioTestCase):
         self.assertFalse(coordinator._proof_framing_active)
         self.assertEqual(coordinator._proof_framing_context, "")
 
+    @pytest.mark.asserts_law("proof_framing.allowed_outputs_gate")
     def test_disabled_proof_output_blocks_persisted_framing_injection(self) -> None:
         coordinator = AutonomousCoordinator()
         coordinator._allow_mathematical_proofs = False

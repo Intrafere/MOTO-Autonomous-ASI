@@ -304,6 +304,7 @@ def test_slow_answers_report_a_timeout_not_a_dead_backend(fake_moto):
 def test_shutdown_only_trusts_the_launcher_record_for_this_backend(tmp_path, monkeypatch):
     state = tmp_path / "state.json"
     monkeypatch.setattr(moto_cli, "LAUNCHER_STATE_PATH", state)
+    monkeypatch.setattr(moto_cli, "_frontend_window_confirmed", lambda pid, marker: True)
     instance = moto_cli.Instance("default", "http://127.0.0.1:1", "t", pid=111)
     state.write_text(json.dumps({"instances": [
         {"instance_id": "default", "backend_window_pid": 999, "frontend_window_pid": 555},
@@ -312,6 +313,27 @@ def test_shutdown_only_trusts_the_launcher_record_for_this_backend(tmp_path, mon
     state.write_text(json.dumps({"instances": [
         {"instance_id": "default", "backend_window_pid": 111, "frontend_window_pid": 555},
     ]}), encoding="utf-8")
+    assert moto_cli.launcher_frontend_pid(instance) == 555
+
+
+def test_shutdown_never_ends_a_frontend_pid_reused_by_another_program(tmp_path, monkeypatch):
+    import moto_updater
+
+    state = tmp_path / "state.json"
+    monkeypatch.setattr(moto_cli, "LAUNCHER_STATE_PATH", state)
+    instance = moto_cli.Instance("default", "http://127.0.0.1:1", "t", pid=111)
+    state.write_text(json.dumps({"instances": [{
+        "instance_id": "default",
+        "backend_window_pid": 111,
+        "frontend_window_pid": 555,
+        "frontend_window_started": "win:1",
+    }]}), encoding="utf-8")
+    monkeypatch.setattr(moto_updater, "_is_pid_running", lambda pid: True)
+    monkeypatch.setattr(moto_updater, "_process_start_marker", lambda pid: "win:2")
+    assert moto_cli.launcher_frontend_pid(instance) is None  # Windows gave PID 555 to another program
+    monkeypatch.setattr(moto_updater, "_process_start_marker", lambda pid: None)
+    assert moto_cli.launcher_frontend_pid(instance) is None  # cannot be identified, so never ended
+    monkeypatch.setattr(moto_updater, "_process_start_marker", lambda pid: "win:1")
     assert moto_cli.launcher_frontend_pid(instance) == 555
 
 

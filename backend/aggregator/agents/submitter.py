@@ -196,11 +196,11 @@ class SubmitterAgent:
         """Get the task ID for the current/next API call."""
         return f"agg_sub{self.submitter_id}_{self.task_sequence:03d}"
 
-    def _generation_temperature(self) -> float:
-        """Use diversified lanes only when the coordinator is running submitters in parallel."""
-        if self.coordinator and not getattr(self.coordinator, "single_model_mode", False):
-            return api_client_manager.parallel_brainstorm_submitter_temperature(self.submitter_id)
-        return 0.0
+    def _generation_temperature_variant(self) -> int:
+        """Spread copy of this submitter among submitters running the same model (0 for the first)."""
+        if self.coordinator and hasattr(self.coordinator, "submitter_temperature_variant"):
+            return self.coordinator.submitter_temperature_variant(self.submitter_id)
+        return 0
 
     def _should_use_creativity_emphasis(self) -> bool:
         """Enable the special prompt on every fifth valid submission slot."""
@@ -495,7 +495,7 @@ class SubmitterAgent:
                         role_id=self.role_id,
                         model=self.model_name,
                         messages=[{"role": "user", "content": prompt}],
-                        temperature=self._generation_temperature(),
+                        temperature_variant=self._generation_temperature_variant(),
                         max_tokens=self.max_output_tokens,  # Per-submitter max output tokens
                         _moto_assistant_workflow_mode=self.assistant_workflow_mode_override,
                         _moto_context_shed_pending=creativity_emphasized or len(visible_rejections) > 1,
@@ -697,9 +697,9 @@ class SubmitterAgent:
                         retry_response_1 = await api_client_manager.generate_completion(
                             task_id=f"{task_id}_retry1",
                             role_id=self.role_id,
+                            temperature_variant=self._generation_temperature_variant(),
                             model=self.model_name,
                             messages=[{"role": "user", "content": prompt}],  # Just retry original
-                            temperature=0.0,
                             max_tokens=self.max_output_tokens
                         )
                     else:
@@ -707,13 +707,13 @@ class SubmitterAgent:
                         retry_response_1 = await api_client_manager.generate_completion(
                             task_id=f"{task_id}_retry1",  # Track retry attempt
                             role_id=self.role_id,
+                            temperature_variant=self._generation_temperature_variant(),
                             model=self.model_name,
                             messages=[
                                 {"role": "user", "content": prompt},
                                 {"role": "assistant", "content": failed_output_preview},
                                 {"role": "user", "content": retry_prompt_1}
                             ],
-                            temperature=0.0,  # Deterministic JSON formatting
                             max_tokens=self.max_output_tokens  # Respect max_tokens on retry
                         )
                     
@@ -765,15 +765,16 @@ class SubmitterAgent:
                                     retry_response_2 = await api_client_manager.generate_completion(
                                         task_id=f"{task_id}_retry2",
                                         role_id=self.role_id,
+                                        temperature_variant=self._generation_temperature_variant(),
                                         model=self.model_name,
                                         messages=[{"role": "user", "content": prompt}],
-                                        temperature=0.0,
                                         max_tokens=self.max_output_tokens
                                     )
                                 else:
                                     retry_response_2 = await api_client_manager.generate_completion(
                                         task_id=f"{task_id}_retry2",  # Track second retry attempt
                                         role_id=self.role_id,
+                                        temperature_variant=self._generation_temperature_variant(),
                                         model=self.model_name,
                                         messages=[
                                             {"role": "user", "content": prompt},
@@ -782,7 +783,6 @@ class SubmitterAgent:
                                             {"role": "assistant", "content": retry_output_1_preview},
                                             {"role": "user", "content": retry_prompt_2}
                                         ],
-                                        temperature=0.0,  # Deterministic JSON formatting
                                         max_tokens=self.max_output_tokens  # Respect max_tokens on retry
                                     )
                                 

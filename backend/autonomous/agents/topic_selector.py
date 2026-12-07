@@ -205,7 +205,6 @@ class TopicSelectorAgent:
                         model=self.model_id,
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=self.max_output_tokens,
-                        temperature=0.0,
                         _moto_context_shed_pending=len(retained_rejections) > 1,
                     )
                     break

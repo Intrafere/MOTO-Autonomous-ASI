@@ -1,0 +1,44 @@
+{
+  "adapter": "real_route",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "events.continuous_manual_overflow_terminal_after_drain"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "candidate_local_overflow_continues",
+    "blocked_round_ends_after_late_candidate"
+  ],
+  "faked_dependencies": [
+    "candidate Lean pipeline",
+    "candidate-list Validator reply"
+  ],
+  "fields": [
+    "websocket_api_contracts",
+    "continuous_proof_loop",
+    "runtime_exclusivity"
+  ],
+  "invariants": [
+    "events.continuous_manual_overflow_terminal_after_drain"
+  ],
+  "observed_transition": "a continuous manual run continues past a round where one candidate overflowed and its sibling reached the model, and ends with one fatal context_overflow_error only after every candidate of a round nothing could reach has settled",
+  "real_components": [
+    "backend/api/routes/proofs.py",
+    "backend/autonomous/core/proof_run_manager.py",
+    "backend/autonomous/core/proof_round_driver.py",
+    "backend/autonomous/core/proof_verification_stage.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "real_continuous_manual_overflow_ends_run_after_candidates_settle",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:e0348ae5d46ecfa71966ebabe40da26f25ae01f5573c1cc6c29a0be102885312",
+  "test_file": "tests/workflow_real_adapters/test_output_prompt_event_laws.py",
+  "test_selectors": [
+    "tests/workflow_real_adapters/test_output_prompt_event_laws.py::test_continuous_manual_run_ends_on_overflow_only_after_every_candidate_settled"
+  ]
+}

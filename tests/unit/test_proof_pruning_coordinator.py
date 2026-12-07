@@ -4,6 +4,8 @@ from pathlib import Path
 import tempfile
 from unittest import IsolatedAsyncioTestCase
 
+import pytest
+
 from backend.autonomous.core.proof_pruning_coordinator import (
     ProofPruningCoordinator,
 )
@@ -124,6 +126,7 @@ class ProofPruningCoordinatorTests(IsolatedAsyncioTestCase):
                 self.proof(f"stored-{self.stored_proof_count}")
             )
 
+    @pytest.mark.asserts_law("proof_pruning.no_prune_is_valid")
     async def test_third_eligible_registration_schedules_without_blocking(self):
         await self.coordinator.on_proof_registered(self.proof("p1"))
         await self.coordinator.on_proof_registered(self.proof("p2"))
@@ -457,6 +460,7 @@ class ProofPruningCoordinatorTests(IsolatedAsyncioTestCase):
             [event for event, _payload in self.events],
         )
 
+    @pytest.mark.asserts_law("proof_pruning.review_non_blocking")
     async def test_notify_registration_is_immediate_and_owned(self):
         for proof_id in ("p1", "p2"):
             await self.coordinator.notify_proof_registered(self.proof(proof_id))

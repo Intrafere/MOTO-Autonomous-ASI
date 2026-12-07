@@ -491,7 +491,10 @@ class ProofFormalizationAgent:
                     **completion_kwargs,
                 )
                 if self.completion_route_callback:
-                    await self.completion_route_callback(api_client_manager.extract_call_metadata(response))
+                    await self.completion_route_callback({
+                        **api_client_manager.extract_call_metadata(response),
+                        "usage": api_client_manager.extract_call_usage(response),
+                    })
                 return response
             except ProviderContextLengthError:
                 if len(retained_attempts) <= 1:
@@ -664,7 +667,6 @@ class ProofFormalizationAgent:
                 role_id=self.role_id,
                 model=self.model_id,
                 max_tokens=self.max_output_tokens,
-                temperature=0.0,
                 _moto_disable_supercharge=recovering_from_truncation,
                 _moto_reasoning_effort_override=reasoning_effort,
             )
@@ -1049,7 +1051,6 @@ class ProofFormalizationAgent:
                     role_id=self.role_id,
                     model=self.model_id,
                     max_tokens=self.max_output_tokens,
-                    temperature=0.0,
                     _moto_disable_supercharge=recovering_from_truncation,
                     _moto_reasoning_effort_override=reasoning_effort,
                 )

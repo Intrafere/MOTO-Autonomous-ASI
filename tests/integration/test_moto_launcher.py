@@ -72,6 +72,134 @@ class BackendReadinessTests(TestCase):
                 )
 
 
+class BackendStartupProgressTests(TestCase):
+    """A slow but working backend gets more time; an idle one fails as before."""
+
+    service = moto_launcher.LaunchedService(title="MOTO Backend [test]", pid=123, mode="window")
+
+    @staticmethod
+    def _healthy_response() -> mock.MagicMock:
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"status":"healthy"}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        return response
+
+    def _wait(self, *, samples, healthy_after: float | None, **limits):
+        started = moto_launcher.time.monotonic()
+        counter = iter(range(10**9))
+
+        def sample(_pid: int):
+            return samples(next(counter))
+
+        def open_url(*_args, **_kwargs):
+            if healthy_after is not None and moto_launcher.time.monotonic() - started >= healthy_after:
+                return self._healthy_response()
+            raise moto_launcher.URLError("timed out")
+
+        options = {
+            "timeout_seconds": 0.3,
+            "max_wait_seconds": 3.0,
+            "poll_interval_seconds": 0.01,
+            "activity_interval_seconds": 0.05,
+            "progress_notice_seconds": 0.2,
+        }
+        options.update(limits)
+        with mock.patch.object(moto_launcher, "is_pid_running", return_value=True), \
+             mock.patch.object(moto_launcher, "process_activity_sample", side_effect=sample), \
+             mock.patch.object(moto_launcher, "urlopen", side_effect=open_url), \
+             mock.patch.object(moto_launcher, "cprint") as printed:
+            try:
+                return moto_launcher.wait_for_backend_health(
+                    "http://localhost:8000", self.service, **options
+                ), printed, moto_launcher.time.monotonic() - started
+            except RuntimeError as exc:
+                return exc, printed, moto_launcher.time.monotonic() - started
+
+    def test_working_backend_is_given_time_past_the_idle_limit(self) -> None:
+        result, printed, elapsed = self._wait(samples=lambda n: (n * 0.1, n), healthy_after=0.9)
+        self.assertEqual(result, {"status": "healthy"})
+        self.assertGreaterEqual(elapsed, 0.9)
+        self.assertTrue(any("still starting" in call.args[0] for call in printed.call_args_list))
+
+    def test_idle_backend_fails_at_the_idle_limit(self) -> None:
+        result, printed, elapsed = self._wait(samples=lambda _n: (1.0, 5), healthy_after=None)
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn("did not become healthy within 0.3 seconds", str(result))
+        self.assertLess(elapsed, 1.0)
+        printed.assert_not_called()
+
+    def test_unmeasurable_backend_keeps_the_old_limit(self) -> None:
+        result, _printed, elapsed = self._wait(samples=lambda _n: None, healthy_after=None)
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn("within 0.3 seconds", str(result))
+        self.assertLess(elapsed, 1.0)
+
+    def test_backend_that_stops_working_fails_after_going_idle(self) -> None:
+        result, _printed, elapsed = self._wait(
+            samples=lambda n: (min(n, 12) * 0.1, min(n, 12)), healthy_after=None
+        )
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn("stopped making progress for 0.3 seconds", str(result))
+        self.assertGreater(elapsed, 0.6)
+        self.assertLess(elapsed, 2.5)
+
+    def test_busy_backend_stops_at_the_overall_limit(self) -> None:
+        result, _printed, elapsed = self._wait(
+            samples=lambda n: (n * 0.1, n), healthy_after=None, max_wait_seconds=1.0
+        )
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn("within the 1 second limit", str(result))
+        self.assertGreaterEqual(elapsed, 1.0)
+        self.assertLess(elapsed, 2.0)
+
+    def test_slow_background_thread_is_not_progress(self) -> None:
+        result, _printed, elapsed = self._wait(samples=lambda n: (n * 0.01, 5), healthy_after=None)
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn("within 0.3 seconds", str(result))
+        self.assertLess(elapsed, 1.0)
+
+    def test_file_reads_alone_count_as_progress(self) -> None:
+        result, _printed, elapsed = self._wait(samples=lambda n: (1.0, n), healthy_after=0.9)
+        self.assertEqual(result, {"status": "healthy"})
+        self.assertGreaterEqual(elapsed, 0.9)
+
+    def test_linux_terminal_launch_keeps_the_fixed_limit(self) -> None:
+        terminal = moto_launcher.LaunchedService(title="MOTO Backend [test]", pid=123, mode="terminal")
+        measured: list[int] = []
+
+        def sample(pid: int):
+            measured.append(pid)
+            return None if pid <= 0 else (len(measured) * 1.0, len(measured))
+
+        with mock.patch.object(moto_launcher, "is_pid_running", return_value=True),              mock.patch.object(moto_launcher, "process_activity_sample", side_effect=sample),              mock.patch.object(moto_launcher, "urlopen", side_effect=moto_launcher.URLError("timed out")),              mock.patch.object(moto_launcher, "cprint"):
+            with self.assertRaisesRegex(RuntimeError, "within 0.3 seconds"):
+                moto_launcher.wait_for_backend_health(
+                    "http://localhost:8000", terminal, timeout_seconds=0.3, max_wait_seconds=3.0,
+                    poll_interval_seconds=0.01, activity_interval_seconds=0.05,
+                )
+        self.assertTrue(measured)
+        self.assertEqual(set(measured), {0})
+
+    def test_backend_exit_is_still_reported_immediately(self) -> None:
+        with mock.patch.object(moto_launcher, "is_pid_running", return_value=False), \
+             mock.patch.object(moto_launcher, "process_activity_sample", return_value=(1.0, 1)):
+            with self.assertRaisesRegex(RuntimeError, "exited before becoming healthy"):
+                moto_launcher.wait_for_backend_health("http://localhost:8000", self.service)
+
+    def test_real_process_activity_is_measured(self) -> None:
+        if not (moto_launcher.sys.platform == "win32" or moto_launcher.sys.platform.startswith("linux")):
+            self.skipTest("activity is measured on Windows and Linux")
+        first = moto_launcher.process_activity_sample(os.getpid())
+        self.assertIsNotNone(first)
+        deadline = moto_launcher.time.process_time() + 0.3
+        while moto_launcher.time.process_time() < deadline:
+            pass
+        second = moto_launcher.process_activity_sample(os.getpid())
+        self.assertGreaterEqual(second[0] - first[0], 0.2)
+
+
 class ResolveInstanceRuntimeTests(TestCase):
     def setUp(self) -> None:
         # Runtime-selection unit tests must never inspect or terminate a real

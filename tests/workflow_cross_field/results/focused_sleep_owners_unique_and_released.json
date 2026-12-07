@@ -1,0 +1,46 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "sleep.unique_owner_released"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_windows_inhibitor_is_owner_idempotent_and_releases_after_last_owner",
+    "test_workflow_guard_commits_and_releases_one_owner",
+    "test_manual_proof_check_owns_sleep_until_terminal_cleanup"
+  ],
+  "faked_dependencies": [
+    "Windows power API",
+    "proof verification stage"
+  ],
+  "fields": [
+    "sleep_ownership",
+    "runtime_exclusivity",
+    "workflow_filesystem_state"
+  ],
+  "invariants": [
+    "sleep.unique_owner_released"
+  ],
+  "observed_transition": "a repeated owner is counted once and the native request closes after the last owner; a workflow lease and a manual proof check each acquire one owner and release it at terminal cleanup",
+  "real_components": [
+    "backend/shared/sleep_inhibitor.py",
+    "backend/shared/workflow_start_guard.py",
+    "backend/api/routes/proofs.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_sleep_owners_unique_and_released",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:2e93a974929d3e395e127ff2aaf695517bd19671cb8385f02e0e8a29800c339e",
+  "test_file": "tests/test_sleep_inhibitor.py",
+  "test_selectors": [
+    "tests/test_sleep_inhibitor.py::test_windows_inhibitor_is_owner_idempotent_and_releases_after_last_owner",
+    "tests/test_workflow_start_guard_ownership.py::test_workflow_guard_commits_and_releases_one_owner",
+    "tests/integration/test_manual_proof_assistant_prewarm.py::ManualProofAssistantPrewarmTests::test_manual_proof_check_owns_sleep_until_terminal_cleanup"
+  ]
+}

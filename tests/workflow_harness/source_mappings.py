@@ -194,33 +194,53 @@ BUILD_07_SOURCE_MAPPINGS: tuple[WorkflowSourceMapping, ...] = (
         invariant_id="proof_pruning.owning_run_context_excludes_pruned",
         scenario_id="real_owning_run_context_and_cached_assistant_exclude_pruned",
         adapter="real_coordinator",
-        result="blocked",
+        result="passed",
         production_sources=(
             "backend/autonomous/memory/proof_database.py",
-            "backend/shared/proof_search/assistant_cache.py",
+            "backend/autonomous/core/proof_pruning_coordinator.py",
+            "backend/shared/proof_search/indexer.py",
+            "backend/shared/proof_search/assistant_coordinator.py",
         ),
-        test_selector=None,
-        blocked_dependencies=("direct proof injection", "all Assistant cache reuse paths"),
-        blocked_reason=(
-            "The linked focused test proves one cached-pack filter, not every owning-run "
-            "direct-context and Assistant reuse surface claimed by the invariant."
+        test_selector=(
+            "tests/workflow_real_adapters/test_proof_pruning_laws.py::"
+            "test_pruned_occurrence_leaves_owning_run_context_and_stays_for_future_runs"
         ),
+        evidence=(
+            "direct_injection",
+            "model_context_enumeration",
+            "unified_search",
+            "assistant_pack_reuse",
+        ),
+        faked_dependencies=(
+            "proposer and Validator model replies",
+        ),
+        observed_transition="after a real automatic prune, direct proof injection, the model-context enumeration, unified search and a reused Assistant pack drop the occurrence for the owning run and keep it for a future run",
     ),
     WorkflowSourceMapping(
         invariant_id="proof_pruning.validator_gates_automatic_mutation",
         scenario_id="real_automatic_prune_requires_validator_acceptance",
         adapter="real_coordinator",
-        result="blocked",
+        result="passed",
         production_sources=(
             "backend/autonomous/agents/proof_pruning_agent.py",
             "backend/autonomous/core/proof_pruning_coordinator.py",
+            "backend/autonomous/memory/proof_database.py",
         ),
-        test_selector=None,
-        blocked_dependencies=("automatic mutation commit after independent validation",),
-        blocked_reason=(
-            "The focused contract test rejects Validator retargeting, but does not observe "
-            "the complete proposal-to-validation-to-mutation gate."
+        test_selector=(
+            "tests/workflow_real_adapters/test_proof_pruning_laws.py::"
+            "test_automatic_prune_changes_context_only_after_validator_acceptance"
         ),
+        evidence=(
+            "validator_reject",
+            "unusable_proposer_reply",
+            "unusable_validator_reply",
+            "guard_reject",
+            "validator_accept",
+        ),
+        faked_dependencies=(
+            "proposer and Validator model replies",
+        ),
+        observed_transition="a Validator rejection, unusable proposer or Validator replies and a wrong-identity proposal leave the proof set unchanged; only the accepted proposal prunes its target",
     ),
     WorkflowSourceMapping(
         invariant_id="proof_pruning.no_prune_is_valid",
@@ -254,34 +274,52 @@ BUILD_07_SOURCE_MAPPINGS: tuple[WorkflowSourceMapping, ...] = (
         invariant_id="proof_pruning.commit_lifecycle_fenced",
         scenario_id="real_prune_commit_rechecks_lifecycle_and_revision",
         adapter="real_coordinator",
-        result="blocked",
+        result="passed",
         production_sources=(
             "backend/autonomous/core/proof_pruning_coordinator.py",
             "backend/autonomous/memory/proof_database.py",
+            "backend/autonomous/agents/proof_pruning_agent.py",
         ),
-        test_selector=None,
-        blocked_dependencies=("lifecycle generation interleaving",),
-        blocked_reason=(
-            "The focused snapshot test proves target/revision rechecks, but not the "
-            "lifecycle-generation fence included in the invariant."
+        test_selector=(
+            "tests/workflow_real_adapters/test_proof_pruning_laws.py::"
+            "test_accepted_prune_is_not_committed_after_stop_clear_or_changed_evidence"
         ),
+        evidence=(
+            "stop_during_validation",
+            "clear_during_validation",
+            "target_changed",
+            "support_changed",
+            "store_run_generation_fences",
+        ),
+        faked_dependencies=(
+            "proposer and Validator model replies",
+        ),
+        observed_transition="an accepted prune is not committed after Stop, Clear, a changed target or support, or under another store, run or lifecycle generation; the same intent commits once every fence matches",
     ),
     WorkflowSourceMapping(
         invariant_id="proof_pruning.context_overflow_truthful",
         scenario_id="real_pruning_overflow_commit_interleaving_unobservable",
         adapter="real_coordinator",
-        result="blocked",
+        result="passed",
         production_sources=(
             "backend/autonomous/core/proof_verification_stage.py",
             "backend/autonomous/core/proof_pruning_coordinator.py",
+            "backend/autonomous/memory/proof_database.py",
         ),
-        test_selector=None,
-        blocked_dependencies=("overflow during prune commit transition owner",),
-        blocked_reason=(
-            "Existing isolated tests observe nonfatal proof overflow and pruning triggers separately; "
-            "no bounded seam observes an overflow arriving during a prune commit without synthesizing "
-            "the transition owner."
+        test_selector=(
+            "tests/workflow_real_adapters/test_proof_pruning_laws.py::"
+            "test_candidate_overflow_stays_nonfatal_and_is_never_reported_as_a_prune"
         ),
+        evidence=(
+            "overflow_triggers_review",
+            "overflow_during_validation",
+            "review_prompt_overflow",
+        ),
+        faked_dependencies=(
+            "formalization model reply",
+            "proposer and Validator model replies",
+        ),
+        observed_transition="candidate overflows from the real Lean pipeline stay nonfatal and failed, including one arriving while an accepted prune is being validated; only the validated target is pruned and a review that cannot fit asks for repair",
     ),
     WorkflowSourceMapping(
         invariant_id="proof_loop.continuous_explicit_ownership",
@@ -321,32 +359,49 @@ BUILD_07_SOURCE_MAPPINGS: tuple[WorkflowSourceMapping, ...] = (
         invariant_id="proof_pruning.occurrence_scope_isolated",
         scenario_id="real_pruning_is_occurrence_and_owning_run_scoped",
         adapter="real_coordinator",
-        result="blocked",
-        production_sources=("backend/autonomous/memory/proof_database.py",),
-        test_selector=None,
-        blocked_dependencies=("cross-run occurrence retrieval", "Assistant occurrence filtering"),
-        blocked_reason=(
-            "The focused snapshot test proves same-run review exclusion only, not the "
-            "full occurrence and owning-run isolation contract."
+        result="passed",
+        production_sources=(
+            "backend/autonomous/memory/proof_database.py",
+            "backend/autonomous/core/proof_pruning_coordinator.py",
         ),
+        test_selector=(
+            "tests/workflow_real_adapters/test_proof_pruning_laws.py::"
+            "test_pruning_one_occurrence_leaves_identical_occurrences_elsewhere_active"
+        ),
+        evidence=(
+            "same_store_twin_active",
+            "other_store_unchanged",
+            "other_run_context_keeps_target",
+        ),
+        faked_dependencies=(
+            "proposer and Validator model replies",
+        ),
+        observed_transition="pruning one occurrence leaves an identical occurrence from another run and source, and one in another proof store, active and visible, and keeps the pruned occurrence for other runs",
     ),
     WorkflowSourceMapping(
         invariant_id="proof_pruning.semantic_distinct_review_preserves_unique_routes",
         scenario_id="real_semantic_prune_persists_and_protects_retained_support",
         adapter="real_coordinator",
-        result="blocked",
+        result="passed",
         production_sources=(
             "backend/autonomous/agents/proof_pruning_agent.py",
+            "backend/autonomous/core/proof_pruning_coordinator.py",
             "backend/autonomous/memory/proof_database.py",
         ),
-        test_selector=None,
-        blocked_dependencies=("semantic proposer-validator-commit lifecycle", "later support-prune attempt"),
-        blocked_reason=(
-            "Focused unit tests cover durable retained-support protection and "
-            "section arbitration, but no bounded real-coordinator adapter yet "
-            "observes canonically distinct semantic routes through proposal, "
-            "validation, commit, and a later support-prune attempt."
+        test_selector=(
+            "tests/workflow_real_adapters/test_proof_pruning_laws.py::"
+            "test_semantic_prune_keeps_support_provenance_and_unique_routes"
         ),
+        evidence=(
+            "accepted_semantic_prune",
+            "support_prune_refused",
+            "unique_route_kept",
+            "provenance_reloaded",
+        ),
+        faked_dependencies=(
+            "proposer and Validator model replies",
+        ),
+        observed_transition="a distinct proof is pruned on cited support and Validator acceptance, its support provenance survives a reload, a later prune of that support is refused before validation, and a route the Validator finds uncovered stays",
     ),
     WorkflowSourceMapping(
         invariant_id="live_activity.provider_retry_each_wait_visible",

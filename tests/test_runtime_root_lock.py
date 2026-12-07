@@ -10,6 +10,7 @@ import pytest
 from backend.shared.runtime_root_lock import RuntimeRootInUseError, RuntimeRootLease
 
 
+@pytest.mark.asserts_law("runtime_root.single_owner_bound_paths")
 def test_runtime_root_lease_rejects_same_process_owner(tmp_path: Path) -> None:
     first = RuntimeRootLease(tmp_path).acquire()
     try:

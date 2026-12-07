@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import LeanOJSettings from './LeanOJSettings';
 import { api, cloudAccessAPI, openRouterAPI } from '../../services/api';
 import { normalizeLeanOJSettings } from '../../utils/leanojProfiles';
+import { expandRoleAdvancedSettings } from '../../test/roleAdvanced';
 
 vi.mock('../../services/api', () => ({
   api: {
@@ -39,9 +40,9 @@ test.each([false, true])('Codex effort covers every visible LeanOJ role with run
   const role = { provider: 'openai_codex_oauth', modelId: 'codex', openrouterReasoningEffort: 'max', contextWindow: 400000, maxOutputTokens: 32000 };
   const settings = normalizeLeanOJSettings({ numSubmitters: 1, submitterConfigs: [role], roles: Object.fromEntries(['topic_generator', 'topic_validator', 'brainstorm_validator', 'final_solver', 'assistant'].map(key => [key, role])) });
   render(<LeanOJSettings settings={settings} onSettingsChange={vi.fn()} capabilities={{ lmStudioEnabled: true }} connectivityStatus={{ skills: { agent_conversation_memory: { enabled: true } } }} isRunning={isRunning} />);
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).length).toBe(4));
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).length).toBe(4); });
   expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.value === 'max')).toBe(true);
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.disabled === isRunning)).toBe(true));
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.disabled === isRunning)).toBe(true); });
 });
 
 test.each([false, true])('xAI effort covers every visible LeanOJ role with running=%s', async isRunning => {
@@ -50,7 +51,8 @@ test.each([false, true])('xAI effort covers every visible LeanOJ role with runni
   const role = { provider: 'xai_grok_oauth', modelId: 'grok-4.3', openrouterReasoningEffort: 'low', contextWindow: 1000000, maxOutputTokens: 131072 };
   const settings = normalizeLeanOJSettings({ numSubmitters: 1, submitterConfigs: [role], roles: Object.fromEntries(['topic_generator', 'topic_validator', 'brainstorm_validator', 'final_solver', 'assistant'].map(key => [key, role])) });
   render(<LeanOJSettings settings={settings} onSettingsChange={vi.fn()} capabilities={{ lmStudioEnabled: true }} connectivityStatus={{ skills: { agent_conversation_memory: { enabled: true } } }} isRunning={isRunning} />);
-  const controls = await screen.findAllByRole('combobox', { name: 'xAI Reasoning Effort' });
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'xAI Reasoning Effort' }).length).toBeGreaterThan(0); });
+  const controls = screen.getAllByRole('combobox', { name: 'xAI Reasoning Effort' });
   expect(controls).toHaveLength(4);
   expect(controls.every(node => node.value === 'low' && node.disabled === isRunning)).toBe(true);
 });

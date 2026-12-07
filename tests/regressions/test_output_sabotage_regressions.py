@@ -132,6 +132,7 @@ async def test_rag_excludes_direct_sources_before_hybrid_recall(monkeypatch):
     assert captured["exclude_sources"] == ["rag_shared_training.txt"]
 
 
+@pytest.mark.asserts_law("prompt.proof_source_context_required")
 def test_rigor_proof_source_preserves_full_source_context(monkeypatch):
     monkeypatch.setattr(system_config, "compiler_high_param_context_window", 10000)
     monkeypatch.setattr(system_config, "compiler_high_param_max_output_tokens", 1000)

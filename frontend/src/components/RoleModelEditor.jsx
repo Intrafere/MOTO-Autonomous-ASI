@@ -21,6 +21,7 @@ import LocalFallbackOptions from './LocalFallbackOptions';
 import HelpTooltip from './HelpTooltip';
 import UsageLevelBadge from './UsageLevelBadge';
 import TokenCountNote from './TokenCountNote';
+import RoleAdvancedSettings, { AdvancedLast } from './RoleAdvancedSettings';
 
 const SUPERCHARGE_TOOLTIP = 'Supercharge makes this role generate 4 full answer attempts, then run a 5th same-model call to choose or synthesize the best final answer. It uses 5x the API calls, so it is about 5x slower and 5x more costly, but can produce more intelligent answers.';
 
@@ -42,6 +43,10 @@ export function RoleModelSelector({
   hasOpenRouterKey,
   isRunning,
   lmStudioEnabled,
+  showDuplicateTemperatureNote = false,
+  showSuperchargeNote = true,
+  section = 'main',
+  roleName = '',
 }) {
   const provider = lmStudioEnabled ? (config.provider || 'lm_studio') : 'openrouter';
   const oauthStatusByProvider = cloudProviders.statusByProvider;
@@ -58,6 +63,54 @@ export function RoleModelSelector({
     ? getReasoningSupportInfo(modelProviders[config.modelId], config.openrouterProvider || null)
     : { hasEndpointMetadata: false, supportsReasoning: false };
   const fieldId = useId();
+
+  const advanced = config.modelId ? (
+    <RoleAdvancedSettings
+      roleName={roleName}
+      temperature={config.temperature}
+      onTemperatureChange={(temperature) => onChange({ ...config, provider, temperature })}
+      provider={provider}
+      modelId={config.modelId}
+      openRouterModel={provider === 'openrouter' ? models.find((model) => model.id === config.modelId) : null}
+      disabled={isRunning}
+      showDuplicateNote={showDuplicateTemperatureNote}
+      showSuperchargeNote={showSuperchargeNote}
+      localFallbackAvailable={lmStudioEnabled}
+    >
+      {provider === 'openrouter' && (
+        <div className="settings-row">
+          <label htmlFor={`${fieldId}-reasoning`}>Reasoning Effort</label>
+          <select
+            id={`${fieldId}-reasoning`}
+            value={normalizeOpenRouterReasoningEffort(config.openrouterReasoningEffort)}
+            disabled={isRunning}
+            onChange={(event) => onChange({ ...config, provider, openrouterReasoningEffort: event.target.value })}
+          >
+            {OPENROUTER_REASONING_EFFORT_OPTIONS.map(option => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+          <small className="settings-hint">
+            {reasoningInfo.hasEndpointMetadata && !reasoningInfo.supportsReasoning
+              ? 'This selected host does not advertise reasoning support; OpenRouter may ignore the setting.'
+              : 'Auto sends OpenRouter max reasoning effort by default.'}
+          </small>
+        </div>
+      )}
+
+      {isCloudAccessProvider(provider) && (
+        <CloudReasoningControl
+          provider={provider}
+          modelId={config.modelId}
+          models={models}
+          value={config.openrouterReasoningEffort}
+          disabled={isRunning}
+          onChange={(effort) => onChange({ ...config, provider, openrouterReasoningEffort: effort })}
+        />
+      )}
+    </RoleAdvancedSettings>
+  ) : null;
+  if (section === 'advanced') return advanced;
 
   return (
     <>
@@ -201,38 +254,6 @@ export function RoleModelSelector({
         </div>
       )}
 
-      {provider === 'openrouter' && config.modelId && (
-        <div className="settings-row">
-          <label htmlFor={`${fieldId}-reasoning`}>Reasoning Effort</label>
-          <select
-            id={`${fieldId}-reasoning`}
-            value={normalizeOpenRouterReasoningEffort(config.openrouterReasoningEffort)}
-            disabled={isRunning}
-            onChange={(event) => onChange({ ...config, provider, openrouterReasoningEffort: event.target.value })}
-          >
-            {OPENROUTER_REASONING_EFFORT_OPTIONS.map(option => (
-              <option key={option.value} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-          <small className="settings-hint">
-            {reasoningInfo.hasEndpointMetadata && !reasoningInfo.supportsReasoning
-              ? 'This selected host does not advertise reasoning support; OpenRouter may ignore the setting.'
-              : 'Auto sends OpenRouter max reasoning effort by default.'}
-          </small>
-        </div>
-      )}
-
-      {isCloudAccessProvider(provider) && (
-        <CloudReasoningControl
-          provider={provider}
-          modelId={config.modelId}
-          models={models}
-          value={config.openrouterReasoningEffort}
-          disabled={isRunning}
-          onChange={(effort) => onChange({ ...config, provider, openrouterReasoningEffort: effort })}
-        />
-      )}
-
       {provider !== 'lm_studio' && lmStudioEnabled && (
         <div className="settings-row">
           <label htmlFor={`${fieldId}-fallback`}>Local Fallback</label>
@@ -272,6 +293,7 @@ export function RoleModelEditor({
   isRunning,
   disabled = false,
   showSupercharge = true,
+  showDuplicateTemperatureNote = false,
 }) {
   const controlsDisabled = isRunning || disabled;
   const fieldId = useId();
@@ -288,68 +310,76 @@ export function RoleModelEditor({
     >
       <h4>{title}</h4>
       {children}
-      <RoleModelSelector
-        config={config}
-        onChange={onChange}
-        lmStudioModels={lmStudioModels}
-        openRouterModels={openRouterModels}
-        cloudProviders={cloudProviders}
-        modelProviders={modelProviders}
-        hasOpenRouterKey={hasOpenRouterKey}
-        isRunning={controlsDisabled}
-        lmStudioEnabled={lmStudioEnabled}
-      />
-      <div className="settings-row">
-        <label htmlFor={`${fieldId}-context`}>Context Window</label>
-        <input
-          id={`${fieldId}-context`}
-          type="number"
-          min={4096}
-          step={1024}
-          value={config.contextWindow ?? DEFAULT_CONTEXT_WINDOW}
-          disabled={controlsDisabled}
-          onChange={(event) => updateNumber('contextWindow', event.target.value, '')}
-        />
-        <TokenCountNote
-          provider={config.provider}
-          modelId={config.modelId}
-          contextWindow={config.contextWindow}
-        />
-      </div>
-      <div className="settings-row">
-        <label htmlFor={`${fieldId}-max-output`}>Max Output Tokens</label>
-        <input
-          id={`${fieldId}-max-output`}
-          type="number"
-          min={1000}
-          step={1000}
-          value={config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS}
-          disabled={controlsDisabled}
-          onChange={(event) => updateNumber('maxOutputTokens', event.target.value, '')}
-        />
-      </div>
-      {showSupercharge && (
-        <div className="settings-row settings-row--inline-checkbox">
-          <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-            <input
-              type="checkbox"
-              checked={Boolean(config.superchargeEnabled)}
-              disabled={controlsDisabled}
-              onChange={(event) => onChange({ ...config, superchargeEnabled: event.target.checked })}
-            />
-            <HelpTooltip
-              label="Learn about Supercharge"
-              buttonContent="Supercharge"
-              buttonClassName="help-tooltip-btn--text"
-              popupClassName="help-tooltip-popup--fixed"
-              useFixedPosition
-            >
-              {SUPERCHARGE_TOOLTIP}
-            </HelpTooltip>
-          </label>
-          <UsageLevelBadge featureId="roles.supercharge" />
+      <AdvancedLast
+        selector={(
+          <RoleModelSelector
+            roleName={typeof title === 'string' ? title : ''}
+            config={config}
+            onChange={onChange}
+            lmStudioModels={lmStudioModels}
+            openRouterModels={openRouterModels}
+            cloudProviders={cloudProviders}
+            modelProviders={modelProviders}
+            hasOpenRouterKey={hasOpenRouterKey}
+            isRunning={controlsDisabled}
+            lmStudioEnabled={lmStudioEnabled}
+            showDuplicateTemperatureNote={showDuplicateTemperatureNote}
+            showSuperchargeNote={showSupercharge}
+          />
+        )}
+      >
+        <div className="settings-row">
+          <label htmlFor={`${fieldId}-context`}>Context Window</label>
+          <input
+            id={`${fieldId}-context`}
+            type="number"
+            min={4096}
+            step={1024}
+            value={config.contextWindow ?? DEFAULT_CONTEXT_WINDOW}
+            disabled={controlsDisabled}
+            onChange={(event) => updateNumber('contextWindow', event.target.value, '')}
+          />
+          <TokenCountNote
+            provider={config.provider}
+            modelId={config.modelId}
+            contextWindow={config.contextWindow}
+          />
         </div>
-      )}
+        <div className="settings-row">
+          <label htmlFor={`${fieldId}-max-output`}>Max Output Tokens</label>
+          <input
+            id={`${fieldId}-max-output`}
+            type="number"
+            min={1000}
+            step={1000}
+            value={config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS}
+            disabled={controlsDisabled}
+            onChange={(event) => updateNumber('maxOutputTokens', event.target.value, '')}
+          />
+        </div>
+        {showSupercharge && (
+          <div className="settings-row settings-row--inline-checkbox">
+            <label className="settings-checkbox-label settings-checkbox-label--supercharge">
+              <input
+                type="checkbox"
+                checked={Boolean(config.superchargeEnabled)}
+                disabled={controlsDisabled}
+                onChange={(event) => onChange({ ...config, superchargeEnabled: event.target.checked })}
+              />
+              <HelpTooltip
+                label="Learn about Supercharge"
+                buttonContent="Supercharge"
+                buttonClassName="help-tooltip-btn--text"
+                popupClassName="help-tooltip-popup--fixed"
+                useFixedPosition
+              >
+                {SUPERCHARGE_TOOLTIP}
+              </HelpTooltip>
+            </label>
+            <UsageLevelBadge featureId="roles.supercharge" />
+          </div>
+        )}
+      </AdvancedLast>
     </div>
   );
 }

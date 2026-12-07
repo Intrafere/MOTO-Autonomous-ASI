@@ -1,16 +1,20 @@
 {
   "adapter": "real_coordinator",
   "artifact_type": "result",
-  "asserted_invariants": [],
-  "blocked_dependencies": [
-    "semantic proposer-validator-commit lifecycle",
-    "later support-prune attempt"
+  "asserted_invariants": [
+    "proof_pruning.semantic_distinct_review_preserves_unique_routes"
   ],
-  "diagnostics": {
-    "reason": "Focused unit tests cover durable retained-support protection and section arbitration, but no bounded real-coordinator adapter yet observes canonically distinct semantic routes through proposal, validation, commit, and a later support-prune attempt."
-  },
-  "evidence": [],
-  "faked_dependencies": [],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "accepted_semantic_prune",
+    "support_prune_refused",
+    "unique_route_kept",
+    "provenance_reloaded"
+  ],
+  "faked_dependencies": [
+    "proposer and Validator model replies"
+  ],
   "fields": [
     "proof_pruning",
     "prompt_context",
@@ -20,19 +24,22 @@
   "invariants": [
     "proof_pruning.semantic_distinct_review_preserves_unique_routes"
   ],
-  "observed_transition": null,
+  "observed_transition": "a distinct proof is pruned on cited support and Validator acceptance, its support provenance survives a reload, a later prune of that support is refused before validation, and a route the Validator finds uncovered stays",
   "real_components": [
     "backend/autonomous/agents/proof_pruning_agent.py",
+    "backend/autonomous/core/proof_pruning_coordinator.py",
     "backend/autonomous/memory/proof_database.py"
   ],
   "replay": [],
-  "result": "blocked",
-  "runner": null,
+  "result": "passed",
+  "runner": "pytest",
   "scenario_id": "real_semantic_prune_persists_and_protects_retained_support",
   "schema_version": 2,
   "seed": null,
   "source": "real_adapter",
-  "source_identity": "workflow-source-v1:6b3b8c40970fc044fb9e8f88e92f8c868d844622173e3c122dde02efb1100f54",
-  "test_file": "tests/workflow_real_adapters/test_build_07_source_mappings.py",
-  "test_selectors": []
+  "source_identity": "workflow-source-v1:340c65e502c3ed10d23e11101fc25b214f2fb8f62f6d65241b9d48047b47cf2b",
+  "test_file": "tests/workflow_real_adapters/test_proof_pruning_laws.py",
+  "test_selectors": [
+    "tests/workflow_real_adapters/test_proof_pruning_laws.py::test_semantic_prune_keeps_support_provenance_and_unique_routes"
+  ]
 }

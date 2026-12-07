@@ -1468,7 +1468,8 @@ def launcher_frontend_pid(instance: Instance) -> Optional[int]:
     """The frontend window PID the launcher recorded for exactly this backend launch.
 
     Launcher state can outlive a launch and its PIDs can be reused by unrelated
-    programs, so a record counts only when its backend PID is this backend's.
+    programs, so a record counts only when its backend PID is this backend's and
+    the frontend PID is still the window the launcher started.
     """
     state = _read_json_file(LAUNCHER_STATE_PATH)
     if not isinstance(state, dict):
@@ -1480,8 +1481,22 @@ def launcher_frontend_pid(instance: Instance) -> Optional[int]:
             and record.get("backend_window_pid") == instance.pid
             and isinstance(record.get("frontend_window_pid"), int)
         ):
-            return int(record["frontend_window_pid"])
+            frontend_pid = int(record["frontend_window_pid"])
+            if not _frontend_window_confirmed(frontend_pid, record.get("frontend_window_started")):
+                return None
+            return frontend_pid
     return None
+
+
+def _frontend_window_confirmed(pid: int, start_marker: object) -> bool:
+    """True only when the PID is positively the frontend window MOTO started."""
+    try:
+        import moto_updater
+    except Exception:  # noqa: BLE001 - never end a process that cannot be identified
+        return False
+    return moto_updater.recorded_process_is_confirmed(
+        pid, start_marker, legacy_image_matches=moto_updater.is_frontend_image
+    )
 
 
 # ---------------------------------------------------------------------------

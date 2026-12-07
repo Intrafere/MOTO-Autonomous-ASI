@@ -55,7 +55,7 @@ Parent workflow actions override child agents immediately. Manual paper writing,
 - Each submitter can have its own model, context window, and max output tokens
 - Enables multi-model exploration of different solution basins simultaneously
 - Ordinary Aggregator submissions are domain-general and pursue the strongest credible, genuinely novel solution to the exact objective. Validators apply claim-type and domain-appropriate rigor; mathematics and formal proof remain first-class when relevant but are not a universal output form.
-- Parallel submitter generation uses the shared temperature ladder `[0.0, 0.1, ..., 0.9]` by submitter index; single-model sequential submitters and validators stay `0.0`.
+- Each role sends its own temperature (none by default, so the model's default applies); only extra copies of the same model among submitters are spread from it (Per-Role Temperature in `api-key-controls.md`).
 - Developer-enabled Creativity Emphasis Boost adds an optional creativity prompt block every fifth valid submission slot per Aggregator submitter, including Autonomous topic/title mini-aggregators and Tier 1 brainstorm aggregators; it does not alter validators or scheduling, and it is skipped for that slot if the extra block would overflow the configured context budget.
 - If all submitters and the validator are configured with the same model ID, the Aggregator normally uses single-model sequential mode regardless of provider. Exception: when all roles are LM Studio and LM Studio reports multiple loaded same-base numeric `:#` instances for that model, submitters may run in parallel and `lm_studio_client` routes independent calls to idle sibling instances while the validator remains ordered.
 - Single validator maintains coherent Markov chain evolution for database alignment
@@ -65,7 +65,7 @@ Parent workflow actions override child agents immediately. Manual paper writing,
 ### LeanOJ Topic/Brainstorm Multi-Submitter
 - Configurable 1-10 parallel submitters generate initial topics and brainstorm ideas
 - One validator batch-validates up to 3 completed topics or submissions at a time; initial topics must be broad locked foundation questions for the whole LeanOJ solution route, not narrow lemma/tactic/repair targets
-- Parallel topic/brainstorm submitters use the shared temperature ladder `[0.0, 0.1, ..., 0.9]` by submitter index; LeanOJ validators, final solver, semantic review, and retry/repair calls stay `0.0`.
+- Topic/brainstorm submitters that are extra copies of the same model are spread from its temperature like Aggregator submitters; every other LeanOJ role sends its own temperature (none by default).
 - Developer-enabled Creativity Emphasis Boost adds the same optional creativity prompt block every fifth valid queued initial-topic or brainstorm submission per LeanOJ submitter; accepted/rejected activity carries `creativity_emphasized`, and overflow falls back to the normal prompt for that slot.
 - No round-robin/serial submitter awaiting; a hung submitter must not block other submitters or validation
 

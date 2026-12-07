@@ -1,15 +1,21 @@
 {
   "adapter": "real_coordinator",
   "artifact_type": "result",
-  "asserted_invariants": [],
-  "blocked_dependencies": [
-    "automatic mutation commit after independent validation"
+  "asserted_invariants": [
+    "proof_pruning.validator_gates_automatic_mutation"
   ],
-  "diagnostics": {
-    "reason": "The focused contract test rejects Validator retargeting, but does not observe the complete proposal-to-validation-to-mutation gate."
-  },
-  "evidence": [],
-  "faked_dependencies": [],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "validator_reject",
+    "unusable_proposer_reply",
+    "unusable_validator_reply",
+    "guard_reject",
+    "validator_accept"
+  ],
+  "faked_dependencies": [
+    "proposer and Validator model replies"
+  ],
   "fields": [
     "proof_pruning",
     "provider_pause_resume",
@@ -18,19 +24,22 @@
   "invariants": [
     "proof_pruning.validator_gates_automatic_mutation"
   ],
-  "observed_transition": null,
+  "observed_transition": "a Validator rejection, unusable proposer or Validator replies and a wrong-identity proposal leave the proof set unchanged; only the accepted proposal prunes its target",
   "real_components": [
     "backend/autonomous/agents/proof_pruning_agent.py",
-    "backend/autonomous/core/proof_pruning_coordinator.py"
+    "backend/autonomous/core/proof_pruning_coordinator.py",
+    "backend/autonomous/memory/proof_database.py"
   ],
   "replay": [],
-  "result": "blocked",
-  "runner": null,
+  "result": "passed",
+  "runner": "pytest",
   "scenario_id": "real_automatic_prune_requires_validator_acceptance",
   "schema_version": 2,
   "seed": null,
   "source": "real_adapter",
-  "source_identity": "workflow-source-v1:96defa0393ec0482c12a187367d3a9f37192bda58d1b286843c212271dbd5748",
-  "test_file": "tests/workflow_real_adapters/test_build_07_source_mappings.py",
-  "test_selectors": []
+  "source_identity": "workflow-source-v1:668d03b95c98fd067eb18894c8ad0ed6048261f11648098a8df53a0bd5174311",
+  "test_file": "tests/workflow_real_adapters/test_proof_pruning_laws.py",
+  "test_selectors": [
+    "tests/workflow_real_adapters/test_proof_pruning_laws.py::test_automatic_prune_changes_context_only_after_validator_acceptance"
+  ]
 }

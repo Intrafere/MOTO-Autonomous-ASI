@@ -36,6 +36,10 @@ def _candidate() -> ProofCandidate:
     return ProofCandidate(theorem_id="candidate-1", statement="True")
 
 
+@pytest.mark.asserts_law(
+    "events.context_overflow_route_identity",
+    "events.context_overflow_persists_across_reload",
+)
 @pytest.mark.asyncio
 async def test_manual_aggregator_fatal_overflow_preserves_route_and_reloads(
     monkeypatch,
@@ -112,6 +116,10 @@ async def test_manual_aggregator_fatal_overflow_preserves_route_and_reloads(
     assert persisted[0]["metadata"] == payload
 
 
+@pytest.mark.asserts_law(
+    "events.context_overflow_route_identity",
+    "events.context_overflow_terminal_stop_once",
+)
 @pytest.mark.asyncio
 async def test_autonomous_fatal_overflow_terminal_stop_emits_exactly_once(monkeypatch):
     coordinator = AutonomousCoordinator()
@@ -161,6 +169,10 @@ async def test_autonomous_fatal_overflow_terminal_stop_emits_exactly_once(monkey
     save_terminal_event.assert_awaited_once()
 
 
+@pytest.mark.asserts_law(
+    "events.context_overflow_route_identity",
+    "events.proof_context_overflow_nonfatal",
+)
 @pytest.mark.asyncio
 async def test_nonfatal_proof_overflow_emits_once_without_parent_stop(monkeypatch):
     feedback = ProofAttemptFeedback(

@@ -55,6 +55,7 @@ async def _database(base_dir: Path, *records: ProofRecord) -> ProofDatabase:
     return database
 
 
+@pytest.mark.asserts_law("proof_scope.manual_not_in_autonomous_current")
 @pytest.mark.asyncio
 async def test_autonomous_current_and_library_routes_do_not_read_manual_scope(monkeypatch, tmp_path):
     data_root = tmp_path / "data"
@@ -92,6 +93,11 @@ async def test_autonomous_current_and_library_routes_do_not_read_manual_scope(mo
     assert_paths_within(data_root, [active_dir, history_dir, manual_dir])
 
 
+@pytest.mark.asserts_law(
+    "proof_scope.manual_not_in_autonomous_current",
+    "proof_scope.manual_clear_archives_active",
+    "state.clear_removes_active_preserves_history",
+)
 @pytest.mark.asyncio
 async def test_manual_clear_archive_moves_active_proofs_to_history_only(monkeypatch, tmp_path):
     data_root = tmp_path / "data"
@@ -134,6 +140,7 @@ async def test_manual_clear_archive_moves_active_proofs_to_history_only(monkeypa
     assert_paths_absent(data_root, "manual_proofs/proof_proof_manual_active.json")
 
 
+@pytest.mark.asserts_law("state.clear_removes_active_preserves_history")
 @pytest.mark.asyncio
 async def test_leanoj_current_and_history_routes_are_disjoint_then_clear_removes_root(
     monkeypatch, tmp_path
@@ -213,6 +220,7 @@ async def test_leanoj_current_and_history_routes_are_disjoint_then_clear_removes
     assert_paths_absent(data_root, "leanoj_sessions", "leanoj_partial_proofs", "leanoj_artifacts")
 
 
+@pytest.mark.asserts_law("state.pruned_papers_excluded_from_context")
 @pytest.mark.asyncio
 async def test_pruned_paper_moves_to_temp_history_and_route_excludes_active_file(
     monkeypatch, tmp_path

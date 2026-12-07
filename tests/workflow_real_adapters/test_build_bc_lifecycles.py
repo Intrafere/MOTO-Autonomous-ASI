@@ -90,6 +90,7 @@ def _autonomous_request() -> AutonomousResearchStartRequest:
     )
 
 
+@pytest.mark.asserts_law("runtime.single_active_workflow", "runtime.child_tasks_count_as_active")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("target", "active_mode"),
@@ -198,6 +199,7 @@ async def test_actual_route_start_conflict_counts_pending_autonomous_ownership(m
     forbidden.assert_not_awaited()
 
 
+@pytest.mark.asserts_law("runtime.single_active_workflow")
 @pytest.mark.asyncio
 async def test_manual_aggregator_real_route_start_stop_output_and_temp_root(monkeypatch, tmp_path):
     fake = _FakeManualAggregatorCoordinator()
@@ -236,6 +238,7 @@ async def test_manual_aggregator_real_route_start_stop_output_and_temp_root(monk
     assert fake.is_running is False
 
 
+@pytest.mark.asserts_law("proof_scope.manual_clear_archives_active")
 @pytest.mark.asyncio
 async def test_manual_aggregator_clear_archives_before_destructive_clear(monkeypatch, tmp_path):
     order: list[str] = []
@@ -276,6 +279,7 @@ async def test_manual_aggregator_clear_archives_before_destructive_clear(monkeyp
     assert result["deleted_uploads"] == 3
 
 
+@pytest.mark.asserts_law("state.runtime_roots_are_active_roots")
 @pytest.mark.asyncio
 async def test_manual_aggregator_durable_results_hydrate_from_temp_root(monkeypatch, tmp_path):
     persisted = tmp_path / "rag_shared_training.txt"
@@ -338,6 +342,7 @@ async def test_manual_aggregator_clear_blocker_has_no_destructive_side_effects(m
     clear.assert_not_awaited()
 
 
+@pytest.mark.asserts_law("outputs.at_least_one_output_enabled")
 @pytest.mark.asyncio
 async def test_manual_compiler_rejects_invalid_output_selection_before_start(monkeypatch):
     flags = inactive_workflow_flags()
@@ -414,6 +419,7 @@ async def test_manual_compiler_real_papers_only_route_start_stop(monkeypatch):
     assert compiler.is_running is False
 
 
+@pytest.mark.asserts_law("runtime.child_tasks_count_as_active")
 @pytest.mark.asyncio
 async def test_manual_compiler_proof_only_route_owns_background_task(monkeypatch):
     import asyncio
@@ -483,6 +489,10 @@ async def test_manual_compiler_proof_only_route_owns_background_task(monkeypatch
     assert compiler_route.workflow_start_guard.active_owner is None
 
 
+@pytest.mark.asserts_law(
+    "proof_scope.manual_clear_archives_active",
+    "state.clear_removes_active_preserves_history",
+)
 @pytest.mark.asyncio
 async def test_manual_compiler_clear_archives_before_paper_clear(monkeypatch, tmp_path):
     compiler = CompilerCoordinator()
@@ -530,6 +540,7 @@ async def test_manual_compiler_clear_archives_before_paper_clear(monkeypatch, tm
     assert order == ["stop", "archive", "appendix", "paper"]
 
 
+@pytest.mark.asserts_law("state.runtime_roots_are_active_roots")
 @pytest.mark.asyncio
 async def test_leanoj_real_coordinator_skip_force_consume_and_route_clear(monkeypatch, tmp_path):
     monkeypatch.setattr(system_config, "data_dir", tmp_path)
@@ -565,6 +576,7 @@ async def test_leanoj_real_coordinator_skip_force_consume_and_route_clear(monkey
     assert coordinator.get_state().session_id == ""
 
 
+@pytest.mark.asserts_law("state.runtime_roots_are_active_roots")
 @pytest.mark.asyncio
 async def test_leanoj_real_intermediate_master_proof_edit_stays_in_temp_root(monkeypatch, tmp_path):
     monkeypatch.setattr(system_config, "data_dir", tmp_path)
@@ -584,6 +596,7 @@ async def test_leanoj_real_intermediate_master_proof_edit_stays_in_temp_root(mon
     assert coordinator.get_state().master_proof_last_edit_summary == "bounded intermediate edit"
 
 
+@pytest.mark.asserts_law("proof_scope.generated_appendices_stripped_from_prompts")
 def test_generated_proof_appendices_are_stripped_without_truncating_body():
     brainstorm = (
         "Submission #1\nEssential source result.\n\n"
@@ -601,6 +614,7 @@ def test_generated_proof_appendices_are_stripped_without_truncating_body():
     assert "private generated proof" not in stripped_paper
 
 
+@pytest.mark.asserts_law("runtime.single_active_workflow")
 @pytest.mark.asyncio
 async def test_actual_compiler_and_aggregator_route_start_race_has_one_winner(monkeypatch):
     guard = WorkflowStartGuard()

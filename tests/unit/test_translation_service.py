@@ -328,7 +328,6 @@ class FakeModel:
         role_id: str,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float = 0.0,
         max_tokens: Optional[int] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
@@ -337,7 +336,6 @@ class FakeModel:
             "role_id": role_id,
             "model": model,
             "messages": [dict(message) for message in messages],
-            "temperature": temperature,
             "max_tokens": max_tokens,
             "kwargs": dict(kwargs),
             "scope": current_background_service(),
@@ -467,9 +465,15 @@ async def test_settings_apply_configures_exact_role_ids(harness):
         translator = api_client_manager.get_role_config("translation_submitter")
         assert translator.model_id == "translator-a"
         assert translator.supercharge_enabled is False
+        assert translator.temperature is None
         validator = api_client_manager.get_role_config("translation_validator")
         assert validator.model_id == "judge"
         assert validator.supercharge_enabled is False
+
+        await service.update_settings(
+            _settings(translator=_role("translator-b", temperature=0.3), validator=_role("judge"))
+        )
+        assert api_client_manager.get_role_config("translation_submitter").temperature == 0.3
 
         await service.update_settings(_settings(translator=_role("translator-c"), validator=_role("judge-2")))
         assert api_client_manager.get_role_config("translation_submitter").model_id == "translator-c"
@@ -930,7 +934,13 @@ async def test_a_windowed_prompt_keeps_as_much_feedback_as_fits(harness):
 # ----------------------------------------------------------------------
 
 
-async def test_attempts_run_strictly_in_series_at_temperature_zero(harness):
+def _sends_role_temperature(call: Dict[str, Any]) -> bool:
+    """The call leaves temperature to the configured translator role (no override, no spread)."""
+    kwargs = call["kwargs"]
+    return "temperature" not in kwargs and kwargs.get("temperature_variant", 0) == 0
+
+
+async def test_attempts_run_strictly_in_series_at_the_role_temperature(harness):
     service = await harness.start(_settings(languages=TWO_LANGUAGES))
     try:
         rows = await service.register_documents(None, True, [_doc("paper:a"), _doc("paper:b", THREE_PARAGRAPHS)])
@@ -939,7 +949,7 @@ async def test_attempts_run_strictly_in_series_at_temperature_zero(harness):
         )
         assert harness.fake.max_in_flight == 1
         assert harness.fake.calls
-        assert all(call["temperature"] == 0.0 for call in harness.fake.calls)
+        assert all(_sends_role_temperature(call) for call in harness.fake.calls)
     finally:
         await service.shutdown()
 
@@ -1777,7 +1787,7 @@ async def test_validator_malformed_json_repairs_once_then_retries_the_same_attem
         assert len(validator_calls) == 3
         repair = validator_calls[1]
         assert repair["task_id"].endswith("_repair")
-        assert repair["temperature"] == 0.0
+        assert _sends_role_temperature(repair)
         assert [message["role"] for message in repair["messages"]] == ["user", "assistant", "user"]
         assert "<|channel|>" not in repair["messages"][1]["content"]
         assert repair["messages"][2]["content"].startswith(

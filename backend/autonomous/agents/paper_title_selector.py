@@ -376,7 +376,6 @@ class PaperTitleSelectorAgent:
                         model=self.model_id,
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=self.max_output_tokens,
-                        temperature=0.0,  # Deterministic generation - evolving context provides diversity
                         _moto_context_shed_pending=len(retained_feedback) > 1,
                     )
                     break
@@ -480,7 +479,6 @@ class PaperTitleSelectorAgent:
                 model=self.validator_model_id,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self.validator_max_output_tokens,
-                temperature=0.0  # Deterministic validation - evolving context provides diversity
             )
 
             try:

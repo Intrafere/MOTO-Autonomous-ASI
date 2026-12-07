@@ -41,6 +41,7 @@ def _record(
     )
 
 
+@pytest.mark.asserts_law("proof_pruning.artifacts_and_future_memory_preserved")
 @pytest.mark.asyncio
 async def test_pruned_occurrence_remains_exportable_graph_visible_searchable_and_eligible(
     tmp_path,

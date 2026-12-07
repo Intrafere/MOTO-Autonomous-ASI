@@ -270,7 +270,6 @@ class MathlibLemmaSearchAgent:
                 model=self.model_id,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self.max_output_tokens,
-                temperature=0.0,
             )
             if not response or not response.get("choices"):
                 return []

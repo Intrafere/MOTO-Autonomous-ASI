@@ -195,7 +195,6 @@ class MasterProofAgent:
                         role_id=self.role_id,
                         model=self.model_id,
                         max_tokens=self.max_output_tokens,
-                        temperature=0.0,
                         _moto_context_shed_pending=(
                             len(retained) > 1 or library_still_present()
                         ),
@@ -415,7 +414,6 @@ class MasterProofScaffoldChangeValidator:
             model=self.model_id,
             messages=messages,
             max_tokens=self.max_output_tokens,
-            temperature=0.0,
         )
         if not response or not response.get("choices"):
             return ""

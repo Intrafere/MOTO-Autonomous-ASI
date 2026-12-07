@@ -295,6 +295,7 @@ def _accept_result() -> CompilerValidationResult:
     return CompilerValidationResult(submission_id="sub-1", decision="accept", reasoning="ok")
 
 
+@pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
 @pytest.mark.asyncio
 async def test_validator_contract_failure_revalidates_same_submission(monkeypatch):
     coordinator = _coordinator()
@@ -495,6 +496,7 @@ async def test_discovery_relabels_misspelled_rationale(rigor_submitter, monkeypa
     assert [(r.from_key, r.to_key) for r in repairs] == [("novelty_rationally", "novelty_rationale")]
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 @pytest.mark.asyncio
 async def test_discovery_never_relabels_protected_decision_key(rigor_submitter, monkeypatch):
     payload = _discovery()
@@ -732,6 +734,7 @@ async def test_rigor_discovery_contract_failures_regenerate_with_paced_backoff(m
 # --------------------------------------------------------------- critique loop
 
 
+@pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
 @pytest.mark.asyncio
 async def test_critique_loop_contract_failures_are_not_provider_waits(monkeypatch):
     coordinator = _coordinator()

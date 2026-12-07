@@ -4,6 +4,8 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from backend.leanoj.core import leanoj_context as leanoj_context_module
 from backend.leanoj.core import leanoj_coordinator as leanoj_module
 from backend.leanoj.core.leanoj_context import LeanOJContextAllocation, leanoj_context_manager
@@ -1426,6 +1428,10 @@ class LeanOJCoordinatorTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 system_config.data_dir = old_data_dir
 
+    @pytest.mark.asserts_law(
+        "runtime.parent_action_fences_child_outputs",
+        "leanoj.parent_control_generation_fences_children",
+    )
     async def test_skip_generation_fences_inflight_brainstorm_submitter(self) -> None:
         coordinator = await self._initialized_coordinator()
         request = _request()
@@ -1460,6 +1466,7 @@ class LeanOJCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(queue.qsize(), 0)
         self.assertTrue(coordinator.get_state().skip_brainstorm_requested)
 
+    @pytest.mark.asserts_law("leanoj.parent_control_generation_fences_children")
     async def test_force_generation_fences_inflight_prune_review(self) -> None:
         coordinator = await self._initialized_coordinator()
         coordinator._accepted_ideas = ["keep this idea"]  # type: ignore[attr-defined]

@@ -1,0 +1,44 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "provider.exact_role_and_cooldown_scope"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_unconfigured_public_role_fails_before_routing_in_both_modes",
+    "test_mark_and_read_provider_cooldown",
+    "test_daily_free_limit_enters_provider_cooldown_without_rotation"
+  ],
+  "faked_dependencies": [
+    "provider HTTP transport"
+  ],
+  "fields": [
+    "provider_routing",
+    "provider_pause_resume",
+    "runtime_exclusivity"
+  ],
+  "invariants": [
+    "provider.exact_role_and_cooldown_scope"
+  ],
+  "observed_transition": "an unconfigured role fails as role_not_configured before Assistant, Boost, Supercharge or routing; a usage limit cools down its provider; the daily free-model limit blocks later free-tier calls without sending requests or rotating",
+  "real_components": [
+    "backend/shared/api_client_manager.py",
+    "backend/shared/openrouter_client.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_exact_role_and_provider_cooldown_scope",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:343e53117003d201c661cd20190dec73198b6d0a8a11211c061aeac6fb23cf38",
+  "test_file": "tests/regressions/test_provider_routing_errors.py",
+  "test_selectors": [
+    "tests/regressions/test_provider_routing_errors.py::APIClientManagerRouteContextTests::test_unconfigured_public_role_fails_before_routing_in_both_modes",
+    "tests/integration/test_oauth_provider_cooldown.py::APIClientManagerOAuthCooldownTests::test_mark_and_read_provider_cooldown",
+    "tests/integration/test_openrouter_rate_limit_classification.py::OpenRouterRateLimitClassificationTests::test_daily_free_limit_enters_provider_cooldown_without_rotation"
+  ]
+}

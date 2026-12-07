@@ -9,6 +9,7 @@ from backend.shared.api_client_manager import APIClientManager
 from backend.shared.models import ModelConfig
 
 
+@pytest.mark.asserts_law("supercharge_creativity.routing_separation")
 @pytest.mark.asyncio
 async def test_failed_lane_cancels_running_siblings():
     manager = APIClientManager()

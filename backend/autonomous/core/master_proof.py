@@ -4,7 +4,8 @@ A master proof candidate is first written as a Lean 4 scaffold that Lean accepts
 with `sorry` allowed. Every theorem/lemma that still contains `sorry` is an open
 obligation. Obligations are attempted in parallel; each attempt may close its
 obligation, expand it into further `sorry` obligations (to any depth), or propose
-a replacement scaffold that an independent Validator must approve. The scaffold
+a replacement scaffold that an independent Validator must approve. An expansion
+whose new `sorry` only restates a goal on its own chain is a failed attempt. The scaffold
 and every obligation each have a fixed attempt budget; exhausting any one of
 them fails the whole master proof. Lean 4 stays authoritative: the master proof
 is verified only by a final placeholder-free check of the complete file.
@@ -41,6 +42,7 @@ from backend.shared.lean_scaffold import (
     plan_obligation_replacement,
     resolve_theorem_name,
     scaffold_structure_problem,
+    statement_without_name,
     upgraded_signature,
 )
 from backend.shared.models import ProofAttemptFeedback, ProofCandidate
@@ -441,6 +443,45 @@ class MasterProofSolver:
 
     # -------------------------------------------------------------- obligations
 
+    def _restated_goal_problem(self, node: MasterProofNode, new_obligations) -> str:
+        """Why an expansion only restates a goal it was meant to make progress on.
+
+        A new `sorry` helper that states exactly what the obligation, one of the
+        obligations it was split from, or the master theorem states moves no part
+        of the proof forward; accepting it would give the same goal a fresh budget.
+        """
+        goals: dict[str, str] = {}
+        current: Optional[MasterProofNode] = node
+        visited: set[str] = set()
+        while current is not None and current.name not in visited:
+            visited.add(current.name)
+            goals.setdefault(statement_without_name(current.signature, current.name), current.name)
+            current = self.state.nodes.get(current.parent) if current.parent else None
+        if self.state.root_name and self.state.root_signature:
+            goals.setdefault(
+                statement_without_name(self.state.root_signature, self.state.root_name),
+                self.state.root_name,
+            )
+        for block in new_obligations:
+            restated = goals.get(statement_without_name(block.signature, block.name))
+            if not restated:
+                continue
+            if restated == node.name:
+                goal = f"`{node.name}`, the obligation you are proving"
+            elif restated == self.state.root_name:
+                goal = f"the master theorem `{restated}`"
+            else:
+                goal = f"`{restated}`, an earlier obligation that `{node.name}` was split from"
+            return (
+                f"SUBMISSION REJECTED: the new `sorry` helper `{block.name}` states exactly "
+                f"the same thing as {goal}. Restating a goal under a new name is not "
+                "progress, so this counts as a failed attempt. Prove "
+                f"`{node.name}` with an argument that adds real content, and leave a new "
+                "`sorry` helper only for a strictly smaller remaining step that is not "
+                "already one of these goals."
+            )
+        return ""
+
     async def _apply_proof(self, node: MasterProofNode, submission, attempt_number: int) -> str:
         plan = plan_obligation_replacement(
             self.state.scaffold_code, node.name, node.signature, submission.lean_code
@@ -450,6 +491,8 @@ class MasterProofSolver:
             problem = scaffold_structure_problem(
                 plan.code, self.state.root_name, required_root_signature=self.state.root_signature
             )
+        if not problem:
+            problem = self._restated_goal_problem(node, plan.new_obligations)
         if not problem:
             integrity = validate_lean_proof_integrity(lean_code=plan.code)
             problem = "" if integrity.valid else integrity.reason

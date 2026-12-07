@@ -84,6 +84,7 @@ test('preserves explicit LeanOJ Assistant role through request conversion', () =
           contextWindow: 9999,
           maxOutputTokens: 999,
           superchargeEnabled: true,
+          temperature: 0.35,
         },
       },
     },
@@ -98,6 +99,8 @@ test('preserves explicit LeanOJ Assistant role through request conversion', () =
   expect(request.assistant.context_window).toBe(9999);
   expect(request.assistant.max_output_tokens).toBe(999);
   expect(request.assistant.supercharge_enabled).toBe(true);
+  expect(request.assistant.temperature).toBe(0.35);
+  expect(request.topic_validator.temperature).toBeNull();
 });
 
 test('disabled LeanOJ Assistant does not require valid Assistant role limits', () => {
@@ -146,4 +149,32 @@ test('disabled LeanOJ Assistant does not require valid Assistant role limits', (
   expect(request.assistant.model_id).toBe('');
   expect(request.assistant.context_window).toBe(7777);
   expect(request.assistant.max_output_tokens).toBe(777);
+});
+
+test('a saved temperature on a route that takes none still reaches the request for its local fallback', () => {
+  const request = settingsToLeanOJRequest(
+    {
+      submitterConfigs: [
+        { provider: 'openrouter', modelId: 'openrouter/topic-generator', contextWindow: 4096, maxOutputTokens: 512 },
+      ],
+      roles: {
+        topic_validator: { provider: 'openrouter', modelId: 'openrouter/topic-validator', contextWindow: 7777, maxOutputTokens: 777 },
+        brainstorm_validator: { provider: 'openrouter', modelId: 'openrouter/brainstorm-validator', contextWindow: 4096, maxOutputTokens: 512 },
+        final_solver: {
+          provider: 'openai_codex_oauth',
+          modelId: 'gpt-codex',
+          lmStudioFallbackId: 'local-model',
+          contextWindow: 8192,
+          maxOutputTokens: 1024,
+          temperature: 0.3,
+        },
+        assistant: { provider: 'openrouter', modelId: 'openrouter/assistant', contextWindow: 9999, maxOutputTokens: 999 },
+      },
+    },
+    'Solve the template.',
+    'theorem target : True := by\n  trivial'
+  );
+
+  expect(request.final_solver.provider).toBe('openai_codex_oauth');
+  expect(request.final_solver.temperature).toBe(0.3);
 });

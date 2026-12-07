@@ -464,6 +464,33 @@ export const formatProofFramingDecidedMessage = (data = {}, runNoun = 'research 
     : `Submitter 1 (Main Submitter) did not choose proof framing for this ${runNoun}`;
 };
 
+// With proof model competition on, attempt events say which model made the attempt.
+export const formatProofModelLabel = (data = {}) => {
+  if (data.competitor_index === undefined || data.competitor_index === null) return '';
+  const index = Number(data.competitor_index);
+  if (!Number.isInteger(index) || index < 0) return '';
+  const role = index > 0 ? `secondary proof model ${index}` : 'primary proof model';
+  return data.competitor_model ? `${role}: ${data.competitor_model}` : role;
+};
+
+export const formatProofName = (data = {}) => {
+  const name = data.proof_label ? `Proof ${data.proof_label}` : 'Proof';
+  const model = formatProofModelLabel(data);
+  return model ? `${name} (${model})` : name;
+};
+
+export const formatProofAttemptStartedMessage = (data = {}) => {
+  const target = data.theorem_statement || data.theorem_id || '';
+  if (!data.message) return `${formatProofName(data)}, Attempt ${data.attempt || 1} started: ${target}`;
+  const model = formatProofModelLabel(data);
+  if (!model) return `${data.message} Target: ${target}`;
+  // A secondary's first attempt is the hand-off from the primary.
+  const handoff = Number(data.competitor_index) > 0 && Number(data.attempt) === 1
+    ? ' It takes over after the primary proof model used all its attempts.'
+    : '';
+  return `${String(data.message).replace(/\.$/, '')} (${model}).${handoff} Target: ${target}`;
+};
+
 const MASTER_PROOF_SUCCESS_KINDS = ['scaffold_accepted', 'sorry_closed', 'sorry_expanded', 'scaffold_changed', 'completed'];
 const MASTER_PROOF_REJECT_KINDS = ['attempt_failed', 'failed', 'scaffold_change_rejected', 'scaffold_change_unreviewed'];
 

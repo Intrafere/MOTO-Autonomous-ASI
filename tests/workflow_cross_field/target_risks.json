@@ -366,74 +366,6 @@
       "title": "Context overflow loses route identity or lifecycle semantics"
     },
     {
-      "description": "Credit pause, stop, or reset loses or corrupts the durable proof cursor.",
-      "existing_scenarios": [
-        "generated_allowed_outputs_provider_pause_resume_seed_29",
-        "generated_allowed_outputs_provider_pause_resume_seed_7",
-        "generated_leanoj_durable_lifecycle_seed_29",
-        "generated_leanoj_durable_lifecycle_seed_7",
-        "model_allowed_outputs_provider_pause_stop_resume",
-        "real_autonomous_provider_credit_pause_preserves_checkpoint_and_resumes",
-        "real_provider_stop_reset_checkpoint_unavailable_without_wait_seam"
-      ],
-      "gap_score": 9,
-      "missing_isolated_artifacts": [
-        "real_coordinator:provider.reset_wakes_without_corrupting_checkpoint",
-        "real_coordinator:provider.stop_resume_preserves_pause"
-      ],
-      "priority": "critical",
-      "rank": 6,
-      "required_adapters": [
-        "model",
-        "real_coordinator"
-      ],
-      "required_fields": [
-        "provider_pause_resume",
-        "workflow_filesystem_state",
-        "proof_runtime_gating"
-      ],
-      "risk_id": "risk.provider_pause_loses_checkpoint",
-      "support": [
-        {
-          "adapter": "model",
-          "missing_invariants": [],
-          "result_statuses": [
-            "passed"
-          ],
-          "scenario_ids": [
-            "generated_allowed_outputs_provider_pause_resume_seed_29",
-            "generated_allowed_outputs_provider_pause_resume_seed_7",
-            "generated_leanoj_durable_lifecycle_seed_29",
-            "generated_leanoj_durable_lifecycle_seed_7",
-            "model_allowed_outputs_provider_pause_stop_resume"
-          ],
-          "status": "passed"
-        },
-        {
-          "adapter": "real_coordinator",
-          "missing_invariants": [
-            "provider.reset_wakes_without_corrupting_checkpoint",
-            "provider.stop_resume_preserves_pause"
-          ],
-          "result_statuses": [
-            "blocked",
-            "passed"
-          ],
-          "scenario_ids": [
-            "real_autonomous_provider_credit_pause_preserves_checkpoint_and_resumes",
-            "real_provider_stop_reset_checkpoint_unavailable_without_wait_seam"
-          ],
-          "status": "blocked"
-        }
-      ],
-      "supporting_invariants": [
-        "provider.pause_preserves_checkpoint",
-        "provider.stop_resume_preserves_pause",
-        "provider.reset_wakes_without_corrupting_checkpoint"
-      ],
-      "title": "Provider pause loses resumable work"
-    },
-    {
       "description": "Assistant proof memory reaches validators or remains live after disable.",
       "existing_scenarios": [
         "generated_assistant_prompt_context_seed_29",
@@ -448,7 +380,7 @@
         "real_coordinator:prompt.validator_excludes_assistant_memory"
       ],
       "priority": "high",
-      "rank": 7,
+      "rank": 6,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -506,7 +438,7 @@
         "real_coordinator:prompt.proof_source_context_required"
       ],
       "priority": "high",
-      "rank": 8,
+      "rank": 7,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -563,7 +495,7 @@
         "real_coordinator:state.pruned_papers_excluded_from_context"
       ],
       "priority": "high",
-      "rank": 9,
+      "rank": 8,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -611,7 +543,7 @@
         "real_coordinator:proof_runtime.no_smt_when_disabled"
       ],
       "priority": "critical",
-      "rank": 10,
+      "rank": 9,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -671,7 +603,7 @@
         "real_coordinator:outputs.at_least_one_output_enabled"
       ],
       "priority": "critical",
-      "rank": 11,
+      "rank": 10,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -721,15 +653,18 @@
     },
     {
       "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [],
+      "existing_scenarios": [
+        "focused_assistant_retrieval_never_blocks_receiver"
+      ],
       "gap_score": 2,
       "missing_isolated_artifacts": [
         "model:assistant.non_blocking_retrieval"
       ],
       "priority": "medium",
-      "rank": 12,
+      "rank": 11,
       "required_adapters": [
-        "model"
+        "model",
+        "focused_production"
       ],
       "required_fields": [
         "assistant_memory",
@@ -746,6 +681,17 @@
           "result_statuses": [],
           "scenario_ids": [],
           "status": "uncovered"
+        },
+        {
+          "adapter": "focused_production",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "focused_assistant_retrieval_never_blocks_receiver"
+          ],
+          "status": "passed"
         }
       ],
       "supporting_invariants": [
@@ -755,15 +701,18 @@
     },
     {
       "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [],
+      "existing_scenarios": [
+        "focused_stagnant_pack_backs_off_without_shutdown"
+      ],
       "gap_score": 2,
       "missing_isolated_artifacts": [
         "model:assistant.stagnant_pack_backoff_not_shutdown"
       ],
       "priority": "medium",
-      "rank": 13,
+      "rank": 12,
       "required_adapters": [
-        "model"
+        "model",
+        "focused_production"
       ],
       "required_fields": [
         "assistant_memory",
@@ -779,6 +728,17 @@
           "result_statuses": [],
           "scenario_ids": [],
           "status": "uncovered"
+        },
+        {
+          "adapter": "focused_production",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "focused_stagnant_pack_backs_off_without_shutdown"
+          ],
+          "status": "passed"
         }
       ],
       "supporting_invariants": [
@@ -797,7 +757,7 @@
         "real_coordinator:proof_loop.continuous_explicit_ownership"
       ],
       "priority": "medium",
-      "rank": 14,
+      "rank": 13,
       "required_adapters": [
         "model",
         "real_route",
@@ -859,7 +819,7 @@
         "real_coordinator:proof_pruning.artifacts_and_future_memory_preserved"
       ],
       "priority": "medium",
-      "rank": 15,
+      "rank": 14,
       "required_adapters": [
         "model",
         "focused_production",
@@ -914,112 +874,6 @@
       "description": "The stable invariant is violated on one of its declared observation adapters.",
       "existing_scenarios": [
         "model_proof_pruning_continuous_contracts",
-        "real_prune_commit_rechecks_lifecycle_and_revision"
-      ],
-      "gap_score": 2,
-      "missing_isolated_artifacts": [
-        "real_coordinator:proof_pruning.commit_lifecycle_fenced"
-      ],
-      "priority": "medium",
-      "rank": 16,
-      "required_adapters": [
-        "model",
-        "real_coordinator"
-      ],
-      "required_fields": [
-        "proof_pruning",
-        "runtime_exclusivity",
-        "workflow_filesystem_state"
-      ],
-      "risk_id": "risk.invariant.proof_pruning.commit_lifecycle_fenced",
-      "support": [
-        {
-          "adapter": "model",
-          "missing_invariants": [],
-          "result_statuses": [
-            "passed"
-          ],
-          "scenario_ids": [
-            "model_proof_pruning_continuous_contracts"
-          ],
-          "status": "passed"
-        },
-        {
-          "adapter": "real_coordinator",
-          "missing_invariants": [
-            "proof_pruning.commit_lifecycle_fenced"
-          ],
-          "result_statuses": [
-            "blocked"
-          ],
-          "scenario_ids": [
-            "real_prune_commit_rechecks_lifecycle_and_revision"
-          ],
-          "status": "blocked"
-        }
-      ],
-      "supporting_invariants": [
-        "proof_pruning.commit_lifecycle_fenced"
-      ],
-      "title": "Product law is violated: proof_pruning.commit_lifecycle_fenced"
-    },
-    {
-      "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [
-        "model_proof_pruning_continuous_contracts",
-        "real_pruning_overflow_commit_interleaving_unobservable"
-      ],
-      "gap_score": 2,
-      "missing_isolated_artifacts": [
-        "real_coordinator:proof_pruning.context_overflow_truthful"
-      ],
-      "priority": "medium",
-      "rank": 17,
-      "required_adapters": [
-        "model",
-        "real_coordinator"
-      ],
-      "required_fields": [
-        "proof_pruning",
-        "websocket_api_contracts",
-        "proof_runtime_gating"
-      ],
-      "risk_id": "risk.invariant.proof_pruning.context_overflow_truthful",
-      "support": [
-        {
-          "adapter": "model",
-          "missing_invariants": [],
-          "result_statuses": [
-            "passed"
-          ],
-          "scenario_ids": [
-            "model_proof_pruning_continuous_contracts"
-          ],
-          "status": "passed"
-        },
-        {
-          "adapter": "real_coordinator",
-          "missing_invariants": [
-            "proof_pruning.context_overflow_truthful"
-          ],
-          "result_statuses": [
-            "blocked"
-          ],
-          "scenario_ids": [
-            "real_pruning_overflow_commit_interleaving_unobservable"
-          ],
-          "status": "blocked"
-        }
-      ],
-      "supporting_invariants": [
-        "proof_pruning.context_overflow_truthful"
-      ],
-      "title": "Product law is violated: proof_pruning.context_overflow_truthful"
-    },
-    {
-      "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [
-        "model_proof_pruning_continuous_contracts",
         "real_no_prune_is_valid_non_mutating_result"
       ],
       "gap_score": 2,
@@ -1027,7 +881,7 @@
         "real_coordinator:proof_pruning.no_prune_is_valid"
       ],
       "priority": "medium",
-      "rank": 18,
+      "rank": 15,
       "required_adapters": [
         "model",
         "focused_production",
@@ -1080,113 +934,6 @@
       "description": "The stable invariant is violated on one of its declared observation adapters.",
       "existing_scenarios": [
         "model_proof_pruning_continuous_contracts",
-        "real_pruning_is_occurrence_and_owning_run_scoped"
-      ],
-      "gap_score": 2,
-      "missing_isolated_artifacts": [
-        "real_coordinator:proof_pruning.occurrence_scope_isolated"
-      ],
-      "priority": "medium",
-      "rank": 19,
-      "required_adapters": [
-        "model",
-        "real_coordinator"
-      ],
-      "required_fields": [
-        "proof_pruning",
-        "proof_scope_isolation",
-        "assistant_memory"
-      ],
-      "risk_id": "risk.invariant.proof_pruning.occurrence_scope_isolated",
-      "support": [
-        {
-          "adapter": "model",
-          "missing_invariants": [],
-          "result_statuses": [
-            "passed"
-          ],
-          "scenario_ids": [
-            "model_proof_pruning_continuous_contracts"
-          ],
-          "status": "passed"
-        },
-        {
-          "adapter": "real_coordinator",
-          "missing_invariants": [
-            "proof_pruning.occurrence_scope_isolated"
-          ],
-          "result_statuses": [
-            "blocked"
-          ],
-          "scenario_ids": [
-            "real_pruning_is_occurrence_and_owning_run_scoped"
-          ],
-          "status": "blocked"
-        }
-      ],
-      "supporting_invariants": [
-        "proof_pruning.occurrence_scope_isolated"
-      ],
-      "title": "Product law is violated: proof_pruning.occurrence_scope_isolated"
-    },
-    {
-      "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [
-        "model_proof_pruning_continuous_contracts",
-        "real_owning_run_context_and_cached_assistant_exclude_pruned"
-      ],
-      "gap_score": 2,
-      "missing_isolated_artifacts": [
-        "real_coordinator:proof_pruning.owning_run_context_excludes_pruned"
-      ],
-      "priority": "medium",
-      "rank": 20,
-      "required_adapters": [
-        "model",
-        "real_coordinator"
-      ],
-      "required_fields": [
-        "proof_pruning",
-        "prompt_context",
-        "assistant_memory",
-        "proof_scope_isolation"
-      ],
-      "risk_id": "risk.invariant.proof_pruning.owning_run_context_excludes_pruned",
-      "support": [
-        {
-          "adapter": "model",
-          "missing_invariants": [],
-          "result_statuses": [
-            "passed"
-          ],
-          "scenario_ids": [
-            "model_proof_pruning_continuous_contracts"
-          ],
-          "status": "passed"
-        },
-        {
-          "adapter": "real_coordinator",
-          "missing_invariants": [
-            "proof_pruning.owning_run_context_excludes_pruned"
-          ],
-          "result_statuses": [
-            "blocked"
-          ],
-          "scenario_ids": [
-            "real_owning_run_context_and_cached_assistant_exclude_pruned"
-          ],
-          "status": "blocked"
-        }
-      ],
-      "supporting_invariants": [
-        "proof_pruning.owning_run_context_excludes_pruned"
-      ],
-      "title": "Product law is violated: proof_pruning.owning_run_context_excludes_pruned"
-    },
-    {
-      "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [
-        "model_proof_pruning_continuous_contracts",
         "real_pruning_review_pending_does_not_block_registration"
       ],
       "gap_score": 2,
@@ -1194,7 +941,7 @@
         "real_coordinator:proof_pruning.review_non_blocking"
       ],
       "priority": "medium",
-      "rank": 21,
+      "rank": 16,
       "required_adapters": [
         "model",
         "focused_production",
@@ -1247,121 +994,17 @@
     {
       "description": "The stable invariant is violated on one of its declared observation adapters.",
       "existing_scenarios": [
-        "model_proof_pruning_continuous_contracts",
-        "real_semantic_prune_persists_and_protects_retained_support"
+        "focused_output_truncation_is_failed_proof_attempt"
       ],
-      "gap_score": 2,
-      "missing_isolated_artifacts": [
-        "real_coordinator:proof_pruning.semantic_distinct_review_preserves_unique_routes"
-      ],
-      "priority": "medium",
-      "rank": 22,
-      "required_adapters": [
-        "model",
-        "real_coordinator"
-      ],
-      "required_fields": [
-        "proof_pruning",
-        "prompt_context",
-        "proof_scope_isolation",
-        "workflow_filesystem_state"
-      ],
-      "risk_id": "risk.invariant.proof_pruning.semantic_distinct_review_preserves_unique_routes",
-      "support": [
-        {
-          "adapter": "model",
-          "missing_invariants": [],
-          "result_statuses": [
-            "passed"
-          ],
-          "scenario_ids": [
-            "model_proof_pruning_continuous_contracts"
-          ],
-          "status": "passed"
-        },
-        {
-          "adapter": "real_coordinator",
-          "missing_invariants": [
-            "proof_pruning.semantic_distinct_review_preserves_unique_routes"
-          ],
-          "result_statuses": [
-            "blocked"
-          ],
-          "scenario_ids": [
-            "real_semantic_prune_persists_and_protects_retained_support"
-          ],
-          "status": "blocked"
-        }
-      ],
-      "supporting_invariants": [
-        "proof_pruning.semantic_distinct_review_preserves_unique_routes"
-      ],
-      "title": "Product law is violated: proof_pruning.semantic_distinct_review_preserves_unique_routes"
-    },
-    {
-      "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [
-        "model_proof_pruning_continuous_contracts",
-        "real_automatic_prune_requires_validator_acceptance"
-      ],
-      "gap_score": 2,
-      "missing_isolated_artifacts": [
-        "real_coordinator:proof_pruning.validator_gates_automatic_mutation"
-      ],
-      "priority": "medium",
-      "rank": 23,
-      "required_adapters": [
-        "model",
-        "real_coordinator"
-      ],
-      "required_fields": [
-        "proof_pruning",
-        "provider_pause_resume",
-        "workflow_filesystem_state"
-      ],
-      "risk_id": "risk.invariant.proof_pruning.validator_gates_automatic_mutation",
-      "support": [
-        {
-          "adapter": "model",
-          "missing_invariants": [],
-          "result_statuses": [
-            "passed"
-          ],
-          "scenario_ids": [
-            "model_proof_pruning_continuous_contracts"
-          ],
-          "status": "passed"
-        },
-        {
-          "adapter": "real_coordinator",
-          "missing_invariants": [
-            "proof_pruning.validator_gates_automatic_mutation"
-          ],
-          "result_statuses": [
-            "blocked"
-          ],
-          "scenario_ids": [
-            "real_automatic_prune_requires_validator_acceptance"
-          ],
-          "status": "blocked"
-        }
-      ],
-      "supporting_invariants": [
-        "proof_pruning.validator_gates_automatic_mutation"
-      ],
-      "title": "Product law is violated: proof_pruning.validator_gates_automatic_mutation"
-    },
-    {
-      "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [],
       "gap_score": 2,
       "missing_isolated_artifacts": [
         "model:proof_runtime.truncation_is_attempt_failure"
       ],
       "priority": "medium",
-      "rank": 24,
+      "rank": 17,
       "required_adapters": [
-        "model"
+        "model",
+        "focused_production"
       ],
       "required_fields": [
         "proof_runtime_gating",
@@ -1378,6 +1021,17 @@
           "result_statuses": [],
           "scenario_ids": [],
           "status": "uncovered"
+        },
+        {
+          "adapter": "focused_production",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "focused_output_truncation_is_failed_proof_attempt"
+          ],
+          "status": "passed"
         }
       ],
       "supporting_invariants": [
@@ -1396,7 +1050,7 @@
         "model:runtime.child_tasks_count_as_active"
       ],
       "priority": "medium",
-      "rank": 25,
+      "rank": 18,
       "required_adapters": [
         "model",
         "real_route"
@@ -1438,15 +1092,18 @@
     },
     {
       "description": "The stable invariant is violated on one of its declared observation adapters.",
-      "existing_scenarios": [],
+      "existing_scenarios": [
+        "focused_resume_does_not_replay_finished_paper_handoff"
+      ],
       "gap_score": 2,
       "missing_isolated_artifacts": [
         "model:state.completed_brainstorm_no_replay_handoff"
       ],
       "priority": "medium",
-      "rank": 26,
+      "rank": 19,
       "required_adapters": [
-        "model"
+        "model",
+        "focused_production"
       ],
       "required_fields": [
         "workflow_filesystem_state",
@@ -1463,6 +1120,17 @@
           "result_statuses": [],
           "scenario_ids": [],
           "status": "uncovered"
+        },
+        {
+          "adapter": "focused_production",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "focused_resume_does_not_replay_finished_paper_handoff"
+          ],
+          "status": "passed"
         }
       ],
       "supporting_invariants": [
@@ -1481,7 +1149,7 @@
         "model:state.runtime_roots_are_active_roots"
       ],
       "priority": "medium",
-      "rank": 27,
+      "rank": 20,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1527,7 +1195,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 28,
+      "rank": 21,
       "required_adapters": [
         "model"
       ],
@@ -1562,7 +1230,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 29,
+      "rank": 22,
       "required_adapters": [
         "model"
       ],
@@ -1599,7 +1267,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 30,
+      "rank": 23,
       "required_adapters": [
         "focused_production"
       ],
@@ -1642,7 +1310,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 31,
+      "rank": 24,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1696,7 +1364,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 32,
+      "rank": 25,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1747,7 +1415,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 33,
+      "rank": 26,
       "required_adapters": [
         "model"
       ],
@@ -1782,7 +1450,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 34,
+      "rank": 27,
       "required_adapters": [
         "model"
       ],
@@ -1819,7 +1487,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 35,
+      "rank": 28,
       "required_adapters": [
         "model"
       ],
@@ -1852,6 +1520,7 @@
     {
       "description": "The stable invariant is violated on one of its declared observation adapters.",
       "existing_scenarios": [
+        "focused_proof_verified_follows_registration",
         "generated_scoped_registered_proof_events_seed_29",
         "generated_scoped_registered_proof_events_seed_7",
         "model_websocket_proof_scope_events"
@@ -1859,9 +1528,10 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 36,
+      "rank": 29,
       "required_adapters": [
-        "model"
+        "model",
+        "focused_production"
       ],
       "required_fields": [
         "websocket_api_contracts",
@@ -1881,6 +1551,17 @@
             "model_websocket_proof_scope_events"
           ],
           "status": "passed"
+        },
+        {
+          "adapter": "focused_production",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "focused_proof_verified_follows_registration"
+          ],
+          "status": "passed"
         }
       ],
       "supporting_invariants": [
@@ -1893,14 +1574,16 @@
       "existing_scenarios": [
         "generated_output_and_proof_runtime_gating_seed_29",
         "generated_output_and_proof_runtime_gating_seed_7",
-        "model_proof_runtime_gating_allowed_outputs"
+        "model_proof_runtime_gating_allowed_outputs",
+        "real_papers_only_autonomous_run_does_no_proof_work"
       ],
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 37,
+      "rank": 30,
       "required_adapters": [
-        "model"
+        "model",
+        "real_coordinator"
       ],
       "required_fields": [
         "allowed_outputs",
@@ -1921,6 +1604,17 @@
             "model_proof_runtime_gating_allowed_outputs"
           ],
           "status": "passed"
+        },
+        {
+          "adapter": "real_coordinator",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "real_papers_only_autonomous_run_does_no_proof_work"
+          ],
+          "status": "passed"
         }
       ],
       "supporting_invariants": [
@@ -1931,15 +1625,17 @@
     {
       "description": "The stable invariant is violated on one of its declared observation adapters.",
       "existing_scenarios": [
+        "focused_user_prompt_direct_while_database_is_offloaded",
         "generated_rag_prompt_boundaries_seed_29",
         "generated_rag_prompt_boundaries_seed_7"
       ],
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 38,
+      "rank": 31,
       "required_adapters": [
-        "model"
+        "model",
+        "focused_production"
       ],
       "required_fields": [
         "prompt_context",
@@ -1959,6 +1655,17 @@
             "generated_rag_prompt_boundaries_seed_7"
           ],
           "status": "passed"
+        },
+        {
+          "adapter": "focused_production",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "focused_user_prompt_direct_while_database_is_offloaded"
+          ],
+          "status": "passed"
         }
       ],
       "supporting_invariants": [
@@ -1975,7 +1682,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 39,
+      "rank": 32,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -2018,6 +1725,302 @@
     {
       "description": "The stable invariant is violated on one of its declared observation adapters.",
       "existing_scenarios": [
+        "model_proof_pruning_continuous_contracts",
+        "real_prune_commit_rechecks_lifecycle_and_revision"
+      ],
+      "gap_score": 0,
+      "missing_isolated_artifacts": [],
+      "priority": "medium",
+      "rank": 33,
+      "required_adapters": [
+        "model",
+        "real_coordinator"
+      ],
+      "required_fields": [
+        "proof_pruning",
+        "runtime_exclusivity",
+        "workflow_filesystem_state"
+      ],
+      "risk_id": "risk.invariant.proof_pruning.commit_lifecycle_fenced",
+      "support": [
+        {
+          "adapter": "model",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "model_proof_pruning_continuous_contracts"
+          ],
+          "status": "passed"
+        },
+        {
+          "adapter": "real_coordinator",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "real_prune_commit_rechecks_lifecycle_and_revision"
+          ],
+          "status": "passed"
+        }
+      ],
+      "supporting_invariants": [
+        "proof_pruning.commit_lifecycle_fenced"
+      ],
+      "title": "Product law is violated: proof_pruning.commit_lifecycle_fenced"
+    },
+    {
+      "description": "The stable invariant is violated on one of its declared observation adapters.",
+      "existing_scenarios": [
+        "model_proof_pruning_continuous_contracts",
+        "real_pruning_overflow_commit_interleaving_unobservable"
+      ],
+      "gap_score": 0,
+      "missing_isolated_artifacts": [],
+      "priority": "medium",
+      "rank": 34,
+      "required_adapters": [
+        "model",
+        "real_coordinator"
+      ],
+      "required_fields": [
+        "proof_pruning",
+        "websocket_api_contracts",
+        "proof_runtime_gating"
+      ],
+      "risk_id": "risk.invariant.proof_pruning.context_overflow_truthful",
+      "support": [
+        {
+          "adapter": "model",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "model_proof_pruning_continuous_contracts"
+          ],
+          "status": "passed"
+        },
+        {
+          "adapter": "real_coordinator",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "real_pruning_overflow_commit_interleaving_unobservable"
+          ],
+          "status": "passed"
+        }
+      ],
+      "supporting_invariants": [
+        "proof_pruning.context_overflow_truthful"
+      ],
+      "title": "Product law is violated: proof_pruning.context_overflow_truthful"
+    },
+    {
+      "description": "The stable invariant is violated on one of its declared observation adapters.",
+      "existing_scenarios": [
+        "model_proof_pruning_continuous_contracts",
+        "real_pruning_is_occurrence_and_owning_run_scoped"
+      ],
+      "gap_score": 0,
+      "missing_isolated_artifacts": [],
+      "priority": "medium",
+      "rank": 35,
+      "required_adapters": [
+        "model",
+        "real_coordinator"
+      ],
+      "required_fields": [
+        "proof_pruning",
+        "proof_scope_isolation",
+        "assistant_memory"
+      ],
+      "risk_id": "risk.invariant.proof_pruning.occurrence_scope_isolated",
+      "support": [
+        {
+          "adapter": "model",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "model_proof_pruning_continuous_contracts"
+          ],
+          "status": "passed"
+        },
+        {
+          "adapter": "real_coordinator",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "real_pruning_is_occurrence_and_owning_run_scoped"
+          ],
+          "status": "passed"
+        }
+      ],
+      "supporting_invariants": [
+        "proof_pruning.occurrence_scope_isolated"
+      ],
+      "title": "Product law is violated: proof_pruning.occurrence_scope_isolated"
+    },
+    {
+      "description": "The stable invariant is violated on one of its declared observation adapters.",
+      "existing_scenarios": [
+        "model_proof_pruning_continuous_contracts",
+        "real_owning_run_context_and_cached_assistant_exclude_pruned"
+      ],
+      "gap_score": 0,
+      "missing_isolated_artifacts": [],
+      "priority": "medium",
+      "rank": 36,
+      "required_adapters": [
+        "model",
+        "real_coordinator"
+      ],
+      "required_fields": [
+        "proof_pruning",
+        "prompt_context",
+        "assistant_memory",
+        "proof_scope_isolation"
+      ],
+      "risk_id": "risk.invariant.proof_pruning.owning_run_context_excludes_pruned",
+      "support": [
+        {
+          "adapter": "model",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "model_proof_pruning_continuous_contracts"
+          ],
+          "status": "passed"
+        },
+        {
+          "adapter": "real_coordinator",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "real_owning_run_context_and_cached_assistant_exclude_pruned"
+          ],
+          "status": "passed"
+        }
+      ],
+      "supporting_invariants": [
+        "proof_pruning.owning_run_context_excludes_pruned"
+      ],
+      "title": "Product law is violated: proof_pruning.owning_run_context_excludes_pruned"
+    },
+    {
+      "description": "The stable invariant is violated on one of its declared observation adapters.",
+      "existing_scenarios": [
+        "model_proof_pruning_continuous_contracts",
+        "real_semantic_prune_persists_and_protects_retained_support"
+      ],
+      "gap_score": 0,
+      "missing_isolated_artifacts": [],
+      "priority": "medium",
+      "rank": 37,
+      "required_adapters": [
+        "model",
+        "real_coordinator"
+      ],
+      "required_fields": [
+        "proof_pruning",
+        "prompt_context",
+        "proof_scope_isolation",
+        "workflow_filesystem_state"
+      ],
+      "risk_id": "risk.invariant.proof_pruning.semantic_distinct_review_preserves_unique_routes",
+      "support": [
+        {
+          "adapter": "model",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "model_proof_pruning_continuous_contracts"
+          ],
+          "status": "passed"
+        },
+        {
+          "adapter": "real_coordinator",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "real_semantic_prune_persists_and_protects_retained_support"
+          ],
+          "status": "passed"
+        }
+      ],
+      "supporting_invariants": [
+        "proof_pruning.semantic_distinct_review_preserves_unique_routes"
+      ],
+      "title": "Product law is violated: proof_pruning.semantic_distinct_review_preserves_unique_routes"
+    },
+    {
+      "description": "The stable invariant is violated on one of its declared observation adapters.",
+      "existing_scenarios": [
+        "model_proof_pruning_continuous_contracts",
+        "real_automatic_prune_requires_validator_acceptance"
+      ],
+      "gap_score": 0,
+      "missing_isolated_artifacts": [],
+      "priority": "medium",
+      "rank": 38,
+      "required_adapters": [
+        "model",
+        "real_coordinator"
+      ],
+      "required_fields": [
+        "proof_pruning",
+        "provider_pause_resume",
+        "workflow_filesystem_state"
+      ],
+      "risk_id": "risk.invariant.proof_pruning.validator_gates_automatic_mutation",
+      "support": [
+        {
+          "adapter": "model",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "model_proof_pruning_continuous_contracts"
+          ],
+          "status": "passed"
+        },
+        {
+          "adapter": "real_coordinator",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "real_automatic_prune_requires_validator_acceptance"
+          ],
+          "status": "passed"
+        }
+      ],
+      "supporting_invariants": [
+        "proof_pruning.validator_gates_automatic_mutation"
+      ],
+      "title": "Product law is violated: proof_pruning.validator_gates_automatic_mutation"
+    },
+    {
+      "description": "The stable invariant is violated on one of its declared observation adapters.",
+      "existing_scenarios": [
         "browser_autonomous_start_stop_preserves_single_ui_owner",
         "browser_mode_switching_preserves_in_memory_default_and_developer_gate",
         "cli_template_chain_exclusive_start_and_hosted_boundary",
@@ -2040,7 +2043,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 40,
+      "rank": 39,
       "required_adapters": [
         "model",
         "real_route",
@@ -2116,7 +2119,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 41,
+      "rank": 40,
       "required_adapters": [
         "model"
       ],
@@ -2173,7 +2176,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 42,
+      "rank": 41,
       "required_adapters": [
         "model",
         "focused_production"
@@ -2244,7 +2247,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 43,
+      "rank": 42,
       "required_adapters": [
         "model"
       ],
@@ -2279,7 +2282,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 44,
+      "rank": 43,
       "required_adapters": [
         "model"
       ],
@@ -2314,7 +2317,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 45,
+      "rank": 44,
       "required_adapters": [
         "model"
       ],
@@ -2357,7 +2360,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 46,
+      "rank": 45,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -2415,7 +2418,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 47,
+      "rank": 46,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -2454,6 +2457,69 @@
         "live_activity.provider_error_sources_route_attributed"
       ],
       "title": "Provider-error activity source publishes without route identity"
+    },
+    {
+      "description": "Credit pause, stop, or reset loses or corrupts the durable proof cursor.",
+      "existing_scenarios": [
+        "generated_allowed_outputs_provider_pause_resume_seed_29",
+        "generated_allowed_outputs_provider_pause_resume_seed_7",
+        "generated_leanoj_durable_lifecycle_seed_29",
+        "generated_leanoj_durable_lifecycle_seed_7",
+        "model_allowed_outputs_provider_pause_stop_resume",
+        "real_autonomous_provider_credit_pause_preserves_checkpoint_and_resumes",
+        "real_autonomous_provider_pause_stop_restart_preserves_checkpoint",
+        "real_leanoj_provider_reset_wakes_paused_work_in_saved_phase"
+      ],
+      "gap_score": 0,
+      "missing_isolated_artifacts": [],
+      "priority": "critical",
+      "rank": 47,
+      "required_adapters": [
+        "model",
+        "real_coordinator"
+      ],
+      "required_fields": [
+        "provider_pause_resume",
+        "workflow_filesystem_state",
+        "proof_runtime_gating"
+      ],
+      "risk_id": "risk.provider_pause_loses_checkpoint",
+      "support": [
+        {
+          "adapter": "model",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "generated_allowed_outputs_provider_pause_resume_seed_29",
+            "generated_allowed_outputs_provider_pause_resume_seed_7",
+            "generated_leanoj_durable_lifecycle_seed_29",
+            "generated_leanoj_durable_lifecycle_seed_7",
+            "model_allowed_outputs_provider_pause_stop_resume"
+          ],
+          "status": "passed"
+        },
+        {
+          "adapter": "real_coordinator",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "real_autonomous_provider_credit_pause_preserves_checkpoint_and_resumes",
+            "real_autonomous_provider_pause_stop_restart_preserves_checkpoint",
+            "real_leanoj_provider_reset_wakes_paused_work_in_saved_phase"
+          ],
+          "status": "passed"
+        }
+      ],
+      "supporting_invariants": [
+        "provider.pause_preserves_checkpoint",
+        "provider.stop_resume_preserves_pause",
+        "provider.reset_wakes_without_corrupting_checkpoint"
+      ],
+      "title": "Provider pause loses resumable work"
     },
     {
       "description": "An unconfigured role reaches a provider or provider-wide cooldown is scoped incorrectly.",

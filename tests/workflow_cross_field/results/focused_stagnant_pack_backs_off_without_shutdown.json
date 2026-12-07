@@ -1,0 +1,38 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "assistant.stagnant_pack_backoff_not_shutdown"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_stagnant_cooldown_reaches_max_stage_without_shutdown"
+  ],
+  "faked_dependencies": [
+    "Assistant selection results"
+  ],
+  "fields": [
+    "assistant_memory",
+    "provider_pause_resume"
+  ],
+  "invariants": [
+    "assistant.stagnant_pack_backoff_not_shutdown"
+  ],
+  "observed_transition": "repeated same-pack retrieval climbs to the last backoff stage and never sets the zero-useful shutdown",
+  "real_components": [
+    "backend/shared/proof_search/assistant_coordinator.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_stagnant_pack_backs_off_without_shutdown",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:ee9516895278a5b1e5baec955d940533f8ca404b24e1ebc5a47340e25d131f95",
+  "test_file": "tests/unit/test_assistant_proof_memory_cooldown.py",
+  "test_selectors": [
+    "tests/unit/test_assistant_proof_memory_cooldown.py::AssistantCooldownStateMachineTests::test_stagnant_cooldown_reaches_max_stage_without_shutdown"
+  ]
+}

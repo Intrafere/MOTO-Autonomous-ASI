@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import TextFileUploader from '../TextFileUploader';
 import { normalizeOpenRouterReasoningEffort } from '../../utils/openRouterSelection';
+import { normalizeRoleTemperature } from '../../utils/roleTemperature';
 import '../autonomous/AutonomousResearch.css';
 import '../settings-common.css';
 
@@ -119,7 +120,8 @@ export default function AggregatorInterface({
         lm_studio_fallback_id: lmStudioEnabled ? (s.lmStudioFallbackId || null) : null,
         context_window: s.contextWindow,
         max_output_tokens: s.maxOutputTokens,
-        supercharge_enabled: Boolean(s.superchargeEnabled)
+        supercharge_enabled: Boolean(s.superchargeEnabled),
+        temperature: normalizeRoleTemperature(s.temperature),
       }));
 
       const assistantMemoryEnabled = connectivityStatus?.skills?.agent_conversation_memory?.enabled !== false;
@@ -136,6 +138,7 @@ export default function AggregatorInterface({
         validator_context_size: config.validatorContextSize,
         validator_max_output_tokens: config.validatorMaxOutput,
         validator_supercharge_enabled: Boolean(config.validatorSuperchargeEnabled),
+        validator_temperature: normalizeRoleTemperature(config.validatorTemperature),
         assistant_provider: assistantMemoryEnabled
           ? (lmStudioEnabled ? (config.assistantProvider || config.validatorProvider || 'lm_studio') : 'openrouter')
           : (lmStudioEnabled ? (config.validatorProvider || 'lm_studio') : 'openrouter'),
@@ -152,6 +155,9 @@ export default function AggregatorInterface({
         assistant_context_size: assistantMemoryEnabled ? (config.assistantContextSize || config.validatorContextSize) : 0,
         assistant_max_output_tokens: assistantMemoryEnabled ? (config.assistantMaxOutput || config.validatorMaxOutput) : 0,
         assistant_supercharge_enabled: assistantMemoryEnabled && Boolean(config.assistantSuperchargeEnabled),
+        assistant_temperature: assistantMemoryEnabled
+          ? normalizeRoleTemperature(config.assistantTemperature)
+          : null,
         uploaded_files: config.uploadedFiles,
       });
       setIsRunning(true);

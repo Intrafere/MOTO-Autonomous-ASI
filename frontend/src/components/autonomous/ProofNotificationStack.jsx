@@ -58,29 +58,28 @@ function getTierStyle(tier) {
   return TIER_STYLES[tier] || TIER_STYLES.mathematical_discovery;
 }
 
-export default function ProofNotificationStack({ notifications, onDismiss, onClickNotification, panelCollapsed }) {
+export default function ProofNotificationStack({ notifications, onDismiss, onClickNotification }) {
   if (!notifications || notifications.length === 0) {
     return null;
   }
 
+  // Rendered inside the app's bottom-right notification lane, which owns the
+  // fixed position; this list scrolls when it would not fit above any
+  // critique notifications below it.
   return (
     <div
       style={{
-        position: 'fixed',
-        bottom: scalePx(116),
-        right: panelCollapsed ? '20px' : '340px',
-        zIndex: 999998,
+        flex: '0 1 auto',
+        minHeight: 0,
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'flex-end',
         gap: scalePx(8),
-        maxHeight: `calc(100vh - ${scalePx(132)})`,
         overflowY: 'auto',
         overflowX: 'visible',
         padding: scalePx(4),
         overscrollBehavior: 'contain',
         pointerEvents: 'auto',
-        transition: 'right 0.15s ease',
       }}
       aria-label="Proof discovery notifications"
       tabIndex={0}

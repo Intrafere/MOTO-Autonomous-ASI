@@ -32,6 +32,8 @@ class CloudProviderMetadata:
     # Literal reasoning effort "max" is accepted for this provider's roles.
     allows_max_effort: bool = False
     desktop_only: bool = True
+    # Why this provider never receives a role temperature, or None when it accepts one.
+    temperature_unsupported_reason: Optional[str] = None
     # Extra lowercase markers that identify this provider in error text, beyond
     # the label itself (for example the short label or the vendor name).
     error_markers: Tuple[str, ...] = ()
@@ -57,6 +59,7 @@ CLOUD_PROVIDERS: Tuple[CloudProviderMetadata, ...] = (
         api_slug="openai-codex",
         allows_max_effort=True,
         error_markers=("codex",),
+        temperature_unsupported_reason="The Codex backend rejects a temperature setting, so Codex always uses its own default.",
     ),
     CloudProviderMetadata(
         provider_id="xai_grok_oauth",
@@ -84,6 +87,7 @@ CLOUD_PROVIDERS: Tuple[CloudProviderMetadata, ...] = (
         capability_flag="kimi_code_available",
         api_slug="kimi-code",
         allows_max_effort=True,
+        temperature_unsupported_reason="Kimi fixes the temperature for each model and rejects other values.",
     ),
     CloudProviderMetadata(
         provider_id="claude_api",
@@ -94,6 +98,7 @@ CLOUD_PROVIDERS: Tuple[CloudProviderMetadata, ...] = (
         api_slug="claude-api",
         allows_max_effort=True,
         error_markers=("anthropic",),
+        temperature_unsupported_reason="MOTO runs Claude with thinking on, and Claude only allows its default temperature with thinking.",
     ),
     CloudProviderMetadata(
         provider_id="amazon_bedrock",
@@ -130,6 +135,27 @@ MAX_EFFORT_PROVIDER_IDS = frozenset(
 )
 
 _BY_ID = {provider.provider_id: provider for provider in CLOUD_PROVIDERS}
+
+BEDROCK_CLAUDE_TEMPERATURE_REASON = (
+    "MOTO runs Claude with thinking on, and Claude only allows its default temperature with thinking."
+)
+
+
+def temperature_unsupported_reason(provider_id: str, model_id: str = "") -> Optional[str]:
+    """Return why a role on this route never sends a temperature, or None when it may.
+
+    OpenRouter support depends on each model's published parameters and is decided
+    by the OpenRouter client, so it is not covered here.
+    """
+    provider = get_cloud_provider(provider_id)
+    if provider is None:
+        return None
+    if provider.temperature_unsupported_reason:
+        return provider.temperature_unsupported_reason
+    model = str(model_id or "").lower()
+    if provider.provider_id == "amazon_bedrock" and ("anthropic" in model or "claude" in model):
+        return BEDROCK_CLAUDE_TEMPERATURE_REASON
+    return None
 
 
 def get_cloud_provider(provider_id: str) -> Optional[CloudProviderMetadata]:

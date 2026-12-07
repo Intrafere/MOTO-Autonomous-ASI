@@ -1,0 +1,44 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "proof_framing.allowed_outputs_gate"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_proof_framing_gate_is_not_called_when_proof_output_is_disabled",
+    "test_disabled_proof_output_blocks_persisted_framing_injection",
+    "test_fresh_start_awaits_proof_framing_gate_once_before_research"
+  ],
+  "faked_dependencies": [
+    "model call",
+    "research phases"
+  ],
+  "fields": [
+    "proof_framing",
+    "allowed_outputs",
+    "proof_runtime_gating"
+  ],
+  "invariants": [
+    "proof_framing.allowed_outputs_gate"
+  ],
+  "observed_transition": "a fresh start awaits the framing gate once before research; with proofs disabled the gate makes no model call and stale framing is neither kept nor injected",
+  "real_components": [
+    "backend/autonomous/core/autonomous_coordinator.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_proof_framing_gate_follows_allowed_outputs",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:2b13ee9a257a15a3a4431bdfa302065b16922b1799777441847e598562fe64f5",
+  "test_file": "tests/integration/test_allowed_outputs.py",
+  "test_selectors": [
+    "tests/integration/test_allowed_outputs.py::AutonomousProofFramingAllowedOutputTests::test_proof_framing_gate_is_not_called_when_proof_output_is_disabled",
+    "tests/integration/test_allowed_outputs.py::AutonomousProofFramingAllowedOutputTests::test_disabled_proof_output_blocks_persisted_framing_injection",
+    "tests/unit/test_autonomous_proof_rounds.py::AutonomousProofFramingBoundaryTests::test_fresh_start_awaits_proof_framing_gate_once_before_research"
+  ]
+}

@@ -18,6 +18,7 @@ def driver(**kwargs):
                             scope="autonomous", identity={"run_id": "r"}, batch_size=1, **kwargs)
 
 
+@pytest.mark.asserts_law("proof_competition.secondary_after_primary_exhaustion")
 @pytest.mark.asyncio
 async def test_order_isolation_and_cached_success():
     candidate = ProofCandidate(theorem_id="a", statement="A")
@@ -185,3 +186,23 @@ def test_scope_gate():
     competition = ProofCompetition(config={"enabled": True, "secondaries": [{"model_id": "s"}]},
                                    scope="manual", identity={}, batch_size=1)
     assert not competition.enabled
+
+
+@pytest.mark.asyncio
+async def test_observer_receives_saved_usage_and_proof_context():
+    events = []
+    async def observe(event):
+        events.append(event)
+    competition = driver(observer=observe)
+    candidate = ProofCandidate(theorem_id="a", statement="A")
+    usage = {"model_calls": 5, "input_tokens": 900, "output_tokens": 120}
+    async def execute(index, route, state, save):
+        # Before the executor saves a total, usage is unknown rather than zero.
+        assert events[-1]["usage"] is None
+        await save({"context_revision": "12"})
+        await save({"status": "running", "attempt_started": True, "usage": usage})
+        return outcome(candidate, True)
+    await competition.run_candidate(candidate, execute=execute,
+        classify=lambda value, index: "success", restore=lambda record: None)
+    assert events[-1]["status"] == "success"
+    assert (events[-1]["usage"], events[-1]["context_revision"]) == (usage, "12")

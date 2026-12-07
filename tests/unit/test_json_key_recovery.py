@@ -55,6 +55,7 @@ def _rename(item, old, new, value=None):
     }
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 @pytest.mark.parametrize(
     ("wrong", "right"),
     [
@@ -150,6 +151,7 @@ def test_unknown_key_outside_the_missing_slot_is_refused():
     assert recover_key_labels(moved, THEOREM)[1] == []
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 def test_swapped_anchor_values_are_never_relabeled():
     edit = ObjectSchema(
         name="test_edit",
@@ -190,6 +192,7 @@ def test_protected_source_key_is_refused():
     assert recover_key_labels(item, THEOREM)[1] == []
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 @pytest.mark.parametrize(
     "name",
     ["theorem_id", "proposal_kind", "retry_open_target_id", "decision", "operation", "old_string", "new_string"],

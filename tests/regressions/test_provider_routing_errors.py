@@ -966,6 +966,7 @@ class APIClientManagerRouteContextTests(unittest.IsolatedAsyncioTestCase):
 
         unrecoverable_notification.assert_awaited_once()
 
+    @pytest.mark.asserts_law("provider.exact_role_and_cooldown_scope")
     async def test_unconfigured_public_role_fails_before_routing_in_both_modes(self):
         previous_generic_mode = system_config.generic_mode
         previous_next_count = boost_manager.boost_next_count
@@ -1257,7 +1258,7 @@ class APIClientManagerRouteContextTests(unittest.IsolatedAsyncioTestCase):
                     configured_model="original/free",
                     configured_provider="openrouter",
                     messages=[{"role": "user", "content": "hello"}],
-                    temperature=0.0,
+                    role_temperature=None,
                     max_tokens=10,
                     response_format=None,
                 )
@@ -1288,7 +1289,7 @@ class APIClientManagerRouteContextTests(unittest.IsolatedAsyncioTestCase):
                     configured_model="original/free",
                     configured_provider="openrouter",
                     messages=[{"role": "user", "content": "hello"}],
-                    temperature=0.0,
+                    role_temperature=None,
                     max_tokens=10,
                     response_format=None,
                 )

@@ -336,7 +336,6 @@ class ReferenceSelectorAgent:
                 model=self.model_id,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self.max_output_tokens,
-                temperature=0.0  # Deterministic generation - evolving context provides diversity
             )
             
             try:
@@ -548,7 +547,6 @@ class ReferenceSelectorAgent:
                 model=self.model_id,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self.max_output_tokens,
-                temperature=0.0  # Deterministic validation - evolving context provides diversity
             )
             
             try:

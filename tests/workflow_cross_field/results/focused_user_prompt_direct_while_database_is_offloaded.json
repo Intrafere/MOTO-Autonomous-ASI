@@ -1,0 +1,42 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "prompt.user_prompt_direct_injected"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "prompt_verbatim_before_retrieved_evidence",
+    "oversized_prompt_stops_call"
+  ],
+  "faked_dependencies": [
+    "RAG index",
+    "submitter model reply"
+  ],
+  "fields": [
+    "prompt_context",
+    "assistant_memory",
+    "proof_runtime_gating"
+  ],
+  "invariants": [
+    "prompt.user_prompt_direct_injected"
+  ],
+  "observed_transition": "the submitter prompt carries the whole user prompt ahead of retrieved evidence while the accepted-submission database is offloaded, and a prompt too large to inject stops the call before any model or retrieval request",
+  "real_components": [
+    "backend/aggregator/agents/submitter.py",
+    "backend/aggregator/core/context_allocator.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_user_prompt_direct_while_database_is_offloaded",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:0e7e44571b8fc5de8f3d23ac62b34206d37ea748eae5134f20bc98cdc0982885",
+  "test_file": "tests/workflow_real_adapters/test_output_prompt_event_laws.py",
+  "test_selectors": [
+    "tests/workflow_real_adapters/test_output_prompt_event_laws.py::test_user_prompt_is_direct_injected_whole_even_when_other_context_is_offloaded"
+  ]
+}

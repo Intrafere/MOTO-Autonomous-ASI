@@ -2,6 +2,7 @@ import {
   DEFAULT_OPENROUTER_REASONING_EFFORT,
   normalizeOpenRouterReasoningEffort,
 } from '../../utils/openRouterSelection';
+import { normalizeRoleTemperature } from '../../utils/roleTemperature';
 
 // Translator role helpers for the Auto Top-p Translate modal. The backend
 // settings contract is snake_case (`model_id`, `context_window`, ...); the
@@ -46,6 +47,7 @@ export function createEmptyTranslatorRole({ lmStudioEnabled = true } = {}) {
     lmStudioFallbackId: null,
     contextWindow: '',
     maxOutputTokens: '',
+    temperature: null,
   };
 }
 
@@ -83,6 +85,7 @@ export function roleFromSettings(role, options = {}) {
     lmStudioFallbackId: optionalString(role.lm_studio_fallback_id),
     contextWindow: positiveIntegerOrBlank(role.context_window),
     maxOutputTokens: positiveIntegerOrBlank(role.max_output_tokens),
+    temperature: normalizeRoleTemperature(role.temperature),
   }, options);
 }
 
@@ -98,6 +101,7 @@ export function roleToSettings(role, options = {}) {
     lm_studio_fallback_id: provider === 'lm_studio' ? null : optionalString(normalized.lmStudioFallbackId),
     context_window: positiveIntegerOrBlank(normalized.contextWindow) || 0,
     max_output_tokens: positiveIntegerOrBlank(normalized.maxOutputTokens) || 0,
+    temperature: normalizeRoleTemperature(normalized.temperature),
   };
 }
 
@@ -114,6 +118,7 @@ export function sanitizeRolePayload(role) {
     lm_studio_fallback_id: role.lm_studio_fallback_id ?? null,
     context_window: role.context_window,
     max_output_tokens: role.max_output_tokens,
+    temperature: normalizeRoleTemperature(role.temperature),
   };
 }
 
@@ -176,6 +181,7 @@ export function rolesFromAutonomousSettings(stored, options = {}) {
     lm_studio_fallback_id: submitterOne?.lmStudioFallbackId,
     context_window: submitterOne?.contextWindow,
     max_output_tokens: submitterOne?.maxOutputTokens,
+    temperature: submitterOne?.temperature,
   }, options);
   const local = stored?.localConfig || {};
   const validator = roleFromSettings({
@@ -186,6 +192,7 @@ export function rolesFromAutonomousSettings(stored, options = {}) {
     lm_studio_fallback_id: local.validator_lm_studio_fallback,
     context_window: local.validator_context_window,
     max_output_tokens: local.validator_max_tokens,
+    temperature: local.validator_temperature,
   }, options);
   if (!translator.modelId && !validator.modelId) {
     return null;

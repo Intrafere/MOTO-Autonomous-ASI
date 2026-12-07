@@ -16,6 +16,7 @@ from backend.shared.api_client_manager import api_client_manager
 from backend.shared.config import rag_config
 from backend.shared.json_parser import parse_json, sanitize_model_output_for_retry_context
 from backend.shared.model_output_contract import (
+    MODEL_OUTPUT_CONTRACT_FAILED_EVENT,
     ModelOutputContractError,
     OutputRepair,
     report_model_output_normalizations,
@@ -27,7 +28,6 @@ from backend.shared.utils import count_tokens
 
 logger = logging.getLogger(__name__)
 
-MODEL_OUTPUT_CONTRACT_FAILED_EVENT = "model_output_contract_failed"
 
 T = TypeVar("T")
 
@@ -280,7 +280,6 @@ async def parse_with_contract_retry(
                 max_input_tokens=max_input_tokens,
             ),
             max_tokens=max_output_tokens,
-            temperature=0.0,
         )
         try:
             value, repairs = parse_contract_reply(response_text(response), parser, role=role_id)

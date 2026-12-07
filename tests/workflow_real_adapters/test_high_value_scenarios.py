@@ -15,6 +15,7 @@ from tests.workflow_real_adapters.coverage_records import (
 )
 
 
+@pytest.mark.asserts_law("proof_runtime.no_lean_when_disabled")
 @pytest.mark.asyncio
 async def test_disabled_proof_runtime_skips_autonomous_checkpoint(monkeypatch):
     coordinator = AutonomousCoordinator()
@@ -34,6 +35,7 @@ async def test_disabled_proof_runtime_skips_autonomous_checkpoint(monkeypatch):
     stage.run.assert_not_awaited()
 
 
+@pytest.mark.asserts_law("proof_runtime.hosted_proof_settings_unavailable")
 @pytest.mark.asyncio
 async def test_hosted_proof_settings_returns_desktop_unavailable(monkeypatch):
     monkeypatch.setattr(system_config, "generic_mode", True)

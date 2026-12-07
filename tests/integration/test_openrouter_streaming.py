@@ -11,6 +11,7 @@ from unittest import IsolatedAsyncioTestCase, mock
 
 import httpx
 
+from backend.shared import openrouter_client as openrouter_client_module
 from backend.shared.model_error_utils import (
     is_non_retryable_model_error,
     is_transient_model_call_error,
@@ -169,6 +170,22 @@ class OpenRouterStreamingHarness(IsolatedAsyncioTestCase):
 
 
 class StreamedSuccessTests(OpenRouterStreamingHarness):
+    async def test_set_temperature_is_sent(self) -> None:
+        self.serve(stream_response(*answer_chunks()))
+
+        await self.complete(temperature=0.7)
+
+        self.assertEqual(self.payload()["temperature"], 0.7)
+
+    async def test_temperature_is_left_out_for_a_model_that_does_not_accept_it(self) -> None:
+        self.serve(stream_response(*answer_chunks()))
+        metadata = {PAID_MODEL: (False, None)}
+
+        with mock.patch.dict(openrouter_client_module._SAMPLING_METADATA, metadata):
+            await self.complete(temperature=0.7)
+
+        self.assertNotIn("temperature", self.payload())
+
     async def test_request_asks_for_a_stream(self) -> None:
         self.serve(stream_response(*answer_chunks()))
 
@@ -185,7 +202,7 @@ class StreamedSuccessTests(OpenRouterStreamingHarness):
         self.assertEqual(body["model"], PAID_MODEL)
         self.assertEqual(body["messages"], MESSAGES)
         self.assertEqual(body["max_tokens"], 64)
-        self.assertEqual(body["temperature"], 0.0)
+        self.assertNotIn("temperature", body)
         self.assertEqual(body["provider"], {"ignore": list(OpenRouterClient.AUTO_IGNORED_PROVIDERS)})
 
     async def test_streamed_answer_returns_the_non_streaming_shape(self) -> None:

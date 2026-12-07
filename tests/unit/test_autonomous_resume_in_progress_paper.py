@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock
 
+import pytest
+
 from backend.autonomous.core.autonomous_coordinator import AutonomousCoordinator
 
 coordinator_module = importlib.import_module("backend.autonomous.core.autonomous_coordinator")
@@ -193,6 +195,7 @@ class Tier2ResumeTests(_ResumeTestCase):
         coordinator._compile_paper.assert_not_awaited()
         coordinator._reference_selection_workflow.assert_awaited_once()
 
+    @pytest.mark.asserts_law("state.completed_brainstorm_no_replay_handoff")
     async def test_paper_already_generated_by_topic_is_dropped(self):
         self._install(self.tmp_path, papers_generated=["paper_001"], paper_text="II. Body\nx")
         coordinator = self._coordinator(_workflow_state())

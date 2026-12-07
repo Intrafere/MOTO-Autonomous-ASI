@@ -89,15 +89,9 @@ _RUNTIME_STATE_REPEAT_IDS = {
 }
 
 _BLOCKED_IDS = {
-    "real_automatic_prune_requires_validator_acceptance",
+    "real_frontend_event_scope_and_phase_not_universal",
     "real_parent_action_fencing_unavailable_without_production_seam",
-    "real_provider_stop_reset_checkpoint_unavailable_without_wait_seam",
     "real_leanoj_full_final_loop_not_safely_bounded",
-    "real_pruning_overflow_commit_interleaving_unobservable",
-    "real_owning_run_context_and_cached_assistant_exclude_pruned",
-    "real_prune_commit_rechecks_lifecycle_and_revision",
-    "real_pruning_is_occurrence_and_owning_run_scoped",
-    "real_semantic_prune_persists_and_protects_retained_support",
     "real_live_openrouter_upstream_host_reported",
 }
 

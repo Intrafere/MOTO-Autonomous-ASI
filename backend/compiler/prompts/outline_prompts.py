@@ -130,7 +130,7 @@ SOURCE USAGE PRINCIPLE:
 
 DIRECT-ANSWER-FIRST PRINCIPLE:
 - Organize the paper around the strongest rigorous direct answer the paper can justify
-- Prefer sections that directly solve, partially solve, refute, or sharply constrain the user's question over broad background accumulation
+- Prefer sections that directly solve or partially solve the user's question first, then sections that refute or sharply constrain it, over broad background accumulation
 - Include background and preliminaries only to the extent needed to support the direct answer cleanly and rigorously
 - Do not require theorem/proof structure for an objective that is better served by another rigorous, independently checkable solution form
 

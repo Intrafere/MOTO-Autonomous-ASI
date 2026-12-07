@@ -212,6 +212,20 @@ def test_activity_identity_distinguishes_proof_subjects_and_attempts():
     assert first["activity_id"] != second_theorem["activity_id"]
 
 
+def test_activity_identity_distinguishes_proof_models_on_one_attempt_number():
+    """A secondary proof model restarts at attempt 1 on the theorem the primary failed."""
+    base = {"run_id": "proof-run-1", "source_id": "topic-1", "theorem_id": "thm-a", "attempt": 1}
+    plain = normalize_activity_payload("proof_attempt_started", base)
+    primary = normalize_activity_payload("proof_attempt_started", {**base, "competitor_index": 0})
+    secondary = normalize_activity_payload("proof_attempt_started", {**base, "competitor_index": 1})
+    other_secondary = normalize_activity_payload("proof_attempt_started", {**base, "competitor_index": 2})
+
+    # The primary keeps the identity it had before competition fields existed.
+    assert primary["activity_id"] == plain["activity_id"]
+    assert len({primary["activity_id"], secondary["activity_id"], other_secondary["activity_id"]}) == 3
+    assert secondary["competitor_index"] == 1
+
+
 def test_activity_workflow_prefers_workflow_mode_over_compiler_mode():
     normalized = normalize_activity_payload(
         "provider_retry_cooldown",

@@ -17,7 +17,6 @@ describe('ProofNotificationStack', () => {
         }]}
         onDismiss={vi.fn()}
         onClickNotification={vi.fn()}
-        panelCollapsed
       />
     );
 
@@ -42,7 +41,6 @@ describe('ProofNotificationStack', () => {
         }]}
         onDismiss={onDismiss}
         onClickNotification={onClickNotification}
-        panelCollapsed={false}
       />
     );
 

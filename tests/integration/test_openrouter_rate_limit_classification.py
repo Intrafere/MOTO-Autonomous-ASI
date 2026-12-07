@@ -12,6 +12,8 @@ import time
 from typing import Any, Dict, List
 from unittest import IsolatedAsyncioTestCase, mock
 
+import pytest
+
 import backend.shared.api_client_manager as api_manager_module
 import backend.shared.free_model_manager as free_model_manager_module
 from backend.api.routes import openrouter as openrouter_route
@@ -279,6 +281,7 @@ class OpenRouterRateLimitClassificationTests(IsolatedAsyncioTestCase):
 
     # --- 4. the daily free-tier limit is one provider-wide timed cooldown ----------
 
+    @pytest.mark.asserts_law("provider.exact_role_and_cooldown_scope")
     async def test_daily_free_limit_enters_provider_cooldown_without_rotation(self) -> None:
         self._configure_role()
         self.free_models.looping_enabled = True

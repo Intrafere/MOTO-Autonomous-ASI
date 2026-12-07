@@ -35,7 +35,8 @@ Aggressively pursue the strongest credible and genuinely novel solution to the u
 
 DIRECT-SOLUTION PREFERENCE:
 - First prefer avenues that aggressively attack the user's WHOLE question as stated
-- If the true answer is that the user's question is impossible or has no valid solution as stated, that counts as directly answering the whole question
+- While a direct solution is still possible, even if it is uncertain whether one exists, attack the direct solution first
+- Impossibility, counterexample, or no-valid-solution avenues are secondary: choose them only when no possible direct solution remains; in that case, showing that the user's question is impossible or has no valid solution as stated counts as answering the whole question
 - If a whole-question attack is absolutely not possible in one superintelligence brainstorm, choose the next best necessary piece, or another genuinely novel incremental or indirect route, whose resolution would plausibly advance the original question
 - Use broader exploratory or background-heavy avenues only when they open a genuinely novel route toward that whole question
 - Do not choose an avenue merely because it is easier, practical, survey-like, or interesting if a more direct rigorous route to the user's full prompt exists

@@ -660,7 +660,8 @@ def _safe_path_label(path_value: str) -> str:
         return "[configured]"
 
 
-async def _get_export_proof_or_404(proof_id: str, scoped_proof_database: ProofDatabase = proof_database):
+async def _get_proof_or_404(proof_id: str, scoped_proof_database: ProofDatabase = proof_database):
+    """Load one proof; an unknown or path-unsafe proof ID is a 404, never a 500."""
     try:
         proof = await scoped_proof_database.get_proof(proof_id)
     except ValueError:
@@ -759,6 +760,7 @@ def _build_model_config(role: ProofRoleConfigSnapshot) -> ModelConfig:
         context_window=role.context_window,
         max_output_tokens=role.max_output_tokens,
         supercharge_enabled=role.supercharge_enabled,
+        temperature=role.temperature,
     )
 
 
@@ -819,6 +821,7 @@ def _role_config_from_model_config(config: Optional[ModelConfig]) -> ProofRoleCo
         context_window=config.context_window,
         max_output_tokens=config.max_output_tokens,
         supercharge_enabled=config.supercharge_enabled,
+        temperature=config.temperature,
     )
 
 
@@ -838,6 +841,7 @@ def _get_active_manual_runtime_snapshot(request: ProofCheckRequest) -> Optional[
             context_window=first_submitter.context_window,
             max_output_tokens=first_submitter.max_output_tokens,
             supercharge_enabled=first_submitter.supercharge_enabled,
+            temperature=first_submitter.temperature,
         )
         validator_role = ProofRoleConfigSnapshot(
             provider=coordinator.validator_provider,
@@ -848,6 +852,7 @@ def _get_active_manual_runtime_snapshot(request: ProofCheckRequest) -> Optional[
             context_window=coordinator.validator_context_window,
             max_output_tokens=coordinator.validator_max_tokens,
             supercharge_enabled=coordinator.validator_supercharge_enabled,
+            temperature=coordinator.validator_temperature,
         )
         return ProofRuntimeConfigSnapshot(
             brainstorm=submitter_role,
@@ -872,6 +877,7 @@ def _get_active_manual_runtime_snapshot(request: ProofCheckRequest) -> Optional[
             context_window=system_config.compiler_high_param_context_window,
             max_output_tokens=system_config.compiler_high_param_max_output_tokens,
             supercharge_enabled=compiler_coordinator.high_param_supercharge_enabled,
+            temperature=getattr(compiler_coordinator, "high_param_temperature", None),
         )
         validator_role = ProofRoleConfigSnapshot(
             provider=compiler_coordinator.validator_provider,
@@ -882,6 +888,7 @@ def _get_active_manual_runtime_snapshot(request: ProofCheckRequest) -> Optional[
             context_window=compiler_coordinator.validator_context_window,
             max_output_tokens=compiler_coordinator.validator_max_tokens,
             supercharge_enabled=compiler_coordinator.validator_supercharge_enabled,
+            temperature=getattr(compiler_coordinator, "validator_temperature", None),
         )
         return ProofRuntimeConfigSnapshot(
             brainstorm=paper_role,
@@ -3301,7 +3308,7 @@ async def get_proof_certificate(
 ):
     """Return a machine-readable proof certificate JSON payload."""
     scoped_proof_database = _get_scoped_proof_database(scope)
-    proof = await _get_export_proof_or_404(proof_id, scoped_proof_database)
+    proof = await _get_proof_or_404(proof_id, scoped_proof_database)
 
     lean_code = await _get_export_lean_code(proof_id, scoped_proof_database)
     response = await _certificate_response(proof, lean_code)
@@ -3316,7 +3323,7 @@ async def get_proof_certificate_lean(
 ):
     """Return the raw saved Lean file for a proof."""
     scoped_proof_database = _get_scoped_proof_database(scope)
-    proof = await _get_export_proof_or_404(proof_id, scoped_proof_database)
+    proof = await _get_proof_or_404(proof_id, scoped_proof_database)
 
     lean_code = await _get_export_lean_code(proof_id, scoped_proof_database)
     return PlainTextResponse(
@@ -3333,9 +3340,7 @@ async def get_master_proof_bundle(
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
 ):
     """Download a master proof with its solved template and every step."""
-    proof = await _get_scoped_proof_database(scope).get_proof(proof_id)
-    if proof is None:
-        raise HTTPException(status_code=404, detail="Proof not found")
+    proof = await _get_proof_or_404(proof_id, _get_scoped_proof_database(scope))
     return await _master_proof_bundle_response(proof.model_dump(mode="json"), proof.lean_code)
 
 
@@ -3408,9 +3413,7 @@ async def get_proof_dependencies(
         raise HTTPException(status_code=501, detail={"lean4_enabled": False, "message": "Proof dependency data is unavailable while Lean 4 is disabled."})
 
     scoped_proof_database = _get_scoped_proof_database(scope)
-    proof = await scoped_proof_database.get_proof(proof_id)
-    if proof is None:
-        raise HTTPException(status_code=404, detail="Proof not found")
+    proof = await _get_proof_or_404(proof_id, scoped_proof_database)
 
     dependencies = await scoped_proof_database.get_dependencies(proof_id)
     reverse_dependencies = await scoped_proof_database.get_proofs_depending_on(proof_id)
@@ -3513,8 +3516,5 @@ async def get_proof(
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
 ):
     """Return a single proof record with full Lean code."""
-    scoped_proof_database = _get_scoped_proof_database(scope)
-    proof = await scoped_proof_database.get_proof(proof_id)
-    if proof is None:
-        raise HTTPException(status_code=404, detail="Proof not found")
+    proof = await _get_proof_or_404(proof_id, _get_scoped_proof_database(scope))
     return _normalize_proof_response_provenance(proof)

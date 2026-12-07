@@ -35,6 +35,7 @@ class _AutonomousFlag:
         return route_workflow_state(is_running=self._state_running, current_tier="tier1_aggregation")
 
 
+@pytest.mark.asserts_law("runtime.single_active_workflow", checker=True)
 @pytest.mark.parametrize(
     ("route_module", "route_label"),
     [
@@ -92,6 +93,7 @@ def test_real_route_start_conflicts_preserve_single_workflow_invariant(
     assert_single_active_workflow(observation)
 
 
+@pytest.mark.asserts_law("runtime.single_active_workflow", checker=True)
 def test_real_autonomous_route_counts_pending_child_activity_as_active(monkeypatch, tmp_path):
     observation = RealWorkflowObservation(
         runtime_root=tmp_path,

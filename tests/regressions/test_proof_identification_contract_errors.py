@@ -142,6 +142,7 @@ def test_gemma_payload_yields_every_candidate_and_one_recorded_repair():
     assert (repair.from_key, repair.to_key) == ("novelty_rationally", "novelty_rationale")
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 @pytest.mark.asyncio
 async def test_gemma_payload_needs_no_retry_and_publishes_one_normalization(
     monkeypatch, broadcasts, proof_kinds
@@ -177,6 +178,7 @@ def test_stray_character_before_key_is_dropped_and_recorded():
     assert [repair.kind for repair in repairs] == ["stray_characters"]
 
 
+@pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
 def test_one_bad_entry_names_item_and_field_without_claiming_none_were_valid():
     theorems = [
         _theorem("lemma_a"),
@@ -414,6 +416,7 @@ def test_free_text_context_word_is_internal_and_provider_context_text_is_context
     assert provider["error_kind"] == "context_error"
 
 
+@pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
 @pytest.mark.asyncio
 async def test_stage_reports_identification_contract_failure_accurately(
     monkeypatch, broadcasts, proof_kinds

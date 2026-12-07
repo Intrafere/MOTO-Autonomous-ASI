@@ -1255,7 +1255,6 @@ async def _generate_assistant_selection_payload(
         role_id=assistant_role_id,
         model=assistant_model_id,
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.0,
         max_tokens=max_tokens,
         response_format=response_format,
         _moto_disable_supercharge=True,

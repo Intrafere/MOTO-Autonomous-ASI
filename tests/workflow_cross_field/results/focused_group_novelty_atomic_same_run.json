@@ -1,0 +1,44 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "proof_novelty.group_atomic_same_run"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_group_novelty_injection_is_atomic_and_not_standalone",
+    "test_incomplete_group_injection_returns_no_marker_block",
+    "test_proof_novelty_group_scope_requires_supplied_verified_ids"
+  ],
+  "faked_dependencies": [
+    "novelty model reply"
+  ],
+  "fields": [
+    "group_novelty",
+    "proof_scope_isolation",
+    "prompt_context"
+  ],
+  "invariants": [
+    "proof_novelty.group_atomic_same_run"
+  ],
+  "observed_transition": "a group rank is injected once with its claim and full member list, an incomplete group is left out, and a group judgment keeps only supplied verified member ids",
+  "real_components": [
+    "backend/autonomous/memory/proof_database.py",
+    "backend/autonomous/core/proof_novelty.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_group_novelty_atomic_same_run",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:25a2481954a36fb304e8a1df6600cbbad53fb5d2dd91633e23c3447850db788d",
+  "test_file": "tests/regressions/test_proof_context_regressions.py",
+  "test_selectors": [
+    "tests/regressions/test_proof_context_regressions.py::ProofContextRegressionTests::test_group_novelty_injection_is_atomic_and_not_standalone",
+    "tests/regressions/test_proof_context_regressions.py::ProofContextRegressionTests::test_incomplete_group_injection_returns_no_marker_block",
+    "tests/regressions/test_proof_context_regressions.py::ProofContextRegressionTests::test_proof_novelty_group_scope_requires_supplied_verified_ids"
+  ]
+}

@@ -39,6 +39,7 @@ from backend.shared.provider_pause import (
     wait_for_provider_reset,
 )
 from backend.shared.provider_route_identity import route_identity_from_error
+from backend.shared.role_temperature import without_blank_temperature
 
 logger = logging.getLogger(__name__)
 
@@ -131,10 +132,12 @@ class ProofPruningCoordinator:
 
     @staticmethod
     def route_config_fingerprint(runtime_snapshot: ProofRuntimeConfigSnapshot) -> str:
-        payload = {
+        # A blank role temperature is left out, so fingerprints saved before roles
+        # had one still match.
+        payload = without_blank_temperature({
             "paper": runtime_snapshot.paper.model_dump(mode="json"),
             "validator": runtime_snapshot.validator.model_dump(mode="json"),
-        }
+        })
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()

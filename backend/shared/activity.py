@@ -331,6 +331,11 @@ def normalize_activity_payload(event_type: str, payload: Mapping[str, Any]) -> d
             "rejection_count",
         ),
     }
+    # A secondary proof model repeats the primary's attempt numbers on the same
+    # theorem. The primary keeps its identity, so only secondaries add a key.
+    competitor = safe.get("competitor_index")
+    if isinstance(competitor, int) and not isinstance(competitor, bool) and competitor > 0:
+        identity["competitor"] = competitor
     # Per-call discriminators of a provider error. They shape activity_id only,
     # never the correlation digest, so distinct failures of one role and route
     # stay distinct while a redelivered payload keeps its id.

@@ -146,6 +146,8 @@ class SubscriptionProviderConformanceTests(IsolatedAsyncioTestCase):
         for block in re.split(r"\n  \{\n", source.split("export const CLOUD_ACCESS_PROVIDERS = [", 1)[1])[1:]:
             fields = dict(re.findall(r"^    (\w+): '([^']*)',$", block, flags=re.MULTILINE))
             provider_id = constants[re.search(r"^    id: (\w+),$", block, flags=re.MULTILINE).group(1)]
+            temperature = re.search(r"^    temperature: \{(.*?)\},?$", block, flags=re.MULTILINE | re.DOTALL)
+            fields["temperatureSupported"] = bool(temperature) and "supported: false" not in temperature.group(1)
             entries[provider_id] = fields
         self.assertEqual(set(entries), {provider.provider_id for provider in CLOUD_PROVIDERS})
         for provider in CLOUD_PROVIDERS:
@@ -155,6 +157,7 @@ class SubscriptionProviderConformanceTests(IsolatedAsyncioTestCase):
             self.assertEqual(fields["authKind"], provider.auth_kind)
             self.assertEqual(fields["apiSlug"], provider.api_slug)
             self.assertEqual(fields["featureFlag"], provider.capability_flag)
+            self.assertEqual(fields["temperatureSupported"], provider.temperature_unsupported_reason is None)
 
     def test_adapter_classifies_every_typed_failure(self) -> None:
         for provider_id in API_KEY_SUBSCRIPTION_PROVIDER_IDS:

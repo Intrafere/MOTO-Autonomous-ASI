@@ -137,22 +137,62 @@ describe('recoverProofRunActivity', () => {
     expect(tracker.accept('run-a', 4)).toBe(false);
   });
 
-  it('baselines a run this tab never observed instead of replaying its history', async () => {
+  it('replays the retained history of a run this browser never showed', async () => {
     const tracker = memoryTracker();
     const dispatch = vi.fn();
-    const getActivity = vi.fn(async () => activityPage([], { latest_sequence: 9 }));
+    const getActivity = vi.fn(async () => activityPage([activityEvent(1), activityEvent(2)]));
+    const listRuns = async () => ({ runs: [{ proof_run_id: 'run-a', status: 'completed' }] });
+
+    await recoverProofRunActivity({ listRuns, getActivity, dispatch, tracker });
+
+    expect(getActivity).toHaveBeenCalledWith('run-a', { afterSequence: 0 });
+    expect(dispatch.mock.calls.map(([, data]) => data.list_attempt)).toEqual([1, 2]);
+    expect(tracker.accept('run-a', 2)).toBe(false);
+    expect(tracker.accept('run-a', 3)).toBe(true);
+
+    // The finished run is settled, so it is not fetched or replayed again.
+    await recoverProofRunActivity({ listRuns, getActivity, dispatch, tracker });
+    expect(getActivity).toHaveBeenCalledTimes(1);
+  });
+
+  it('a newly opened tab replays what the saved position shows was missed', async () => {
+    let stored = {};
+    const options = {
+      readState: () => stored,
+      writeState: (state) => {
+        stored = JSON.parse(JSON.stringify(state));
+      },
+    };
+    // The tab that showed events 1-7 stopped; the run then finished without it.
+    const stoppedTab = createProofRunActivityTracker(options);
+    for (let sequence = 1; sequence <= 7; sequence += 1) stoppedTab.accept('run-a', sequence);
+
+    const newTab = createProofRunActivityTracker(options);
+    const dispatch = vi.fn();
+    const getActivity = vi.fn(async (_runId, { afterSequence }) => activityPage(
+      [8, 9].filter((sequence) => sequence > afterSequence).map((sequence) => activityEvent(sequence)),
+    ));
 
     await recoverProofRunActivity({
-      listRuns: async () => ({ runs: [{ proof_run_id: 'run-a' }] }),
+      listRuns: async () => ({ runs: [{ proof_run_id: 'run-a', status: 'completed' }] }),
       getActivity,
       dispatch,
-      tracker,
+      tracker: newTab,
     });
 
-    expect(getActivity).toHaveBeenCalledWith('run-a', { afterSequence: 0, limit: 0 });
-    expect(dispatch).not.toHaveBeenCalled();
-    expect(tracker.accept('run-a', 9)).toBe(false);
-    expect(tracker.accept('run-a', 10)).toBe(true);
+    expect(getActivity).toHaveBeenCalledWith('run-a', { afterSequence: 7 });
+    expect(dispatch.mock.calls.map(([, data]) => data.list_attempt)).toEqual([8, 9]);
+  });
+
+  it('settles a finished run that retained no activity', async () => {
+    const tracker = memoryTracker();
+    const getActivity = vi.fn(async () => activityPage([]));
+    const listRuns = async () => ({ runs: [{ proof_run_id: 'run-a', status: 'stopped' }] });
+
+    await recoverProofRunActivity({ listRuns, getActivity, dispatch: vi.fn(), tracker });
+    await recoverProofRunActivity({ listRuns, getActivity, dispatch: vi.fn(), tracker });
+
+    expect(getActivity).toHaveBeenCalledTimes(1);
   });
 
   it('replays from the first event shown when a run was first seen mid-stream', async () => {

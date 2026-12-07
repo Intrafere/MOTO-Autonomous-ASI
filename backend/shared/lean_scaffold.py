@@ -69,6 +69,17 @@ def _signature(stripped_block: str) -> str:
     return _normalize(text[:end])
 
 
+def statement_without_name(signature: str, name: str) -> str:
+    """What a signature states, without its ``theorem``/``lemma`` keyword and name.
+
+    Two declarations that state the same thing under different names compare
+    equal; whitespace differences are ignored.
+    """
+    text = _normalize(signature)
+    match = re.match(rf"(?:theorem|lemma)\s+{re.escape(name)}(?![A-Za-z0-9_'.!?])", text)
+    return _normalize(text[match.end():]) if match else text
+
+
 def legacy_signature(block: LeanBlock) -> str:
     """The signature earlier builds stored for ``block``.
 
@@ -288,6 +299,41 @@ def declarations_with_sorry_warning(checked_source: str, diagnostics: str) -> se
     }
 
 
+def later_declarations_used(code: str, target: LeanBlock, replacement: str) -> list[str]:
+    """Theorem/lemma names declared after ``target`` that ``replacement`` refers to.
+
+    Lean resolves a name only if it is declared earlier in the file, so such a
+    reference always fails there. Comments and strings are ignored, and a name
+    reached only through a qualified path is not matched. A name the
+    replacement also binds locally (``have``, ``intro``, ``fun``, ``obtain``,
+    pattern names, ...) is left for Lean to judge, since there it may only
+    refer to the local fact.
+    """
+    later = [
+        block.name
+        for block in parse_blocks(code)
+        if block.is_theorem and block.name and block.start_line > target.end_line
+    ]
+    if not later:
+        return []
+    text = strip_lean_comments_and_strings(replacement or "")
+    bound = " ".join(match.group(1) for match in _LOCAL_BINDER_RE.finditer(text))
+    used = []
+    for item in later:
+        pattern = rf"(?<![A-Za-z0-9_'.!?]){re.escape(item)}(?![A-Za-z0-9_'!?])"
+        if re.search(pattern, text) and not re.search(pattern, bound):
+            used.append(item)
+    return used
+
+
+# Names introduced by a local binder: the text after the binder keyword up to
+# the clause end (`:=`, `:`, `=>`, `↦`, `|` or the line end).
+_LOCAL_BINDER_RE = re.compile(
+    r"(?<![A-Za-z0-9_'.!?])(?:have|let|set|suffices|obtain|rcases|rintro|intros?|fun|λ|with)"
+    r"(?![A-Za-z0-9_'!?])([^\n:=|↦]*?)(?=:=|:|=>|↦|\||\n|$)"
+)
+
+
 @dataclass(frozen=True)
 class ObligationReplacement:
     """Result of planning the replacement of one open obligation."""
@@ -307,7 +353,8 @@ def plan_obligation_replacement(
 
     The replacement must restate ``name`` with the same statement and a
     placeholder-free proof. It may add helper declarations; new theorem/lemma
-    helpers that contain a placeholder become new open obligations.
+    helpers that contain a placeholder become new open obligations. It may not
+    refer to a theorem/lemma declared below ``name``.
     """
     target = find_theorem(code, name)
     if target is None:
@@ -368,6 +415,18 @@ def plan_obligation_replacement(
             problem=(
                 "SUBMISSION REJECTED: new helper names must not repeat names already in the "
                 f"scaffold: {', '.join(clashes[:8])}."
+            )
+        )
+    later = later_declarations_used(code, target, replacement)
+    if later:
+        listed = ", ".join(f"`{item}`" for item in later[:5])
+        return ObligationReplacement(
+            problem=(
+                f"SUBMISSION REJECTED: the proof uses {listed}, declared below `{name}` in the "
+                "scaffold. Lean only accepts names declared earlier in the file, and a "
+                f"declaration below `{name}` may itself depend on `{name}`, so using it here "
+                f"would be circular. Use only Mathlib, declarations above `{name}`, or new "
+                f"helpers you add before `{name}`."
             )
         )
     lines = code.replace("\r\n", "\n").split("\n")

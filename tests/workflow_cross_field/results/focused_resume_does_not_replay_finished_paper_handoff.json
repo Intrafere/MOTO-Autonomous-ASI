@@ -1,0 +1,42 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "state.completed_brainstorm_no_replay_handoff"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_paper_already_generated_by_topic_is_dropped",
+    "test_pause_during_continuation_decision_does_not_write_another_paper"
+  ],
+  "faked_dependencies": [
+    "brainstorm, paper and metadata stores",
+    "phase workers"
+  ],
+  "fields": [
+    "workflow_filesystem_state",
+    "allowed_outputs",
+    "provider_pause_resume"
+  ],
+  "invariants": [
+    "state.completed_brainstorm_no_replay_handoff"
+  ],
+  "observed_transition": "a resumed run does not compile a paper its topic already generated, and a pause after a counted paper asks the continuation decision again instead of writing the paper twice",
+  "real_components": [
+    "backend/autonomous/core/autonomous_coordinator.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_resume_does_not_replay_finished_paper_handoff",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:04d6c483acfb3b0f1a47fb36fd1ba29f898c8af4e75d6c151d53518f2bf07f57",
+  "test_file": "tests/unit/test_autonomous_resume_in_progress_paper.py",
+  "test_selectors": [
+    "tests/unit/test_autonomous_resume_in_progress_paper.py::Tier2ResumeTests::test_paper_already_generated_by_topic_is_dropped",
+    "tests/unit/test_autonomous_provider_pause_resume.py::ProviderPauseResumeTests::test_pause_during_continuation_decision_does_not_write_another_paper"
+  ]
+}

@@ -91,6 +91,21 @@ def compact_review_prompt(
     )
 
 
+def _retry_safe_error(exc: Exception) -> str:
+    """Describe a contract failure for the retry prompt without model field values.
+
+    Pydantic's message repeats each failing input value, which is raw model
+    output; only field locations and messages go back to the model.
+    """
+    if isinstance(exc, ValidationError):
+        details = "; ".join(
+            f"{'.'.join(str(part) for part in error.get('loc', ())) or 'response'}: {error.get('msg', 'invalid')}"
+            for error in exc.errors(include_input=False, include_url=False)
+        )
+        return f"ValidationError: {details or 'schema mismatch'}"
+    return f"{type(exc).__name__}: {exc}"
+
+
 async def review_with_json_retry(
     *,
     prompt: str,
@@ -137,7 +152,7 @@ async def review_with_json_retry(
             safe = sanitize_model_output_for_retry_context(raw, max_chars=1500)
             repair = (
                 "Your prior response did not satisfy the required JSON schema. "
-                f"Validation error: {last_error}. Return one corrected JSON object only."
+                f"Validation error: {_retry_safe_error(exc)}. Return one corrected JSON object only."
             )
             retry_messages = [
                 messages[0],

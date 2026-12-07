@@ -1,0 +1,42 @@
+{
+  "adapter": "real_coordinator",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "outputs.papers_only_skips_proof_work"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "framing_gate_no_model_call",
+    "checkpoints_skip_proof_stage",
+    "brainstorm_handoff"
+  ],
+  "faked_dependencies": [
+    "proof verification stage",
+    "brainstorm and metadata stores"
+  ],
+  "fields": [
+    "allowed_outputs",
+    "proof_runtime_gating",
+    "provider_pause_resume"
+  ],
+  "invariants": [
+    "outputs.papers_only_skips_proof_work"
+  ],
+  "observed_transition": "with Lean and SMT available but proofs disallowed, the framing gate makes no model call and the brainstorm and paper checkpoints and the completed-brainstorm handoff finish without starting the proof stage",
+  "real_components": [
+    "backend/autonomous/core/autonomous_coordinator.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "real_papers_only_autonomous_run_does_no_proof_work",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:e88ba5bb4f59d458648a6d1f586cca7b4ce58ba21a9e37f5d9beec1869c10aea",
+  "test_file": "tests/workflow_real_adapters/test_output_prompt_event_laws.py",
+  "test_selectors": [
+    "tests/workflow_real_adapters/test_output_prompt_event_laws.py::test_papers_only_autonomous_run_does_no_proof_model_or_tool_work"
+  ]
+}

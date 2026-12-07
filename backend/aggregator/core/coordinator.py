@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 import aiofiles
 
+from backend.shared.role_temperature import duplicate_variants
 from backend.shared.config import system_config, rag_config
 from backend.shared.models import SystemStatus, Submission, ValidationResult, SubmitterConfig, WorkflowTask, ModelConfig, ProofAttemptFeedback
 from backend.shared.lm_studio_client import lm_studio_client
@@ -161,6 +162,7 @@ class Coordinator:
         self.validator_context_window = rag_config.validator_context_window
         self.validator_max_tokens = rag_config.validator_max_output_tokens
         self.validator_supercharge_enabled = False
+        self.validator_temperature: Optional[float] = None
         
         # Workflow tracking
         self.workflow_tasks: List[WorkflowTask] = []
@@ -286,6 +288,7 @@ class Coordinator:
         validator_openrouter_reasoning_effort: str = "auto",
         validator_lm_studio_fallback: Optional[str] = None,
         validator_supercharge_enabled: bool = False,
+        validator_temperature: Optional[float] = None,
         creativity_emphasis_boost_enabled: bool = False,
         enable_cleanup_review: bool = True,
         max_total_acceptances: Optional[int] = None,
@@ -318,6 +321,7 @@ class Coordinator:
             validator_openrouter_reasoning_effort: OpenRouter reasoning effort for validator
             validator_lm_studio_fallback: Local fallback (LM Studio model or `vllm::<model>`) for a non-LM-Studio validator
             validator_supercharge_enabled: Whether validator answers should use Supercharge
+            validator_temperature: Validator temperature (None sends the provider default)
             creativity_emphasis_boost_enabled: Whether every fifth submitter turn gets the creativity emphasis prompt
             max_total_acceptances: Optional hard cap for accepted submissions, including offset
             acceptance_count_offset: Existing acceptances before this coordinator run
@@ -354,6 +358,7 @@ class Coordinator:
         self._individual_validations_pending = 0
         self.validator_contract_failures = 0
         self._contract_restored_ids = set()
+        self.disabled_submitter_ids = set()
         self.solution_path_manager = solution_path_manager
         self.solution_path_acceptance_count_owner = solution_path_acceptance_count_owner
         self.proof_database_store = proof_database_store
@@ -376,6 +381,7 @@ class Coordinator:
         self.validator_openrouter_reasoning_effort = validator_openrouter_reasoning_effort
         self.validator_lm_studio_fallback = validator_lm_studio_fallback
         self.validator_supercharge_enabled = validator_supercharge_enabled
+        self.validator_temperature = validator_temperature
         
         # Override validator context window if provided
         if validator_context_window is not None:
@@ -559,7 +565,8 @@ class Coordinator:
                     lm_studio_fallback_id=config.lm_studio_fallback_id,
                     context_window=config.context_window,
                     max_output_tokens=config.max_output_tokens,
-                    supercharge_enabled=config.supercharge_enabled
+                    supercharge_enabled=config.supercharge_enabled,
+                    temperature=config.temperature
                 )
             )
             logger.info(
@@ -596,7 +603,8 @@ class Coordinator:
                 lm_studio_fallback_id=validator_lm_studio_fallback,
                 context_window=final_validator_context,
                 max_output_tokens=final_validator_max_output,
-                supercharge_enabled=validator_supercharge_enabled
+                supercharge_enabled=validator_supercharge_enabled,
+                temperature=validator_temperature
             )
         )
         logger.info(
@@ -767,6 +775,17 @@ class Coordinator:
                     "queue_size": queue_size
                 })
     
+    def submitter_temperature_variant(self, submitter_id: int) -> int:
+        """Spread copy of a submitter among running submitters on the same model (0 for the first).
+
+        Disabled lanes no longer run side by side, so they do not count.
+        """
+        return duplicate_variants(
+            (config.submitter_id, config)
+            for config in self.submitter_configs
+            if config.submitter_id not in self.disabled_submitter_ids
+        ).get(submitter_id, 0)
+
     async def should_pause_submitter(self, submitter_id: int) -> bool:
         """
         Per-submitter fairness gate.

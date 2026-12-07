@@ -1,0 +1,45 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "feedback_projection.newest_five_whole"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_keeps_largest_newest_whole_entry_suffix",
+    "test_newest_entry_is_retained_when_it_cannot_fit",
+    "test_long_rejection_streak_keeps_newest_five_feedback_entries"
+  ],
+  "faked_dependencies": [
+    "token counter"
+  ],
+  "fields": [
+    "feedback_projection",
+    "prompt_context",
+    "provider_pause_resume"
+  ],
+  "invariants": [
+    "feedback_projection.newest_five_whole"
+  ],
+  "observed_transition": "fitting keeps the largest newest suffix of whole entries, never drops the newest entry, and a twenty-rejection streak leaves the newest five",
+  "real_components": [
+    "backend/shared/prompt_feedback_budget.py",
+    "backend/aggregator/agents/submitter.py",
+    "backend/aggregator/memory/local_training.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_feedback_projection_newest_whole_entries",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:9044ecff42918efebc9f94f106ff0330729cf0c027755cae699d0814b78ae5e6",
+  "test_file": "tests/unit/test_prompt_feedback_budget.py",
+  "test_selectors": [
+    "tests/unit/test_prompt_feedback_budget.py::test_keeps_largest_newest_whole_entry_suffix",
+    "tests/unit/test_prompt_feedback_budget.py::test_newest_entry_is_retained_when_it_cannot_fit",
+    "tests/unit/test_prompt_feedback_budget.py::test_long_rejection_streak_keeps_newest_five_feedback_entries"
+  ]
+}

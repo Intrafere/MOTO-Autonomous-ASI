@@ -137,9 +137,10 @@ class KimiCodeProfile(ApiKeyProviderProfile):
         if model == _HIGHSPEED_MODEL:
             return None
         effort = (reasoning_effort or "").strip().lower()
-        if not effort or effort == "auto":
+        if not effort:
             return None
-        if effort in {"max", "xhigh", "ultra", "maximum", "highest"}:
+        # auto is the highest effort Kimi offers, not the model's own default.
+        if effort in {"auto", "max", "xhigh", "ultra", "maximum", "highest"}:
             return "max"
         if effort in {"high", "medium"}:
             return "high"
@@ -149,7 +150,7 @@ class KimiCodeProfile(ApiKeyProviderProfile):
             return "none"
         return None
 
-    def apply_temperature(self, payload: Dict[str, Any], temperature: float, *, model: str) -> None:
+    def apply_temperature(self, payload: Dict[str, Any], temperature: Optional[float], *, model: str) -> None:
         # Kimi fixes the temperature for each model and thinking mode and rejects any
         # other value ("only 1 is allowed for this model"), so MOTO's temperature
         # policy cannot apply here and Kimi's own value is used.

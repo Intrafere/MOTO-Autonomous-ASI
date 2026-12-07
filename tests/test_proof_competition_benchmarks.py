@@ -118,3 +118,21 @@ async def test_routes_are_typed_and_pagination_is_bounded(tmp_path, monkeypatch)
         assert (await client.get('/api/proof-competition/benchmarks?session_id=..')).status_code == 400
         assert (await client.get('/api/proof-competition/benchmarks/session/missing')).status_code == 404
         assert (await client.get('/api/proof-competition/benchmarks/session/report')).json()['record_count'] == 0
+
+
+@pytest.mark.asyncio
+async def test_only_the_integrity_check_can_withdraw_a_verified_outcome(tmp_path):
+    (tmp_path / "session").mkdir()
+    store = ProofCompetitionBenchmarkStore("session", tmp_path)
+    await store.ensure_report("report", run_id="run")
+    now = datetime.now(timezone.utc)
+    await store.record("report", record(started_at=now, outcome="verified", attempts_consumed=1))
+    with pytest.raises(ValueError):
+        await store.record("report", record(started_at=now, outcome="exhausted", attempts_consumed=1, revision=1))
+    assert await store.record("report", record(started_at=now, outcome="integrity_rejected", attempts_consumed=1, revision=1))
+    with pytest.raises(ValueError):
+        await store.record("report", record(started_at=now, outcome="verified", attempts_consumed=1, revision=2))
+    with pytest.raises(ValueError):
+        await store.record("report", record(candidate_id="unstarted", outcome="integrity_rejected"))
+    report = await store.get_report("report")
+    assert (report.attempted, report.verified, report.integrity_rejected) == (1, 0, 1)

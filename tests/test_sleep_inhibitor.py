@@ -84,6 +84,7 @@ def _enabled_inhibitor(monkeypatch, api: FakePowerApi) -> SleepInhibitor:
     return SleepInhibitor(platform="win32", power_api=api)
 
 
+@pytest.mark.asserts_law("sleep.unique_owner_released")
 def test_windows_inhibitor_is_owner_idempotent_and_releases_after_last_owner(
     monkeypatch,
 ):

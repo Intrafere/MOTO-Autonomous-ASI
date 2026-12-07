@@ -15,6 +15,8 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock
 
+import pytest
+
 from backend.autonomous.core.autonomous_coordinator import AutonomousCoordinator
 from backend.shared.api_client_manager import RetryableProviderError
 
@@ -149,6 +151,7 @@ class ProviderPauseResumeTests(_LoopTestCase):
         self.assertEqual(brainstormed, [("topic_002", ["paper_001"])])
         self.assertIn("reference_selection", self.metadata.saved_phases)
 
+    @pytest.mark.asserts_law("state.completed_brainstorm_no_replay_handoff")
     async def test_pause_during_continuation_decision_does_not_write_another_paper(self):
         coordinator = self._coordinator()
         coordinator._pre_brainstorm_reference_selection = AsyncMock(return_value=[])

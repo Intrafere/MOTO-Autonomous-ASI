@@ -161,7 +161,10 @@ class CompilerCoordinator:
         self.high_param_submitter: Optional[HighParamSubmitter] = None
         self.validator: Optional[CompilerValidator] = None
         self.solution_path_manager = None
-        
+        # Set by initialize(); routes read it before the first Start and fall
+        # back to the persisted manual prompt while it is empty.
+        self.user_prompt: str = ""
+
         self.is_running = False
         self.current_mode = "idle"
         self.outline_accepted = False
@@ -265,9 +268,13 @@ class CompilerCoordinator:
         critique_submitter_openrouter_reasoning_effort: str = "auto",
         critique_submitter_lm_studio_fallback: Optional[str] = None,
         validator_supercharge_enabled: bool = False,
+        validator_temperature: Optional[float] = None,
         writer_supercharge_enabled: bool = False,
+        writer_temperature: Optional[float] = None,
         high_param_supercharge_enabled: bool = False,
+        high_param_temperature: Optional[float] = None,
         critique_submitter_supercharge_enabled: bool = False,
+        critique_submitter_temperature: Optional[float] = None,
         allow_mathematical_proofs: bool = True,
         proof_context_requesting_run_id: str = "",
         proof_competition=None,
@@ -339,9 +346,13 @@ class CompilerCoordinator:
         self.critique_submitter_openrouter_reasoning_effort = high_param_openrouter_reasoning_effort
         self.critique_submitter_lm_studio_fallback = high_param_lm_studio_fallback
         self.validator_supercharge_enabled = validator_supercharge_enabled
+        self.validator_temperature = validator_temperature
         self.writer_supercharge_enabled = writer_supercharge_enabled
+        self.writer_temperature = writer_temperature
         self.high_param_supercharge_enabled = high_param_supercharge_enabled
+        self.high_param_temperature = high_param_temperature
         self.critique_submitter_supercharge_enabled = high_param_supercharge_enabled
+        self.critique_submitter_temperature = high_param_temperature
         self.allow_mathematical_proofs = bool(allow_mathematical_proofs)
         
         # Reset workflow state for fresh start
@@ -449,7 +460,8 @@ class CompilerCoordinator:
                 lm_studio_fallback_id=self.writer_lm_studio_fallback,
                 context_window=system_config.compiler_writer_context_window,
                 max_output_tokens=system_config.compiler_writer_max_output_tokens,
-                supercharge_enabled=self.writer_supercharge_enabled
+                supercharge_enabled=self.writer_supercharge_enabled,
+                temperature=self.writer_temperature
             )
         )
         
@@ -488,7 +500,8 @@ class CompilerCoordinator:
                 lm_studio_fallback_id=self.high_param_lm_studio_fallback,
                 context_window=system_config.compiler_high_param_context_window,
                 max_output_tokens=system_config.compiler_high_param_max_output_tokens,
-                supercharge_enabled=self.high_param_supercharge_enabled
+                supercharge_enabled=self.high_param_supercharge_enabled,
+                temperature=self.high_param_temperature
             )
         )
         high_param_role_config = ModelConfig(
@@ -499,7 +512,8 @@ class CompilerCoordinator:
             lm_studio_fallback_id=self.high_param_lm_studio_fallback,
             context_window=system_config.compiler_high_param_context_window,
             max_output_tokens=system_config.compiler_high_param_max_output_tokens,
-            supercharge_enabled=self.high_param_supercharge_enabled
+            supercharge_enabled=self.high_param_supercharge_enabled,
+            temperature=self.high_param_temperature
         )
         api_client_manager.configure_role(
             role_id="compiler_rigor_formalization",
@@ -513,7 +527,8 @@ class CompilerCoordinator:
             lm_studio_fallback_id=self.validator_lm_studio_fallback,
             context_window=self.validator_context_window,
             max_output_tokens=self.validator_max_tokens,
-            supercharge_enabled=self.validator_supercharge_enabled
+            supercharge_enabled=self.validator_supercharge_enabled,
+            temperature=self.validator_temperature
         )
         api_client_manager.configure_role(
             role_id="compiler_rigor_novelty",
@@ -542,7 +557,8 @@ class CompilerCoordinator:
                 lm_studio_fallback_id=self.validator_lm_studio_fallback,
                 context_window=self.validator_context_window,
                 max_output_tokens=self.validator_max_tokens,
-                supercharge_enabled=self.validator_supercharge_enabled
+                supercharge_enabled=self.validator_supercharge_enabled,
+                temperature=self.validator_temperature
             )
         )
         
@@ -3714,7 +3730,8 @@ INVALID:
                 lm_studio_fallback_id=self.validator_lm_studio_fallback,
                 context_window=self.validator_context_window,
                 max_output_tokens=self.validator_max_tokens,
-                supercharge_enabled=self.validator_supercharge_enabled
+                supercharge_enabled=self.validator_supercharge_enabled,
+                temperature=self.validator_temperature
             )
         )
         
@@ -3729,7 +3746,8 @@ INVALID:
                 lm_studio_fallback_id=self.validator_lm_studio_fallback,
                 context_window=self.validator_context_window,
                 max_output_tokens=self.validator_max_tokens,
-                supercharge_enabled=self.validator_supercharge_enabled
+                supercharge_enabled=self.validator_supercharge_enabled,
+                temperature=self.validator_temperature
             )
         )
         
@@ -4118,7 +4136,6 @@ INVALID:
                 role_id="critique_validator",
                 model=self.validator_model,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
                 max_tokens=self.validator_max_tokens
             )
             
@@ -4149,7 +4166,6 @@ INVALID:
                         {"role": "assistant", "content": safe},
                         {"role": "user", "content": repair},
                     ],
-                    temperature=0.0,
                     max_tokens=self.validator_max_tokens,
                 )
                 retry_message = retry.get("choices", [{}])[0].get("message", {})
@@ -4278,7 +4294,6 @@ INVALID:
                 role_id="critique_cleanup",
                 model=self.validator_model,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
                 max_tokens=self.validator_max_tokens
             )
             
@@ -4309,7 +4324,6 @@ INVALID:
                         {"role": "assistant", "content": safe},
                         {"role": "user", "content": repair},
                     ],
-                    temperature=0.0,
                     max_tokens=self.validator_max_tokens,
                 )
                 retry_message = retry.get("choices", [{}])[0].get("message", {})
