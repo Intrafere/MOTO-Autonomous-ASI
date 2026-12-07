@@ -388,6 +388,11 @@ async def start_aggregator(request: AggregatorStartRequest):
                 if request.assistant_model
                 else request.validator_supercharge_enabled
             )
+            assistant_temperature = (
+                request.assistant_temperature
+                if request.assistant_model
+                else request.validator_temperature
+            )
             for config in request.submitter_configs:
                 label = "Main submitter" if config.submitter_id == 1 else f"Submitter {config.submitter_id}"
                 await _require_openrouter_host_provider_available(
@@ -419,6 +424,7 @@ async def start_aggregator(request: AggregatorStartRequest):
                     context_window=assistant_context_size,
                     max_output_tokens=assistant_max_output_tokens,
                     supercharge_enabled=assistant_supercharge_enabled,
+                    temperature=assistant_temperature,
                 ),
             )
 
@@ -462,6 +468,7 @@ async def start_aggregator(request: AggregatorStartRequest):
                     context_window=primary_submitter.context_window,
                     max_output_tokens=primary_submitter.max_output_tokens,
                     supercharge_enabled=primary_submitter.supercharge_enabled,
+                    temperature=primary_submitter.temperature,
                 ),
             )
 
@@ -479,7 +486,6 @@ async def start_aggregator(request: AggregatorStartRequest):
                         role_id=reviewer_role_id,
                         model=primary_submitter.model_id,
                         messages=messages,
-                        temperature=0.0,
                         max_tokens=primary_submitter.max_output_tokens,
                     )
 
@@ -519,6 +525,7 @@ async def start_aggregator(request: AggregatorStartRequest):
                     context_window=assistant_context_size,
                     max_output_tokens=assistant_max_output_tokens,
                     supercharge_enabled=assistant_supercharge_enabled,
+                    temperature=assistant_temperature,
                 ),
             )
 
@@ -536,6 +543,7 @@ async def start_aggregator(request: AggregatorStartRequest):
                 validator_openrouter_reasoning_effort=request.validator_openrouter_reasoning_effort,
                 validator_lm_studio_fallback=request.validator_lm_studio_fallback,
                 validator_supercharge_enabled=request.validator_supercharge_enabled,
+                validator_temperature=request.validator_temperature,
                 creativity_emphasis_boost_enabled=request.creativity_emphasis_boost_enabled,
                 proof_database_store=manual_proof_database,
                 proof_context_requesting_run_id=(

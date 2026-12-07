@@ -11,6 +11,8 @@
   that drives one without a stop condition would otherwise never finish.
 * Warm-up: the token-counting encoding loads once before the first test, so a
   cold-cache download never lands inside one test's time budget.
+* Evidence ledger: a test that a coverage record names as proof of a product law
+  must pass cleanly in every run that includes it (``workflow_harness.law_evidence``).
 
 The SyntheticLib release workflow runs its dependency-free tests with only pytest
 installed, so the guards that need MOTO's runtime modules stand down when those
@@ -28,6 +30,8 @@ import threading
 from pathlib import Path
 
 import pytest
+
+from tests.workflow_harness import evidence_ledger_plugin
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _REAL_ROOTS = tuple(
@@ -95,8 +99,13 @@ def _import_runtime_module(name: str):
         return None
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    evidence_ledger_plugin.add_options(parser)
+
+
 def pytest_configure(config: pytest.Config) -> None:
     global _session_root, _original_roots
+    evidence_ledger_plugin.register(config)
     sys.addaudithook(_audit_real_root_writes)
     runtime_config = _import_runtime_module("backend.shared.config")
     if runtime_config is None:

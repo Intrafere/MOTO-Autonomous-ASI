@@ -339,6 +339,7 @@ ACTIVITY_POLICIES: tuple[ActivityPolicy, ...] = (
         for call in ("canonical_recovery_event", "asyncio.to_thread", "_broadcast")
     ),
     _policy(_MANAGER, "APIClientManager._provider_retry_callback.callback", "emit_and_wait_for_retry", _RETRY, ATTRIBUTED, "Merges the call's route kind, task and configured route before the identity seam."),
+    _policy(_MANAGER, "APIClientManager._announce_auto_effort_step_down", "emit_and_wait_for_retry", _RETRY, ATTRIBUTED, "Auto effort step-down names the route that answered (provider, model, route kind, task) before the identity seam."),
     _policy(_MANAGER, "APIClientManager.emit_and_wait_for_retry", "_broadcast_provider_retry_cooldown", _RETRY, ATTRIBUTED, "Central identity seam merges the typed error's route identity."),
     _policy(_MANAGER, "APIClientManager.wait_for_retryable_provider_error", "emit_and_wait_for_retry", _RETRY, ATTRIBUTED, "Central identity seam resolves the error's route before the activity callback."),
     _policy(_MANAGER, "APIClientManager.wait_for_provider_cooldown", "emit_and_wait_for_retry", _RETRY, ATTRIBUTED, "Central identity seam resolves the cooldown route before publishing."),

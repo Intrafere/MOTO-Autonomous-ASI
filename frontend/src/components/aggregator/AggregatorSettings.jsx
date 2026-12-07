@@ -28,6 +28,8 @@ import useCloudAccessProviders from '../../hooks/useCloudAccessProviders';
 import CloudProviderModelErrors from '../CloudProviderModelErrors';
 import CloudReasoningControl from '../CloudReasoningControl';
 import TokenCountNote from '../TokenCountNote';
+import RoleAdvancedSettings, { AdvancedLast } from '../RoleAdvancedSettings';
+import { normalizeRoleTemperature } from '../../utils/roleTemperature';
 import HelpTooltip from '../HelpTooltip';
 import HighlightedModelsSidebar from '../HighlightedModelsSidebar';
 import OpenRouterFreeModelsControl from '../OpenRouterFreeModelsControl';
@@ -45,7 +47,8 @@ const DEFAULT_SUBMITTER_CONFIG = {
   lmStudioFallbackId: null,
   contextWindow: DEFAULT_CONTEXT_WINDOW,
   maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
-  superchargeEnabled: false
+  superchargeEnabled: false,
+  temperature: null,
 };
 
 const RAW_VIEW_EXIT_WARNING = 'Switching back to the GUI view will restore your last GUI settings/profile and discard raw-only changes. Continue?';
@@ -65,7 +68,12 @@ function AggregatorModelSelector({
   onOpenrouterProviderChange,
   onOpenrouterReasoningEffortChange,
   onFallbackChange,
+  temperature = null,
+  onTemperatureChange,
+  showDuplicateTemperatureNote = false,
+  section = 'main',
   label = 'Model',
+  roleName = '',
   lmStudioEnabled,
   hasOpenRouterKey,
   lmStudioModels,
@@ -88,6 +96,51 @@ function AggregatorModelSelector({
   const selectedModelMissing = Boolean(
     modelId && !models.some((model) => model.id === modelId)
   );
+
+  const advanced = modelId ? (
+    <RoleAdvancedSettings
+      roleName={roleName}
+      temperature={temperature}
+      onTemperatureChange={onTemperatureChange}
+      provider={effectiveProvider}
+      modelId={modelId}
+      openRouterModel={effectiveProvider === 'openrouter' ? models.find((model) => model.id === modelId) : null}
+      disabled={isRunning}
+      showDuplicateNote={showDuplicateTemperatureNote}
+      localFallbackAvailable={lmStudioEnabled}
+    >
+      {effectiveProvider === 'openrouter' && (
+        <div className="settings-row">
+          <label>Reasoning Effort</label>
+          <select
+            value={normalizeOpenRouterReasoningEffort(openrouterReasoningEffort)}
+            onChange={(e) => onOpenrouterReasoningEffortChange(e.target.value)}
+          >
+            {OPENROUTER_REASONING_EFFORT_OPTIONS.map(option => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+          <small className="settings-hint">
+            {reasoningInfo.hasEndpointMetadata && !reasoningInfo.supportsReasoning
+              ? 'This selected host does not advertise reasoning support; OpenRouter may ignore the setting.'
+              : 'Auto sends OpenRouter max reasoning effort by default.'}
+          </small>
+        </div>
+      )}
+
+      {isCloudAccessProvider(effectiveProvider) && (
+        <CloudReasoningControl
+          provider={effectiveProvider}
+          modelId={modelId}
+          models={models}
+          value={openrouterReasoningEffort}
+          disabled={isRunning}
+          onChange={onOpenrouterReasoningEffortChange}
+        />
+      )}
+    </RoleAdvancedSettings>
+  ) : null;
+  if (section === 'advanced') return advanced;
 
   return (
     <>
@@ -200,36 +253,6 @@ function AggregatorModelSelector({
         </div>
       )}
 
-      {effectiveProvider === 'openrouter' && modelId && (
-        <div className="settings-row">
-          <label>Reasoning Effort</label>
-          <select
-            value={normalizeOpenRouterReasoningEffort(openrouterReasoningEffort)}
-            onChange={(e) => onOpenrouterReasoningEffortChange(e.target.value)}
-          >
-            {OPENROUTER_REASONING_EFFORT_OPTIONS.map(option => (
-              <option key={option.value} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-          <small className="settings-hint">
-            {reasoningInfo.hasEndpointMetadata && !reasoningInfo.supportsReasoning
-              ? 'This selected host does not advertise reasoning support; OpenRouter may ignore the setting.'
-              : 'Auto sends OpenRouter max reasoning effort by default.'}
-          </small>
-        </div>
-      )}
-
-      {isCloudAccessProvider(effectiveProvider) && (
-        <CloudReasoningControl
-          provider={effectiveProvider}
-          modelId={modelId}
-          models={models}
-          value={openrouterReasoningEffort}
-          disabled={isRunning}
-          onChange={onOpenrouterReasoningEffortChange}
-        />
-      )}
-
       {/* Local fallback: an LM Studio or vLLM model (not for LM Studio roles) */}
       {effectiveProvider !== 'lm_studio' && lmStudioEnabled && (
         <div className="settings-row">
@@ -295,6 +318,7 @@ export default function AggregatorSettings({
   const [validatorOpenrouterReasoningEffort, setValidatorOpenrouterReasoningEffort] = useState(normalizeOpenRouterReasoningEffort(config.validatorOpenrouterReasoningEffort, config.validatorProvider));
   const [validatorLmStudioFallback, setValidatorLmStudioFallback] = useState(config.validatorLmStudioFallback || null);
   const [validatorSuperchargeEnabled, setValidatorSuperchargeEnabled] = useState(Boolean(config.validatorSuperchargeEnabled));
+  const [validatorTemperature, setValidatorTemperature] = useState(normalizeRoleTemperature(config.validatorTemperature));
   
   // OpenRouter API key status
   const [hasOpenRouterKey, setHasOpenRouterKey] = useState(false);
@@ -339,6 +363,7 @@ export default function AggregatorSettings({
               ...item,
               submitterId: index + 1,
               openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(item.openrouterReasoningEffort, item.provider),
+              temperature: normalizeRoleTemperature(item.temperature),
             }));
             setSubmitterConfigs(normalizedSubmitters);
             submitterConfigsRef.current = normalizedSubmitters;
@@ -348,6 +373,7 @@ export default function AggregatorSettings({
           if (settings.validatorOpenrouterReasoningEffort) setValidatorOpenrouterReasoningEffort(normalizeOpenRouterReasoningEffort(settings.validatorOpenrouterReasoningEffort, settings.validatorProvider));
           if (settings.validatorLmStudioFallback) setValidatorLmStudioFallback(settings.validatorLmStudioFallback);
           if (settings.validatorSuperchargeEnabled !== undefined) setValidatorSuperchargeEnabled(settings.validatorSuperchargeEnabled);
+          setValidatorTemperature(normalizeRoleTemperature(settings.validatorTemperature));
           if (settings.validatorMaxOutput) setValidatorMaxOutput(settings.validatorMaxOutput);
           if (settings.freeOnly !== undefined) setFreeOnly(settings.freeOnly);
           if (settings.freeModelLooping !== undefined) setFreeModelLooping(settings.freeModelLooping);
@@ -405,6 +431,7 @@ export default function AggregatorSettings({
       validatorOpenrouterReasoningEffort,
       validatorLmStudioFallback,
       validatorSuperchargeEnabled,
+      validatorTemperature,
       validatorContextSize: config.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW,
       validatorMaxOutput,
       assistantModel: config.assistantModel || config.validatorModel || '',
@@ -415,6 +442,7 @@ export default function AggregatorSettings({
       assistantContextSize: config.assistantContextSize || config.validatorContextSize || DEFAULT_CONTEXT_WINDOW,
       assistantMaxOutput: config.assistantMaxOutput || validatorMaxOutput,
       assistantSuperchargeEnabled: Boolean(config.assistantSuperchargeEnabled),
+      assistantTemperature: normalizeRoleTemperature(config.assistantTemperature),
       freeOnly,
       freeModelLooping,
       freeModelAutoSelector,
@@ -423,7 +451,7 @@ export default function AggregatorSettings({
       uploadedFiles: config.uploadedFiles || [],
     };
     localStorage.setItem('aggregator_settings', JSON.stringify(settings));
-  }, [isLoaded, config.userPrompt, config.validatorModel, config.validatorContextSize, config.assistantModel, config.assistantProvider, config.assistantOpenrouterProvider, config.assistantOpenrouterReasoningEffort, config.assistantLmStudioFallback, config.assistantContextSize, config.assistantMaxOutput, config.assistantSuperchargeEnabled, numSubmitters, submitterConfigs, validatorProvider, validatorOpenrouterProvider, validatorOpenrouterReasoningEffort, validatorLmStudioFallback, validatorSuperchargeEnabled, validatorMaxOutput, freeOnly, freeModelLooping, freeModelAutoSelector, modelProviders, config.creativityEmphasisBoostEnabled, config.uploadedFiles]);
+  }, [isLoaded, config.userPrompt, config.validatorModel, config.validatorContextSize, config.assistantModel, config.assistantProvider, config.assistantOpenrouterProvider, config.assistantOpenrouterReasoningEffort, config.assistantLmStudioFallback, config.assistantContextSize, config.assistantMaxOutput, config.assistantSuperchargeEnabled, config.assistantTemperature, numSubmitters, submitterConfigs, validatorProvider, validatorOpenrouterProvider, validatorOpenrouterReasoningEffort, validatorLmStudioFallback, validatorSuperchargeEnabled, validatorTemperature, validatorMaxOutput, freeOnly, freeModelLooping, freeModelAutoSelector, modelProviders, config.creativityEmphasisBoostEnabled, config.uploadedFiles]);
 
   useEffect(() => {
     if (lmStudioEnabled) {
@@ -786,7 +814,8 @@ export default function AggregatorSettings({
           lmStudioFallbackId: template.lmStudioFallbackId,
           contextWindow: template.contextWindow,
           maxOutputTokens: template.maxOutputTokens,
-          superchargeEnabled: Boolean(template.superchargeEnabled)
+          superchargeEnabled: Boolean(template.superchargeEnabled),
+          temperature: normalizeRoleTemperature(template.temperature),
         });
       }
     }
@@ -875,7 +904,8 @@ export default function AggregatorSettings({
       lmStudioFallbackId: source.lmStudioFallbackId,
       contextWindow: source.contextWindow,
       maxOutputTokens: source.maxOutputTokens,
-      superchargeEnabled: Boolean(source.superchargeEnabled)
+      superchargeEnabled: Boolean(source.superchargeEnabled),
+      temperature: normalizeRoleTemperature(source.temperature),
     }));
     setSubmitterConfigs(newConfigs);
     submitterConfigsRef.current = newConfigs;
@@ -911,6 +941,7 @@ export default function AggregatorSettings({
     validatorOpenrouterReasoningEffort,
     validatorLmStudioFallback,
     validatorSuperchargeEnabled,
+    validatorTemperature,
     validatorContextSize: config.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW,
     validatorMaxOutput,
     assistantModel: config.assistantModel || config.validatorModel || '',
@@ -921,6 +952,7 @@ export default function AggregatorSettings({
     assistantContextSize: config.assistantContextSize || config.validatorContextSize || DEFAULT_CONTEXT_WINDOW,
     assistantMaxOutput: config.assistantMaxOutput || validatorMaxOutput,
     assistantSuperchargeEnabled: Boolean(config.assistantSuperchargeEnabled),
+    assistantTemperature: normalizeRoleTemperature(config.assistantTemperature),
     freeOnly,
     freeModelLooping,
     freeModelAutoSelector,
@@ -942,12 +974,14 @@ export default function AggregatorSettings({
           ...item,
           submitterId: index + 1,
           openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(item.openrouterReasoningEffort, item.provider),
+          temperature: normalizeRoleTemperature(item.temperature),
         }));
     const nextValidatorProvider = rawSettings.validatorProvider || 'lm_studio';
     const nextValidatorOpenrouterProvider = rawSettings.validatorOpenrouterProvider || null;
     const nextValidatorOpenrouterReasoningEffort = normalizeOpenRouterReasoningEffort(rawSettings.validatorOpenrouterReasoningEffort, rawSettings.validatorProvider);
     const nextValidatorLmStudioFallback = rawSettings.validatorLmStudioFallback || null;
     const nextValidatorSuperchargeEnabled = Boolean(rawSettings.validatorSuperchargeEnabled);
+    const nextValidatorTemperature = normalizeRoleTemperature(rawSettings.validatorTemperature);
     const nextValidatorContextSize = rawSettings.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW;
     const nextValidatorMaxOutput = rawSettings.validatorMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS;
     const nextModelProviders = rawSettings.modelProviders || {};
@@ -960,6 +994,7 @@ export default function AggregatorSettings({
     setValidatorOpenrouterReasoningEffort(nextValidatorOpenrouterReasoningEffort);
     setValidatorLmStudioFallback(nextValidatorLmStudioFallback);
     setValidatorSuperchargeEnabled(nextValidatorSuperchargeEnabled);
+    setValidatorTemperature(nextValidatorTemperature);
     setValidatorMaxOutput(nextValidatorMaxOutput);
     setFreeOnly(rawSettings.freeOnly ?? false);
     setFreeModelLooping(rawSettings.freeModelLooping ?? false);
@@ -980,6 +1015,7 @@ export default function AggregatorSettings({
       validatorOpenrouterReasoningEffort: nextValidatorOpenrouterReasoningEffort,
       validatorLmStudioFallback: nextValidatorLmStudioFallback,
       validatorSuperchargeEnabled: nextValidatorSuperchargeEnabled,
+      validatorTemperature: nextValidatorTemperature,
       validatorContextSize: nextValidatorContextSize,
       validatorMaxOutput: nextValidatorMaxOutput,
       assistantModel: rawSettings.assistantModel || rawSettings.validatorModel || '',
@@ -990,6 +1026,7 @@ export default function AggregatorSettings({
       assistantContextSize: rawSettings.assistantContextSize || nextValidatorContextSize,
       assistantMaxOutput: rawSettings.assistantMaxOutput || nextValidatorMaxOutput,
       assistantSuperchargeEnabled: Boolean(rawSettings.assistantSuperchargeEnabled),
+      assistantTemperature: normalizeRoleTemperature(rawSettings.assistantTemperature),
     };
     setConfig(nextConfig);
 
@@ -1169,72 +1206,81 @@ export default function AggregatorSettings({
                   {effectiveProvider === 'openrouter' && <span className="provider-badge-inline">[OpenRouter]</span>}
                 </h5>
 
-                  <AggregatorModelSelector
-                    isRunning={isRunning}
-                    provider={cfg.provider}
-                    modelId={cfg.modelId}
-                    openrouterProvider={cfg.openrouterProvider}
-                    openrouterReasoningEffort={cfg.openrouterReasoningEffort}
-                    lmStudioFallbackId={cfg.lmStudioFallbackId}
-                    onProviderChange={(p) => updateSubmitterConfig(cfg.submitterId, 'provider', p)}
-                    onModelChange={(m) => handleSubmitterModelChange(cfg.submitterId, m)}
-                    onOpenrouterProviderChange={(p) => handleSubmitterOpenRouterProviderChange(cfg.submitterId, p)}
-                    onOpenrouterReasoningEffortChange={(effort) => updateSubmitterConfig(cfg.submitterId, 'openrouterReasoningEffort', effort)}
-                    onFallbackChange={(f) => updateSubmitterConfig(cfg.submitterId, 'lmStudioFallbackId', f)}
-                    lmStudioEnabled={lmStudioEnabled}
-                    hasOpenRouterKey={hasOpenRouterKey}
-                    lmStudioModels={lmStudioModels}
-                    openRouterModels={openRouterModels}
-                    oauthModelsByProvider={oauthModelsByProvider}
-                    configuredOAuthProviders={configuredOAuthProviders}
-                    oauthStatusByProvider={oauthStatusByProvider}
-                    modelProviders={modelProviders}
-                  />
-
-                  <div className="settings-row">
-                    <label>Context Window</label>
-                    <input
-                      type="number"
-                      value={cfg.contextWindow}
-                      onChange={(e) => updateSubmitterConfig(cfg.submitterId, 'contextWindow', parseInt(e.target.value))}
-                      min="4096"
-                      max="50000000"
-                      step="1024"
-                    />
-                    <TokenCountNote provider={cfg.provider} modelId={cfg.modelId} contextWindow={cfg.contextWindow} />
-                  </div>
-
-                  <div className="settings-row">
-                    <label>Max Output Tokens</label>
-                    <input
-                      type="number"
-                      value={cfg.maxOutputTokens}
-                      onChange={(e) => updateSubmitterConfig(cfg.submitterId, 'maxOutputTokens', parseInt(e.target.value))}
-                      min="1000"
-                      max="50000000"
-                      step="1000"
-                    />
-                  </div>
-
-                  <div className="settings-row settings-row--inline-checkbox">
-                    <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(cfg.superchargeEnabled)}
-                        onChange={(e) => updateSubmitterConfig(cfg.submitterId, 'superchargeEnabled', e.target.checked)}
+                  <AdvancedLast
+                    selector={(
+                      <AggregatorModelSelector
+                        roleName={`Submitter ${idx + 1}`}
+                        isRunning={isRunning}
+                        provider={cfg.provider}
+                        modelId={cfg.modelId}
+                        openrouterProvider={cfg.openrouterProvider}
+                        openrouterReasoningEffort={cfg.openrouterReasoningEffort}
+                        lmStudioFallbackId={cfg.lmStudioFallbackId}
+                        onProviderChange={(p) => updateSubmitterConfig(cfg.submitterId, 'provider', p)}
+                        onModelChange={(m) => handleSubmitterModelChange(cfg.submitterId, m)}
+                        onOpenrouterProviderChange={(p) => handleSubmitterOpenRouterProviderChange(cfg.submitterId, p)}
+                        onOpenrouterReasoningEffortChange={(effort) => updateSubmitterConfig(cfg.submitterId, 'openrouterReasoningEffort', effort)}
+                        onFallbackChange={(f) => updateSubmitterConfig(cfg.submitterId, 'lmStudioFallbackId', f)}
+                        temperature={cfg.temperature}
+                        onTemperatureChange={(value) => updateSubmitterConfig(cfg.submitterId, 'temperature', value)}
+                        showDuplicateTemperatureNote={submitterConfigs.length > 1}
+                        lmStudioEnabled={lmStudioEnabled}
+                        hasOpenRouterKey={hasOpenRouterKey}
+                        lmStudioModels={lmStudioModels}
+                        openRouterModels={openRouterModels}
+                        oauthModelsByProvider={oauthModelsByProvider}
+                        configuredOAuthProviders={configuredOAuthProviders}
+                        oauthStatusByProvider={oauthStatusByProvider}
+                        modelProviders={modelProviders}
                       />
-                      <HelpTooltip
-                        label="Learn about Supercharge"
-                        buttonContent="Supercharge"
-                        buttonClassName="help-tooltip-btn--text"
-                        popupClassName="help-tooltip-popup--fixed"
-                        useFixedPosition
-                      >
-                        {SUPERCHARGE_TOOLTIP}
-                      </HelpTooltip>
-                    </label>
-                    <UsageLevelBadge featureId="roles.supercharge" />
-                  </div>
+                    )}
+                  >
+
+                    <div className="settings-row">
+                      <label>Context Window</label>
+                      <input
+                        type="number"
+                        value={cfg.contextWindow}
+                        onChange={(e) => updateSubmitterConfig(cfg.submitterId, 'contextWindow', parseInt(e.target.value))}
+                        min="4096"
+                        max="50000000"
+                        step="1024"
+                      />
+                      <TokenCountNote provider={cfg.provider} modelId={cfg.modelId} contextWindow={cfg.contextWindow} />
+                    </div>
+
+                    <div className="settings-row">
+                      <label>Max Output Tokens</label>
+                      <input
+                        type="number"
+                        value={cfg.maxOutputTokens}
+                        onChange={(e) => updateSubmitterConfig(cfg.submitterId, 'maxOutputTokens', parseInt(e.target.value))}
+                        min="1000"
+                        max="50000000"
+                        step="1000"
+                      />
+                    </div>
+
+                    <div className="settings-row settings-row--inline-checkbox">
+                      <label className="settings-checkbox-label settings-checkbox-label--supercharge">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(cfg.superchargeEnabled)}
+                          onChange={(e) => updateSubmitterConfig(cfg.submitterId, 'superchargeEnabled', e.target.checked)}
+                        />
+                        <HelpTooltip
+                          label="Learn about Supercharge"
+                          buttonContent="Supercharge"
+                          buttonClassName="help-tooltip-btn--text"
+                          popupClassName="help-tooltip-popup--fixed"
+                          useFixedPosition
+                        >
+                          {SUPERCHARGE_TOOLTIP}
+                        </HelpTooltip>
+                      </label>
+                      <UsageLevelBadge featureId="roles.supercharge" />
+                    </div>
+                  </AdvancedLast>
               </div>
                 );
               })()
@@ -1257,104 +1303,115 @@ export default function AggregatorSettings({
                 {validatorProvider === 'openrouter' && <span className="provider-badge-inline">[OpenRouter]</span>}
               </h5>
 
-              <AggregatorModelSelector
-                isRunning={isRunning}
-                provider={validatorProvider}
-                modelId={config.validatorModel}
-                openrouterProvider={validatorOpenrouterProvider}
-                openrouterReasoningEffort={validatorOpenrouterReasoningEffort}
-                lmStudioFallbackId={validatorLmStudioFallback}
-                onProviderChange={updateValidatorProvider}
-                onModelChange={handleValidatorModelChange}
-                onOpenrouterProviderChange={handleValidatorOpenRouterProviderChange}
-                onOpenrouterReasoningEffortChange={(effort) => {
-                  const normalized = normalizeOpenRouterReasoningEffort(effort, validatorProvider);
-                  setValidatorOpenrouterReasoningEffort(normalized);
-                  setConfig({ ...config, validatorOpenrouterReasoningEffort: normalized });
-                }}
-                onFallbackChange={(f) => {
-                  setValidatorLmStudioFallback(f);
-                  setConfig({ ...config, validatorLmStudioFallback: f });
-                }}
-                label="Validator Model"
-                lmStudioEnabled={lmStudioEnabled}
-                hasOpenRouterKey={hasOpenRouterKey}
-                lmStudioModels={lmStudioModels}
-                openRouterModels={openRouterModels}
-                oauthModelsByProvider={oauthModelsByProvider}
-                configuredOAuthProviders={configuredOAuthProviders}
-                oauthStatusByProvider={oauthStatusByProvider}
-                modelProviders={modelProviders}
-              />
-
-              <div className="settings-row">
-                <label>Context Window</label>
-                <input
-                  type="number"
-                  value={config.validatorContextSize}
-                  onChange={(e) => {
-                    const parsed = parseInt(e.target.value);
-                    setConfig({ ...config, validatorContextSize: isNaN(parsed) ? '' : parsed });
-                  }}
-                  min="4096"
-                  max="50000000"
-                  step="1024"
-                />
-                <TokenCountNote
-                  provider={validatorProvider}
-                  modelId={config.validatorModel}
-                  contextWindow={config.validatorContextSize}
-                />
-              </div>
-
-              <div className="settings-row">
-                <label>
-                  Max Output Tokens{' '}
-                  <HelpTooltip
-                    label="Learn about validator max output tokens"
-                    anchorClassName="help-tooltip-anchor--inline"
-                    buttonContent="?"
-                  >
-                    Uses the max output token setting you enter here. OpenRouter and Codex selections auto-fill from provider metadata when available.
-                  </HelpTooltip>
-                </label>
-                <input
-                  type="number"
-                  value={validatorMaxOutput}
-                  onChange={(e) => {
-                    const parsed = parseInt(e.target.value);
-                    const value = isNaN(parsed) ? '' : parsed;
-                    setValidatorMaxOutput(value);
-                    setConfig({ ...config, validatorMaxOutput: value });
-                  }}
-                  min="1000"
-                  max="50000000"
-                  step="1000"
-                />
-              </div>
-
-              <div className="settings-row settings-row--inline-checkbox">
-                <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-                  <input
-                    type="checkbox"
-                    checked={validatorSuperchargeEnabled}
-                    onChange={(e) => {
-                      setValidatorSuperchargeEnabled(e.target.checked);
-                      setConfig({ ...config, validatorSuperchargeEnabled: e.target.checked });
+              <AdvancedLast
+                selector={(
+                  <AggregatorModelSelector
+                    isRunning={isRunning}
+                    provider={validatorProvider}
+                    modelId={config.validatorModel}
+                    openrouterProvider={validatorOpenrouterProvider}
+                    openrouterReasoningEffort={validatorOpenrouterReasoningEffort}
+                    lmStudioFallbackId={validatorLmStudioFallback}
+                    onProviderChange={updateValidatorProvider}
+                    onModelChange={handleValidatorModelChange}
+                    onOpenrouterProviderChange={handleValidatorOpenRouterProviderChange}
+                    onOpenrouterReasoningEffortChange={(effort) => {
+                      const normalized = normalizeOpenRouterReasoningEffort(effort, validatorProvider);
+                      setValidatorOpenrouterReasoningEffort(normalized);
+                      setConfig({ ...config, validatorOpenrouterReasoningEffort: normalized });
                     }}
+                    onFallbackChange={(f) => {
+                      setValidatorLmStudioFallback(f);
+                      setConfig({ ...config, validatorLmStudioFallback: f });
+                    }}
+                    temperature={validatorTemperature}
+                    onTemperatureChange={(value) => {
+                      setValidatorTemperature(value);
+                      setConfig({ ...config, validatorTemperature: value });
+                    }}
+                    label="Validator Model"
+                    roleName="Validator"
+                    lmStudioEnabled={lmStudioEnabled}
+                    hasOpenRouterKey={hasOpenRouterKey}
+                    lmStudioModels={lmStudioModels}
+                    openRouterModels={openRouterModels}
+                    oauthModelsByProvider={oauthModelsByProvider}
+                    configuredOAuthProviders={configuredOAuthProviders}
+                    oauthStatusByProvider={oauthStatusByProvider}
+                    modelProviders={modelProviders}
                   />
-                  <HelpTooltip
-                    label="Learn about Supercharge"
-                    buttonContent="Supercharge"
-                    buttonClassName="help-tooltip-btn--text"
-                    popupClassName="help-tooltip-popup--fixed"
-                    useFixedPosition
-                  >
-                    {SUPERCHARGE_TOOLTIP}
-                  </HelpTooltip>
-                </label>
-                <UsageLevelBadge featureId="roles.supercharge" />
-              </div>
+                )}
+              >
+
+                <div className="settings-row">
+                  <label>Context Window</label>
+                  <input
+                    type="number"
+                    value={config.validatorContextSize}
+                    onChange={(e) => {
+                      const parsed = parseInt(e.target.value);
+                      setConfig({ ...config, validatorContextSize: isNaN(parsed) ? '' : parsed });
+                    }}
+                    min="4096"
+                    max="50000000"
+                    step="1024"
+                  />
+                  <TokenCountNote
+                    provider={validatorProvider}
+                    modelId={config.validatorModel}
+                    contextWindow={config.validatorContextSize}
+                  />
+                </div>
+
+                <div className="settings-row">
+                  <label>
+                    Max Output Tokens{' '}
+                    <HelpTooltip
+                      label="Learn about validator max output tokens"
+                      anchorClassName="help-tooltip-anchor--inline"
+                      buttonContent="?"
+                    >
+                      Uses the max output token setting you enter here. OpenRouter and Codex selections auto-fill from provider metadata when available.
+                    </HelpTooltip>
+                  </label>
+                  <input
+                    type="number"
+                    value={validatorMaxOutput}
+                    onChange={(e) => {
+                      const parsed = parseInt(e.target.value);
+                      const value = isNaN(parsed) ? '' : parsed;
+                      setValidatorMaxOutput(value);
+                      setConfig({ ...config, validatorMaxOutput: value });
+                    }}
+                    min="1000"
+                    max="50000000"
+                    step="1000"
+                  />
+                </div>
+
+                <div className="settings-row settings-row--inline-checkbox">
+                  <label className="settings-checkbox-label settings-checkbox-label--supercharge">
+                    <input
+                      type="checkbox"
+                      checked={validatorSuperchargeEnabled}
+                      onChange={(e) => {
+                        setValidatorSuperchargeEnabled(e.target.checked);
+                        setConfig({ ...config, validatorSuperchargeEnabled: e.target.checked });
+                      }}
+                    />
+                    <HelpTooltip
+                      label="Learn about Supercharge"
+                      buttonContent="Supercharge"
+                      buttonClassName="help-tooltip-btn--text"
+                      popupClassName="help-tooltip-popup--fixed"
+                      useFixedPosition
+                    >
+                      {SUPERCHARGE_TOOLTIP}
+                    </HelpTooltip>
+                  </label>
+                  <UsageLevelBadge featureId="roles.supercharge" />
+                </div>
+              </AdvancedLast>
             </div>
           </div>
 
@@ -1378,108 +1435,116 @@ export default function AggregatorSettings({
                 </p>
               )}
               <fieldset disabled={!assistantMemoryEnabled} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
-                <AggregatorModelSelector
-                  isRunning={isRunning}
-                  provider={config.assistantProvider || validatorProvider}
-                  modelId={config.assistantModel || config.validatorModel || ''}
-                  openrouterProvider={config.assistantOpenrouterProvider || null}
-                  openrouterReasoningEffort={config.assistantOpenrouterReasoningEffort || validatorOpenrouterReasoningEffort}
-                  lmStudioFallbackId={config.assistantLmStudioFallback || null}
-                  onProviderChange={(provider) => setConfig({
-                    ...config,
-                    assistantProvider: provider,
-                    assistantModel: '',
-                    assistantOpenrouterProvider: null,
-                    assistantOpenrouterReasoningEffort: DEFAULT_OPENROUTER_REASONING_EFFORT,
-                    assistantLmStudioFallback: null,
-                  })}
-                  onModelChange={async (modelId) => {
-                    const next = {
-                      ...config,
-                      assistantModel: modelId,
-                      assistantOpenrouterProvider: null,
-                      assistantOpenrouterReasoningEffort: DEFAULT_OPENROUTER_REASONING_EFFORT,
-                    };
-                    const provider = config.assistantProvider || validatorProvider;
-                    if (modelId && (provider === 'openrouter' || isCloudAccessProvider(provider))) {
-                      const autoSettings = provider === 'openrouter'
-                        ? await getAutoSettingsForModel(modelId, null)
-                        : getCloudAccessAutoSettingsForModel(provider, modelId);
-                      if (autoSettings?.contextWindowKnown) next.assistantContextSize = autoSettings.contextWindow;
-                      if (autoSettings?.outputCapKnown) next.assistantMaxOutput = autoSettings.maxOutputTokens;
-                    }
-                    setConfig(next);
-                  }}
-                  onOpenrouterProviderChange={async (providerName) => {
-                    const next = { ...config, assistantOpenrouterProvider: providerName };
-                    if (config.assistantModel) {
-                      const autoSettings = await getAutoSettingsForModel(config.assistantModel, providerName);
-                      if (autoSettings?.contextWindowKnown) next.assistantContextSize = autoSettings.contextWindow;
-                      if (autoSettings?.outputCapKnown) next.assistantMaxOutput = autoSettings.maxOutputTokens;
-                    }
-                    setConfig(next);
-                  }}
-                  onOpenrouterReasoningEffortChange={(effort) => setConfig({
-                    ...config,
-                    assistantOpenrouterReasoningEffort: normalizeOpenRouterReasoningEffort(effort, config.assistantProvider || validatorProvider),
-                  })}
-                  onFallbackChange={(fallback) => setConfig({ ...config, assistantLmStudioFallback: fallback })}
-                  label="Assistant Model"
-                  lmStudioEnabled={lmStudioEnabled}
-                  hasOpenRouterKey={hasOpenRouterKey}
-                  lmStudioModels={lmStudioModels}
-                  openRouterModels={openRouterModels}
-                  oauthModelsByProvider={oauthModelsByProvider}
-                  configuredOAuthProviders={configuredOAuthProviders}
-                  oauthStatusByProvider={oauthStatusByProvider}
-                  modelProviders={modelProviders}
-                />
-                <div className="settings-row">
-                  <label>Context Window</label>
-                  <input
-                    type="number"
-                    value={config.assistantContextSize || config.validatorContextSize || DEFAULT_CONTEXT_WINDOW}
-                    onChange={(e) => setConfig({ ...config, assistantContextSize: parseInt(e.target.value) || '' })}
-                    min="4096"
-                    max="50000000"
-                    step="1024"
-                  />
-                  <TokenCountNote
-                    provider={config.assistantProvider || validatorProvider}
-                    modelId={config.assistantModel || config.validatorModel || ''}
-                    contextWindow={config.assistantContextSize || config.validatorContextSize}
-                  />
-                </div>
-                <div className="settings-row">
-                  <label>Max Output Tokens</label>
-                  <input
-                    type="number"
-                    value={config.assistantMaxOutput || validatorMaxOutput}
-                    onChange={(e) => setConfig({ ...config, assistantMaxOutput: parseInt(e.target.value) || '' })}
-                    min="1000"
-                    max="50000000"
-                    step="1000"
-                  />
-                </div>
-                <div className="settings-row settings-row--inline-checkbox">
-                  <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(config.assistantSuperchargeEnabled)}
-                      onChange={(e) => setConfig({ ...config, assistantSuperchargeEnabled: e.target.checked })}
+                <AdvancedLast
+                  selector={(
+                    <AggregatorModelSelector
+                      isRunning={isRunning}
+                      provider={config.assistantProvider || validatorProvider}
+                      modelId={config.assistantModel || config.validatorModel || ''}
+                      openrouterProvider={config.assistantOpenrouterProvider || null}
+                      openrouterReasoningEffort={config.assistantOpenrouterReasoningEffort || validatorOpenrouterReasoningEffort}
+                      lmStudioFallbackId={config.assistantLmStudioFallback || null}
+                      temperature={config.assistantTemperature}
+                      onTemperatureChange={(value) => setConfig({ ...config, assistantTemperature: value })}
+                      onProviderChange={(provider) => setConfig({
+                        ...config,
+                        assistantProvider: provider,
+                        assistantModel: '',
+                        assistantOpenrouterProvider: null,
+                        assistantOpenrouterReasoningEffort: DEFAULT_OPENROUTER_REASONING_EFFORT,
+                        assistantLmStudioFallback: null,
+                      })}
+                      onModelChange={async (modelId) => {
+                        const next = {
+                          ...config,
+                          assistantModel: modelId,
+                          assistantOpenrouterProvider: null,
+                          assistantOpenrouterReasoningEffort: DEFAULT_OPENROUTER_REASONING_EFFORT,
+                        };
+                        const provider = config.assistantProvider || validatorProvider;
+                        if (modelId && (provider === 'openrouter' || isCloudAccessProvider(provider))) {
+                          const autoSettings = provider === 'openrouter'
+                            ? await getAutoSettingsForModel(modelId, null)
+                            : getCloudAccessAutoSettingsForModel(provider, modelId);
+                          if (autoSettings?.contextWindowKnown) next.assistantContextSize = autoSettings.contextWindow;
+                          if (autoSettings?.outputCapKnown) next.assistantMaxOutput = autoSettings.maxOutputTokens;
+                        }
+                        setConfig(next);
+                      }}
+                      onOpenrouterProviderChange={async (providerName) => {
+                        const next = { ...config, assistantOpenrouterProvider: providerName };
+                        if (config.assistantModel) {
+                          const autoSettings = await getAutoSettingsForModel(config.assistantModel, providerName);
+                          if (autoSettings?.contextWindowKnown) next.assistantContextSize = autoSettings.contextWindow;
+                          if (autoSettings?.outputCapKnown) next.assistantMaxOutput = autoSettings.maxOutputTokens;
+                        }
+                        setConfig(next);
+                      }}
+                      onOpenrouterReasoningEffortChange={(effort) => setConfig({
+                        ...config,
+                        assistantOpenrouterReasoningEffort: normalizeOpenRouterReasoningEffort(effort, config.assistantProvider || validatorProvider),
+                      })}
+                      onFallbackChange={(fallback) => setConfig({ ...config, assistantLmStudioFallback: fallback })}
+                      label="Assistant Model"
+                      roleName="Assistant"
+                      lmStudioEnabled={lmStudioEnabled}
+                      hasOpenRouterKey={hasOpenRouterKey}
+                      lmStudioModels={lmStudioModels}
+                      openRouterModels={openRouterModels}
+                      oauthModelsByProvider={oauthModelsByProvider}
+                      configuredOAuthProviders={configuredOAuthProviders}
+                      oauthStatusByProvider={oauthStatusByProvider}
+                      modelProviders={modelProviders}
                     />
-                    <HelpTooltip
-                      label="Learn about Supercharge"
-                      buttonContent="Supercharge"
-                      buttonClassName="help-tooltip-btn--text"
-                      popupClassName="help-tooltip-popup--fixed"
-                      useFixedPosition
-                    >
-                      {SUPERCHARGE_TOOLTIP}
-                    </HelpTooltip>
-                  </label>
-                  <UsageLevelBadge featureId="roles.supercharge" />
-                </div>
+                  )}
+                >
+                  <div className="settings-row">
+                    <label>Context Window</label>
+                    <input
+                      type="number"
+                      value={config.assistantContextSize || config.validatorContextSize || DEFAULT_CONTEXT_WINDOW}
+                      onChange={(e) => setConfig({ ...config, assistantContextSize: parseInt(e.target.value) || '' })}
+                      min="4096"
+                      max="50000000"
+                      step="1024"
+                    />
+                    <TokenCountNote
+                      provider={config.assistantProvider || validatorProvider}
+                      modelId={config.assistantModel || config.validatorModel || ''}
+                      contextWindow={config.assistantContextSize || config.validatorContextSize}
+                    />
+                  </div>
+                  <div className="settings-row">
+                    <label>Max Output Tokens</label>
+                    <input
+                      type="number"
+                      value={config.assistantMaxOutput || validatorMaxOutput}
+                      onChange={(e) => setConfig({ ...config, assistantMaxOutput: parseInt(e.target.value) || '' })}
+                      min="1000"
+                      max="50000000"
+                      step="1000"
+                    />
+                  </div>
+                  <div className="settings-row settings-row--inline-checkbox">
+                    <label className="settings-checkbox-label settings-checkbox-label--supercharge">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(config.assistantSuperchargeEnabled)}
+                        onChange={(e) => setConfig({ ...config, assistantSuperchargeEnabled: e.target.checked })}
+                      />
+                      <HelpTooltip
+                        label="Learn about Supercharge"
+                        buttonContent="Supercharge"
+                        buttonClassName="help-tooltip-btn--text"
+                        popupClassName="help-tooltip-popup--fixed"
+                        useFixedPosition
+                      >
+                        {SUPERCHARGE_TOOLTIP}
+                      </HelpTooltip>
+                    </label>
+                    <UsageLevelBadge featureId="roles.supercharge" />
+                  </div>
+                </AdvancedLast>
               </fieldset>
             </div>
           </div>

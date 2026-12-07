@@ -73,6 +73,23 @@ describe('shared activity normalization', () => {
     expect(hasRecentActivityDuplicate([first], later)).toBe(false);
   });
 
+  test('keeps a secondary proof model attempt that repeats the primary attempt number', () => {
+    const attempt = (data) => ({
+      event: 'proof_attempt_started',
+      data: { run_id: 'run-1', source_id: 'topic-1', theorem_id: 'thm-a', attempt: 1, ...data },
+    });
+    const primary = attempt({ competitor_index: 0 });
+    const secondary = attempt({ competitor_index: 1 });
+    expect(getActivityIdentity(primary)).toBe(getActivityIdentity(attempt({})));
+    expect(hasRecentActivityDuplicate([primary], secondary)).toBe(false);
+    expect(hasRecentActivityDuplicate([primary, secondary], attempt({ competitor_index: 1 }))).toBe(true);
+    // The backend's own identity, when present, already separates the two models.
+    const withIds = [primary, secondary].map((event, index) => ({
+      ...event, data: { ...event.data, activity_id: `proof_attempt_started:${index}` },
+    }));
+    expect(hasRecentActivityDuplicate([withIds[0]], withIds[1])).toBe(false);
+  });
+
   test('formats validator decisions identically and safely with absent feedback', () => {
     expect(formatValidatorDecisionActivity({
       type: 'compiler_rejection',

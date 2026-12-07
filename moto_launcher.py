@@ -53,6 +53,10 @@ from moto_updater import (
     register_active_instance,
     save_last_instance_record,
     show_yes_no_dialog,
+    windows_kernel32,
+    windows_process_handle,
+    windows_process_table,
+    windows_process_times,
     write_update_notice,
 )
 
@@ -2648,18 +2652,163 @@ def read_log_tail(log_path: str | None, *, max_lines: int = 30) -> str:
     return f"\n\nRecent backend log:\n{tail}" if tail else ""
 
 
+def _windows_process_io_operations(handle) -> int | None:
+    """Return the read plus write operations one Windows process has made."""
+    import ctypes
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("read_operations", ctypes.c_ulonglong),
+            ("write_operations", ctypes.c_ulonglong),
+            ("other_operations", ctypes.c_ulonglong),
+            ("read_bytes", ctypes.c_ulonglong),
+            ("write_bytes", ctypes.c_ulonglong),
+            ("other_bytes", ctypes.c_ulonglong),
+        ]
+
+    counters = IoCounters()
+    if not windows_kernel32().GetProcessIoCounters(handle, ctypes.byref(counters)):
+        return None
+    return int(counters.read_operations) + int(counters.write_operations)
+
+
+def _windows_process_usage(pid: int) -> tuple[int, int, int] | None:
+    """Return (creation time, CPU time, I/O operations) for one Windows process."""
+    try:
+        with windows_process_handle(pid) as handle:
+            if handle is None:
+                return None
+            times = windows_process_times(handle)
+            io_operations = _windows_process_io_operations(handle)
+    except (AttributeError, OSError, ValueError):
+        return None
+    if times is None:
+        return None
+    return times[0], times[1], io_operations or 0
+
+
+def _windows_descendant_pids(pid: int) -> list[int]:
+    """Return the PIDs whose recorded parent chain leads to `pid`."""
+    table = windows_process_table() or {}
+    children: dict[int, list[int]] = {}
+    for child_pid, (parent_pid, _name) in table.items():
+        if child_pid != parent_pid:
+            children.setdefault(parent_pid, []).append(child_pid)
+    found: list[int] = []
+    pending = list(children.get(pid, []))
+    while pending:
+        child_pid = pending.pop()
+        if child_pid in found or child_pid == pid:
+            continue
+        found.append(child_pid)
+        pending.extend(children.get(child_pid, []))
+    return found
+
+
+def process_activity_sample(pid: int) -> tuple[float, int] | None:
+    """Return (CPU seconds, file I/O operations) a process has used so far.
+
+    On Windows this includes the process's children, because a virtual
+    environment's python.exe only starts the real interpreter as a child.
+    Returns None when the platform or process cannot be measured.
+    """
+    if pid <= 0:
+        return None
+    if sys.platform == "win32":
+        root = _windows_process_usage(pid)
+        if root is None:
+            return None
+        root_created, cpu_time, io_operations = root
+        for child_pid in _windows_descendant_pids(pid):
+            child = _windows_process_usage(child_pid)
+            # A process whose parent PID merely matches an older process that
+            # held this PID was created before it and is not a real child.
+            if child is not None and child[0] >= root_created:
+                cpu_time += child[1]
+                io_operations += child[2]
+        return cpu_time / 10_000_000, io_operations
+    if sys.platform.startswith("linux"):
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        # Fields after the parenthesised command name start at field 3 (state);
+        # fields 14 and 15 are user and system CPU time in clock ticks.
+        fields = stat_text.rpartition(")")[2].split()
+        try:
+            ticks = int(fields[11]) + int(fields[12])
+            ticks_per_second = os.sysconf("SC_CLK_TCK") or 100
+        except (IndexError, ValueError, OSError):
+            return None
+        io_operations = 0
+        with contextlib.suppress(OSError, ValueError):
+            for line in Path(f"/proc/{pid}/io").read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() in {"syscr", "syscw"}:
+                    io_operations += int(value)
+        return ticks / ticks_per_second, io_operations
+    return None
+
+
+# The backend counts as still starting while it keeps using at least this much
+# CPU time per activity sample, or does any file I/O.
+_BACKEND_STARTUP_MIN_CPU_SECONDS = 0.05
+
+
 def wait_for_backend_health(
     backend_url: str,
     backend_service: LaunchedService,
     *,
     timeout_seconds: float = 45.0,
+    max_wait_seconds: float = 300.0,
     poll_interval_seconds: float = 0.25,
+    activity_interval_seconds: float = 1.0,
+    progress_notice_seconds: float = 15.0,
 ) -> dict:
-    """Wait for the launched backend's readiness endpoint or fail with diagnostics."""
+    """Wait for the launched backend's readiness endpoint or fail with diagnostics.
+
+    A slow or busy computer (for example one syncing or virus-scanning freshly
+    updated files) can need longer than `timeout_seconds` to load the backend.
+    The wait therefore continues while the backend process keeps using CPU or
+    reading and writing files, and fails once it has been idle for
+    `timeout_seconds` or the whole wait reaches `max_wait_seconds`. When the
+    process cannot be measured (including a Linux terminal launch, whose PID is
+    the terminal program rather than the backend), the wait ends after
+    `timeout_seconds`.
+    """
     health_url = f"{backend_url.rstrip('/')}/api/health"
-    deadline = time.monotonic() + timeout_seconds
+    started = time.monotonic()
+    hard_deadline = started + max(timeout_seconds, max_wait_seconds)
+    measured_pid = backend_service.pid if backend_service.mode != "terminal" else 0
+    last_activity = started
+    saw_activity = False
+    last_sample = process_activity_sample(measured_pid)
+    next_sample_at = started + activity_interval_seconds
+    next_notice_at = started + timeout_seconds
     last_error = "no response"
-    while time.monotonic() < deadline:
+    while True:
+        now = time.monotonic()
+        if now >= next_sample_at:
+            sample = process_activity_sample(measured_pid)
+            if sample is not None and last_sample is not None and (
+                sample[0] - last_sample[0] >= _BACKEND_STARTUP_MIN_CPU_SECONDS
+                or sample[1] > last_sample[1]
+            ):
+                last_activity = now
+                saw_activity = True
+            if sample is not None:
+                last_sample = sample
+            next_sample_at = now + activity_interval_seconds
+        deadline = min(hard_deadline, last_activity + timeout_seconds)
+        if now >= deadline:
+            break
+        if now >= next_notice_at:
+            cprint(
+                f"Backend is still starting after {now - started:.0f} seconds. It is still working, "
+                f"so the launcher keeps waiting (up to {max_wait_seconds:g} seconds).",
+                YELLOW,
+            )
+            next_notice_at = now + progress_notice_seconds
         if not is_pid_running(backend_service.pid):
             log_hint = f" Check backend log: {backend_service.log_path}" if backend_service.log_path else ""
             raise RuntimeError(
@@ -2676,9 +2825,19 @@ def wait_for_backend_health(
         except (OSError, URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
             last_error = str(exc)
         time.sleep(poll_interval_seconds)
+    elapsed = time.monotonic() - started
+    if not saw_activity:
+        reason = f"within {timeout_seconds:g} seconds"
+    elif last_activity + timeout_seconds <= hard_deadline:
+        reason = (
+            f"within {elapsed:.0f} seconds; it stopped making progress for "
+            f"{timeout_seconds:g} seconds"
+        )
+    else:
+        reason = f"within the {max(timeout_seconds, max_wait_seconds):g} second limit"
     log_hint = f" Backend log: {backend_service.log_path}" if backend_service.log_path else ""
     raise RuntimeError(
-        f"{backend_service.title} did not become healthy within {timeout_seconds:g} seconds "
+        f"{backend_service.title} did not become healthy {reason} "
         f"({last_error}).{log_hint}{read_log_tail(backend_service.log_path)}"
     )
 

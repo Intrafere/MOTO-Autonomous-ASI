@@ -1868,6 +1868,11 @@ class ProofVerificationStage:
                         attempts=[],
                     )
                 phase_a_user_prompt = await refresh_user_prompt()
+                if local_save:
+                    # A secondary gets the canonical prompt, without the verified-proof block.
+                    await local_save({"context_revision": (
+                        "base_prompt_only" if competitor_index
+                        else str(proof_context_revision) if proof_context_revision is not None else None)})
 
                 async def record_attempts(updated_candidate: ProofCandidate, attempts: list[ProofAttemptFeedback]) -> None:
                     if local_save:
@@ -1893,13 +1898,26 @@ class ProofVerificationStage:
                     await save_checkpoint("running")
 
                 effective_routes = list((local_state or {}).get("effective_routes", []))
+                # Usage of a record resumed from before usage was recorded stays unknown.
+                usage_total = (local_state or {}).get("usage")
+                if usage_total is None and not (local_state or {}).get("attempts"):
+                    usage_total = {}
 
                 async def record_route(metadata):
-                    from backend.autonomous.core.proof_competition_reporting import observed_route
+                    nonlocal usage_total
+                    from backend.autonomous.core.proof_competition_reporting import add_usage, observed_route
+                    if not local_save:
+                        return
+                    update = {}
                     observed = observed_route(metadata)
-                    if local_save and observed and observed not in effective_routes:
+                    if observed and observed not in effective_routes:
                         effective_routes.append(observed)
-                        await local_save({"effective_routes": effective_routes[:100]})
+                        update["effective_routes"] = effective_routes[:100]
+                    if usage_total is not None and isinstance(metadata.get("usage"), dict):
+                        usage_total = add_usage(usage_total, metadata["usage"])
+                        update["usage"] = usage_total
+                    if update:
+                        await local_save(update)
 
                 async def record_start(attempt_number, strategy):
                     if local_save:
@@ -1908,7 +1926,9 @@ class ProofVerificationStage:
                 return await self._run_lean_pipeline_for_candidate(
                     theorem_candidate=(ProofCandidate.model_validate(local_state["prepared_candidate"])
                         if local_state and local_state.get("prepared_candidate") else theorem_candidate),
-                    base_event={**base_event, **({"competitor_index": competitor_index} if competition.enabled else {})},
+                    # Attempt activity names the proof model that made the attempt.
+                    base_event={**base_event, **({"competitor_index": competitor_index,
+                                                  "competitor_model": local_model} if competition.enabled else {})},
                     proof_label=proof_label,
                     user_prompt=(canonical_user_prompt if competitor_index else phase_a_user_prompt),
                     source_type=source_type,
@@ -2298,6 +2318,12 @@ class ProofVerificationStage:
                                 if should_stop and should_stop():
                                     raise asyncio.CancelledError()
                         if not integrity.valid:
+                            # Lean accepted it, but it is not a proof: never a benchmark win.
+                            if competition_reporter and outcome.competition_winner:
+                                await competition_reporter.integrity_rejected(
+                                    winner=outcome.competition_winner,
+                                    category=integrity.category,
+                                )
                             integrity_feedback = ProofAttemptFeedback(
                                 attempt=(attempts[-1].attempt + 1 if attempts else 1),
                                 theorem_id=candidate.theorem_id,
@@ -2477,6 +2503,8 @@ class ProofVerificationStage:
                             await competition_reporter.registered(
                                 winner=outcome.competition_winner,
                                 proof_id=stored_record.proof_id,
+                                alignment_category=integrity.category,
+                                novelty_tier=stored_record.novelty_tier,
                             )
                         is_novel = stored_record.novel
                         is_prompt_novel = is_prompt_injection_novel_tier(stored_record.novelty_tier)

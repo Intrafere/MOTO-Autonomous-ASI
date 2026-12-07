@@ -191,6 +191,7 @@ async def test_well_formed_batch_reply_still_returns_one_decision_per_submission
     assert len(calls) == 1
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 @pytest.mark.asyncio
 async def test_batch_mislabeled_reasoning_key_is_relabeled_and_reported(monkeypatch):
     reported: list = []
@@ -387,6 +388,7 @@ def _accept_all(submissions):
     ]
 
 
+@pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
 @pytest.mark.asyncio
 async def test_coordinator_restores_unusable_batch_and_validates_it_one_at_a_time(monkeypatch):
     batch_sizes: list[int] = []
@@ -424,6 +426,7 @@ async def test_coordinator_restores_unusable_batch_and_validates_it_one_at_a_tim
     assert "rejected" not in VALIDATOR_CONTRACT_EVENT
 
 
+@pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
 @pytest.mark.asyncio
 async def test_coordinator_requeues_single_contract_failure_without_submitter_feedback(monkeypatch):
     calls: list[int] = []

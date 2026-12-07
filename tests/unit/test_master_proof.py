@@ -30,6 +30,7 @@ from backend.shared.lean_scaffold import (
     plan_obligation_replacement,
     resolve_theorem_name,
     scaffold_structure_problem,
+    statement_without_name,
 )
 from backend.shared.models import ProofAttemptFeedback, ProofCandidate
 
@@ -81,6 +82,18 @@ end MOTO.Demo
 
 
 class LeanScaffoldStructureTests(unittest.TestCase):
+    def test_statement_without_name_compares_statements_across_names(self):
+        first = statement_without_name("lemma first (n : Nat) :\n    n + 0 = n", "first")
+        second = statement_without_name("theorem second (n : Nat) : n + 0 = n", "second")
+        self.assertEqual(first, "(n : Nat) : n + 0 = n")
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, statement_without_name("lemma first' (n : Nat) : n = n", "first'"))
+        # A name that only starts with the given name is not stripped.
+        self.assertEqual(
+            statement_without_name("lemma first_b (n : Nat) : n = n", "first"),
+            "lemma first_b (n : Nat) : n = n",
+        )
+
     def test_namespace_qualified_master_name_resolves_to_its_declaration(self):
         self.assertEqual(resolve_theorem_name(NAMESPACED_SCAFFOLD, "MOTO.Demo.master"), "master")
         self.assertEqual(resolve_theorem_name(NAMESPACED_SCAFFOLD, "master"), "master")
@@ -169,6 +182,47 @@ class LeanScaffoldStructureTests(unittest.TestCase):
             problem("lemma step_two : True := by\n  trivial\n\n" + STEP_ONE_PROOF),
         )
 
+    def test_replacement_may_use_only_declarations_above_its_obligation(self):
+        def problem(replacement: str) -> str:
+            return plan_obligation_replacement(SCAFFOLD, "step_one", STEP_ONE_SIG, replacement).problem
+
+        uses_later = problem("lemma step_one (n : Nat) : n + 0 = n := by\n  exact (master n).1")
+        self.assertIn("the proof uses `master`, declared below `step_one`", uses_later)
+        self.assertIn("would be circular", uses_later)
+        self.assertIn(
+            "`step_two`, `master`",
+            problem(
+                "lemma step_one (n : Nat) : n + 0 = n := by\n"
+                "  have := step_two n\n  exact (master n).1"
+            ),
+        )
+        # Mentions in comments or strings, or as part of a qualified name, are not uses.
+        self.assertEqual(
+            problem("-- not via master\nlemma step_one (n : Nat) : n + 0 = n := by\n  simp -- master"),
+            "",
+        )
+        self.assertEqual(problem("lemma step_one (n : Nat) : n + 0 = n := by\n  simp [Foo.master]"), "")
+        # A local fact that reuses a later declaration's name is left for Lean to judge.
+        for local in (
+            "  have master : n + 0 = n := by simp\n  exact master",
+            "  obtain ⟨master, -⟩ : n + 0 = n ∧ True := ⟨by simp, trivial⟩\n  exact master",
+            "  exact (fun master => master) (by simp)",
+        ):
+            self.assertEqual(problem("lemma step_one (n : Nat) : n + 0 = n := by\n" + local), "", local)
+        # An anonymous `have` or a destructured use still cites the later declaration.
+        self.assertIn(
+            "the proof uses `master`",
+            problem("lemma step_one (n : Nat) : n + 0 = n := by\n  obtain ⟨h, -⟩ := master n\n  exact h"),
+        )
+        # A declaration above the obligation stays usable.
+        above = plan_obligation_replacement(
+            SCAFFOLD,
+            "step_two",
+            "lemma step_two (n : Nat) : 0 + n = n",
+            "lemma step_two (n : Nat) :\n    0 + n = n := by\n  have := step_one n\n  simp",
+        )
+        self.assertEqual(above.problem, "")
+
 
     def test_statement_line_starting_with_absolute_value_is_part_of_the_signature(self):
         blocks = {block.name: block for block in parse_blocks(ABS_SCAFFOLD) if block.name}
@@ -246,12 +300,16 @@ class _ScriptedAgent:
         self.scaffold = list(scaffold or [])
         self.obligations = {name: list(items) for name, items in (obligations or {}).items()}
         self.seen_attempt_counts: dict[str, list[int]] = {}
+        self.seen_errors: dict[str, list[list[str]]] = {}
 
     async def propose_scaffold(self, **kwargs):
         return self.scaffold.pop(0)
 
     async def attempt_obligation(self, *, obligation_name, prior_attempts, **kwargs):
         self.seen_attempt_counts.setdefault(obligation_name, []).append(len(prior_attempts))
+        self.seen_errors.setdefault(obligation_name, []).append(
+            [item.error_output for item in prior_attempts]
+        )
         await asyncio.sleep(0)
         script = self.obligations[obligation_name]
         item = script.pop(0) if len(script) > 1 else script[0]
@@ -385,7 +443,7 @@ class MasterProofSolverTests(unittest.IsolatedAsyncioTestCase):
             "lemma aux_a (n : Nat) : n = n := by\n  sorry\n\n" + STEP_ONE_PROOF
         )
         expand_aux = _proof(
-            "lemma aux_b (n : Nat) : n = n := by\n  sorry\n\nlemma aux_a (n : Nat) : n = n := by\n  exact aux_b n"
+            "lemma aux_b (n : Nat) : n * 1 = n := by\n  sorry\n\nlemma aux_a (n : Nat) : n = n := by\n  exact aux_b n"
         )
         agent = _ScriptedAgent(
             scaffold=[_scaffold_submission()],
@@ -393,7 +451,7 @@ class MasterProofSolverTests(unittest.IsolatedAsyncioTestCase):
                 "step_one": [expand_one],
                 "step_two": [_proof(STEP_TWO_PROOF)],
                 "aux_a": [_proof("lemma aux_a (n : Nat) : n = n := by\n  BAD"), expand_aux],
-                "aux_b": [_proof("lemma aux_b (n : Nat) : n = n := by\n  rfl")],
+                "aux_b": [_proof("lemma aux_b (n : Nat) : n * 1 = n := by\n  simp")],
             },
         )
         outcome = await self._solver(agent).run()
@@ -406,6 +464,116 @@ class MasterProofSolverTests(unittest.IsolatedAsyncioTestCase):
         # aux_a failed once and then saw exactly that one feedback entry.
         self.assertEqual(agent.seen_attempt_counts["aux_a"], [0, 1])
         self.assertEqual(agent.seen_attempt_counts["aux_b"], [0])
+
+    async def _run_restatement(self, obligations):
+        agent = _ScriptedAgent(scaffold=[_scaffold_submission()], obligations=obligations)
+        outcome = await self._solver(agent).run()
+        rejected = [
+            payload
+            for kind, payload in self.events
+            if kind == "attempt_failed" and "states exactly the same thing" in payload["error_summary"]
+        ]
+        return agent, outcome, rejected
+
+    async def test_expansion_restating_its_obligation_is_a_failed_attempt_the_model_sees(self):
+        restate = _proof(
+            "lemma step_one_again (n : Nat) : n + 0 = n := by\n  sorry\n\n"
+            "lemma step_one (n : Nat) : n + 0 = n := by\n  exact step_one_again n"
+        )
+        agent, outcome, rejected = await self._run_restatement(
+            {"step_one": [restate, _proof(STEP_ONE_PROOF)], "step_two": [_proof(STEP_TWO_PROOF)]}
+        )
+
+        self.assertTrue(outcome.success)
+        self.assertNotIn("step_one_again", self.state.nodes)
+        self.assertNotIn("step_one_again", self.state.scaffold_code)
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["obligation"], "step_one")
+        self.assertFalse(rejected[0]["lean_was_run"])
+        self.assertEqual(rejected[0]["failure_kind"], "integrity_rejected")
+        self.assertIn("1 of 15 failures in a row", rejected[0]["message"])
+        self.assertFalse(any("step_one_again" in code for code, _allow in self.lean.calls))
+        # The rejection is recorded and shown to the model on its next attempt.
+        self.assertEqual(len(self.state.nodes["step_one"].attempts), 1)
+        shown = agent.seen_errors["step_one"][1]
+        self.assertEqual(len(shown), 1)
+        self.assertIn("`step_one_again` states exactly the same thing as `step_one`", shown[0])
+        self.assertIn("the obligation you are proving", shown[0])
+        self.assertNotIn("sorry_expanded", self._kinds())
+
+    async def test_expansion_restating_an_ancestor_obligation_is_rejected(self):
+        # step_one -> aux_a is real progress; aux_a -> a restatement of step_one goes in a circle.
+        expand_one = _proof("lemma aux_a (n : Nat) : n * 1 = n := by\n  sorry\n\n" + STEP_ONE_PROOF)
+        back_to_step_one = _proof(
+            "lemma aux_b (n : Nat) : n + 0 = n := by\n  sorry\n\n"
+            "lemma aux_a (n : Nat) : n * 1 = n := by\n  exact aux_b n"
+        )
+        agent, outcome, rejected = await self._run_restatement(
+            {
+                "step_one": [expand_one],
+                "step_two": [_proof(STEP_TWO_PROOF)],
+                "aux_a": [back_to_step_one, _proof("lemma aux_a (n : Nat) : n * 1 = n := by\n  simp")],
+            }
+        )
+
+        self.assertTrue(outcome.success)
+        self.assertNotIn("aux_b", self.state.nodes)
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["obligation"], "aux_a")
+        self.assertIn(
+            "`aux_b` states exactly the same thing as `step_one`, an earlier obligation that "
+            "`aux_a` was split from",
+            agent.seen_errors["aux_a"][1][0],
+        )
+        self.assertEqual(self._kinds().count("sorry_expanded"), 1)
+
+    async def test_expansion_restating_the_master_theorem_is_rejected(self):
+        restate_master = _proof(
+            "lemma big_step (n : Nat) : n + 0 = n ∧ 0 + n = n := by\n  sorry\n\n"
+            "lemma step_one (n : Nat) : n + 0 = n := by\n  exact (big_step n).1"
+        )
+        agent, outcome, rejected = await self._run_restatement(
+            {"step_one": [restate_master, _proof(STEP_ONE_PROOF)], "step_two": [_proof(STEP_TWO_PROOF)]}
+        )
+
+        self.assertTrue(outcome.success)
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("the master theorem `master`", agent.seen_errors["step_one"][1][0])
+
+    async def test_proof_using_a_declaration_below_is_rejected_before_lean_with_feedback(self):
+        uses_later = _proof("lemma step_one (n : Nat) : n + 0 = n := by\n  exact (master n).1")
+        agent = _ScriptedAgent(
+            scaffold=[_scaffold_submission()],
+            obligations={
+                "step_one": [uses_later, _proof(STEP_ONE_PROOF)],
+                "step_two": [_proof(STEP_TWO_PROOF)],
+            },
+        )
+        outcome = await self._solver(agent).run()
+
+        self.assertTrue(outcome.success)
+        failed = [payload for kind, payload in self.events if kind == "attempt_failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertFalse(failed[0]["lean_was_run"])
+        self.assertIn("declared below `step_one`", failed[0]["error_summary"])
+        self.assertFalse(any("(master n).1" in code for code, _allow in self.lean.calls))
+        shown = agent.seen_errors["step_one"][1]
+        self.assertEqual(len(shown), 1)
+        self.assertIn("the proof uses `master`, declared below `step_one`", shown[0])
+
+    async def test_expansion_with_a_new_statement_still_expands(self):
+        expand_one = _proof("lemma aux_a (n : Nat) : n * 1 = n := by\n  sorry\n\n" + STEP_ONE_PROOF)
+        _agent, outcome, rejected = await self._run_restatement(
+            {
+                "step_one": [expand_one],
+                "step_two": [_proof(STEP_TWO_PROOF)],
+                "aux_a": [_proof("lemma aux_a (n : Nat) : n * 1 = n := by\n  simp")],
+            }
+        )
+
+        self.assertTrue(outcome.success)
+        self.assertEqual(rejected, [])
+        self.assertEqual(self.state.nodes["aux_a"].parent, "step_one")
 
     async def test_proof_that_lean_reports_as_using_sorry_does_not_close_its_obligation(self):
         hidden = "lemma step_one (n : Nat) : n + 0 = n := by\n  exact HIDDEN_PLACEHOLDER"

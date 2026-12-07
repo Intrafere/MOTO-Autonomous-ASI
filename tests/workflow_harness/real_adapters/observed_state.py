@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
+from tests.workflow_harness.law_evidence import PRODUCTION_OBSERVATION
 from tests.workflow_harness.model import (
     FakeAssistantMemory,
     FakeLean,
@@ -17,6 +19,9 @@ from tests.workflow_harness.model import (
 @dataclass
 class RealWorkflowObservation:
     """Small invariant-compatible view over real route/coordinator behavior."""
+
+    # A catalog checker passed on this object counts as checker-routed law evidence.
+    evidence_source: ClassVar[str] = PRODUCTION_OBSERVATION
 
     runtime_root: Path
     mode: WorkflowMode = WorkflowMode.NONE
@@ -73,6 +78,19 @@ class RealWorkflowObservation:
     cli_hosted_artifacts_written: int = 0
     cli_control_file_written_before_ready: int = 0
     cli_control_file_foreign_removals: int = 0
+    # Proof live-context pruning, filled from the real proof store and coordinator.
+    owning_run_context_proofs: set[str] = field(default_factory=set)
+    future_run_context_proofs: set[str] = field(default_factory=set)
+    pruned_proof_occurrences: set[str] = field(default_factory=set)
+    canonical_occurrences: dict[str, set[str]] = field(default_factory=dict)
+    automatic_prune_proposals: int = 0
+    validator_prune_acceptances: int = 0
+    automatic_prune_mutations: int = 0
+    semantic_prune_supports: dict[str, set[str]] = field(default_factory=dict)
+    unique_route_proofs: set[str] = field(default_factory=set)
+    stale_prune_commit_attempts: int = 0
+    stale_prune_mutations: int = 0
+    pruning_success_from_context_overflow: int = 0
     checkpoint: dict[str, object] = field(default_factory=dict)
     events: list[WorkflowEvent] = field(default_factory=list)
     replay: list[str] = field(default_factory=list)

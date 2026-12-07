@@ -6,7 +6,7 @@
     "unavailable bounded production transition seam"
   ],
   "diagnostics": {
-    "reason": "The invariant catalog declares model-only support and no existing isolated production seam exposes stale child output acceptance after parent takeover."
+    "reason": "Focused tests fence a stale child reply after force-paper and LeanOJ Skip/Force, but no bounded real-coordinator adapter observes a stale lower-tier output arriving after a parent takeover across a whole run."
   },
   "evidence": [],
   "faked_dependencies": [],

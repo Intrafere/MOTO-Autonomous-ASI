@@ -18,6 +18,7 @@ from backend.compiler.prompts.outline_prompts import build_outline_create_prompt
 from backend.compiler.prompts.review_prompts import build_review_prompt
 
 
+@pytest.mark.asserts_law("feedback_projection.newest_five_whole")
 def test_keeps_largest_newest_whole_entry_suffix(monkeypatch):
     monkeypatch.setattr(
         "backend.shared.prompt_feedback_budget.count_tokens",
@@ -58,6 +59,7 @@ def test_counts_complete_rebuilt_prompt(monkeypatch):
     assert result.prompt == "mandatory::two::schema"
 
 
+@pytest.mark.asserts_law("feedback_projection.newest_five_whole")
 def test_newest_entry_is_retained_when_it_cannot_fit(monkeypatch):
     monkeypatch.setattr(
         "backend.shared.prompt_feedback_budget.count_tokens",
@@ -141,6 +143,7 @@ def test_local_rejection_renderer_does_not_mutate_or_split_entries():
     assert entries[1]["submission_preview"] == "new body"
 
 
+@pytest.mark.asserts_law("feedback_projection.newest_five_whole")
 @pytest.mark.asyncio
 async def test_long_rejection_streak_keeps_newest_five_feedback_entries(tmp_path):
     from backend.aggregator.agents.submitter import SubmitterAgent

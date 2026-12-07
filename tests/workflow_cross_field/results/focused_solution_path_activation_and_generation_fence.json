@@ -1,0 +1,43 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "solution_path.activation_review_fenced"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_inactive_until_five_then_persists_one_plan",
+    "test_stale_revision_is_re_reviewed",
+    "test_stale_detached_proposal_cannot_resurrect_cleared_state"
+  ],
+  "faked_dependencies": [
+    "reviewer"
+  ],
+  "fields": [
+    "solution_path",
+    "workflow_filesystem_state",
+    "runtime_exclusivity"
+  ],
+  "invariants": [
+    "solution_path.activation_review_fenced"
+  ],
+  "observed_transition": "no review or plan exists before the fifth acceptance; a proposal reviewed against a stale revision is reviewed again; a proposal from a cleared generation is refused",
+  "real_components": [
+    "backend/shared/solution_path/engine.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_solution_path_activation_and_generation_fence",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:9d09374aadcec4842e5b07b20a172af1799b5b7b03a9c19210d5fa9d8c60202b",
+  "test_file": "tests/unit/test_solution_path_engine.py",
+  "test_selectors": [
+    "tests/unit/test_solution_path_engine.py::test_inactive_until_five_then_persists_one_plan",
+    "tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed",
+    "tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state"
+  ]
+}

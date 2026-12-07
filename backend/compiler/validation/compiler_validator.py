@@ -629,7 +629,6 @@ class CompilerValidator:
                         role_id=self.role_id,
                         model=self.model_name,
                         messages=[{"role": "user", "content": original_prompt}],
-                        temperature=0.0,
                         max_tokens=system_config.compiler_validator_max_output_tokens
                     )
                 else:
@@ -643,7 +642,6 @@ class CompilerValidator:
                             {"role": "assistant", "content": failed_output_preview},
                             {"role": "user", "content": reparse_prompt}
                         ],
-                        temperature=0.0,  # Deterministic JSON formatting
                         max_tokens=system_config.compiler_validator_max_output_tokens  # Respect max_tokens on retry
                     )
                 
@@ -1259,7 +1257,6 @@ class CompilerValidator:
                 role_id=self.role_id,
                 model=self.model_name,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,  # Deterministic validation - evolving context provides diversity
                 max_tokens=system_config.compiler_validator_max_output_tokens  # User-configurable
             )
             
@@ -1427,7 +1424,6 @@ class CompilerValidator:
                 role_id=self.role_id,
                 model=self.model_name,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
                 max_tokens=system_config.compiler_validator_max_output_tokens
             )
             

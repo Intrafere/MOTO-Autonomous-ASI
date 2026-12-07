@@ -156,8 +156,10 @@ class ApiKeyProviderProfile:
         if effort:
             payload["reasoning"] = {"effort": effort}
 
-    def apply_temperature(self, payload: Dict[str, Any], temperature: float, *, model: str) -> None:
-        payload["temperature"] = temperature
+    def apply_temperature(self, payload: Dict[str, Any], temperature: Optional[float], *, model: str) -> None:
+        # None leaves the setting out so the provider applies the model's own default.
+        if temperature is not None:
+            payload["temperature"] = temperature
 
     def apply_output_limit(self, payload: Dict[str, Any], max_tokens: Optional[int], *, model: str) -> None:
         """Set the Chat Completions output cap."""

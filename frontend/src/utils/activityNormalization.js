@@ -100,7 +100,9 @@ export function getActivityIdentity(event = {}) {
     firstPresent(data, ['total_acceptances', 'total_rejections', 'submission_number']),
   ].map((value) => boundedActivityDetail(value, 180));
   if (distinguishingParts.some(Boolean)) {
-    return [eventName, ...contextParts, ...distinguishingParts].join(':');
+    // A secondary proof model repeats the primary's attempt numbers on one theorem.
+    const competitor = Number(data.competitor_index) > 0 ? [`competitor-${Number(data.competitor_index)}`] : [];
+    return [eventName, ...contextParts, ...distinguishingParts, ...competitor].join(':');
   }
 
   return [

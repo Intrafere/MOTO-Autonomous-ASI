@@ -175,6 +175,7 @@ class BoostManager:
                         boost_model_id=state.get('model_id'),
                         boost_provider=state.get('provider'),
                         boost_reasoning_effort=state.get('reasoning_effort', 'auto'),
+                        boost_temperature=state.get('temperature'),
                         boost_context_window=state.get('context_window') or 0,
                         boost_max_output_tokens=state.get('max_output_tokens') or 0
                     )
@@ -217,6 +218,7 @@ class BoostManager:
                 'model_id': self.boost_config.boost_model_id if self.boost_config else None,
                 'provider': self.boost_config.boost_provider if self.boost_config else None,
                 'reasoning_effort': self.boost_config.boost_reasoning_effort if self.boost_config else 'auto',
+                'temperature': self.boost_config.boost_temperature if self.boost_config else None,
                 'context_window': self.boost_config.boost_context_window if self.boost_config else 0,
                 'max_output_tokens': self.boost_config.boost_max_output_tokens if self.boost_config else 0,
                 'boost_next_count': self.boost_next_count,
@@ -271,6 +273,7 @@ class BoostManager:
                 "model_id": config.boost_model_id,
                 "provider": config.boost_provider,
                 "reasoning_effort": config.boost_reasoning_effort,
+                "temperature": config.boost_temperature,
                 "context_window": config.boost_context_window,
                 "max_output_tokens": config.boost_max_output_tokens
             })
@@ -510,6 +513,7 @@ class BoostManager:
             "model_id": self.boost_config.boost_model_id,
             "provider": self.boost_config.boost_provider,
             "reasoning_effort": self.boost_config.boost_reasoning_effort,
+            "temperature": self.boost_config.boost_temperature,
             "context_window": self.boost_config.boost_context_window,
             "max_output_tokens": self.boost_config.boost_max_output_tokens,
             "has_available_key": has_available_key,

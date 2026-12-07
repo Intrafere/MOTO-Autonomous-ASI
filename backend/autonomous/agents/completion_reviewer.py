@@ -317,7 +317,6 @@ class CompletionReviewerAgent:
                         model=self.model_id,
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=self.max_output_tokens,
-                        temperature=0.0,
                         _moto_context_shed_pending=len(retained_feedback) > 1,
                     )
                     break
@@ -431,7 +430,6 @@ class CompletionReviewerAgent:
                 model=self.model_id,  # SAME MODEL - critical for self-validation
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self.max_output_tokens,
-                temperature=0.0  # Deterministic validation - evolving context provides diversity
             )
             
             try:

@@ -11,6 +11,7 @@ from backend.shared.rag_lock import RAGOperationLock
 from backend.shared.workflow_start_guard import WorkflowStartGuard
 
 
+@pytest.mark.asserts_law("sleep.unique_owner_released")
 def test_workflow_guard_commits_and_releases_one_owner(monkeypatch):
     calls: list[tuple[str, str | None]] = []
     monkeypatch.setattr(

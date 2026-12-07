@@ -367,6 +367,7 @@ export default function LeanOJSettings({
           contextWindow: config.contextWindow,
           maxOutputTokens: config.maxOutputTokens,
           superchargeEnabled: Boolean(config.superchargeEnabled),
+          temperature: config.temperature ?? null,
         })),
         roles: settings.roles,
         maxInitialBrainstormAccepts: settings.maxInitialBrainstormAccepts,
@@ -673,6 +674,7 @@ export default function LeanOJSettings({
             hasOpenRouterKey={hasOpenRouterKey}
             isRunning={isRunning}
             lmStudioEnabled={lmStudioEnabled}
+            showDuplicateTemperatureNote={settings.submitterConfigs.length > 1}
           />
         ))}
       </div>

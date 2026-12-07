@@ -80,6 +80,7 @@ def model_config_from_proof_role(config: ProofRoleConfigSnapshot) -> ModelConfig
         context_window=config.context_window,
         max_output_tokens=config.max_output_tokens,
         supercharge_enabled=config.supercharge_enabled,
+        temperature=config.temperature,
     )
 
 
@@ -224,7 +225,6 @@ class _ProofPruningRole:
             model=self.role_config.model_id,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=self.role_config.max_output_tokens,
-            temperature=0.0,
         )
         content = self._extract_content(response)
         try:
@@ -263,7 +263,6 @@ class _ProofPruningRole:
                 model=self.role_config.model_id,
                 messages=messages,
                 max_tokens=self.role_config.max_output_tokens,
-                temperature=0.0,
             )
             retry_content = self._extract_content(retry_response)
             try:

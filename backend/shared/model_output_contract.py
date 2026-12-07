@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 logger = logging.getLogger(__name__)
 
 MODEL_OUTPUT_NORMALIZED_EVENT = "model_output_normalized"
+MODEL_OUTPUT_CONTRACT_FAILED_EVENT = "model_output_contract_failed"
 # Longest stop-aware wait between tries after repeated model-output contract
 # failures. It bounds one wait, never the number of tries.
 CONTRACT_RETRY_MAX_BACKOFF_SECONDS = 30

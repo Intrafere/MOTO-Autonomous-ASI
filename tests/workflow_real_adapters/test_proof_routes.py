@@ -100,6 +100,7 @@ def _leanoj_request() -> LeanOJStartRequest:
     )
 
 
+@pytest.mark.asserts_law("proof_scope.manual_not_in_autonomous_current", checker=True)
 @pytest.mark.asyncio
 async def test_manual_compiler_proof_only_uses_rigor_settings_and_manual_scope(monkeypatch, tmp_path):
     events = EventCollector()
@@ -164,6 +165,7 @@ async def test_manual_compiler_proof_only_uses_rigor_settings_and_manual_scope(m
     assert_observed_invariant(observation, "proof_scope.manual_not_in_autonomous_current")
 
 
+@pytest.mark.asserts_law("outputs.proofs_only_no_paper_phase", checker=True)
 @pytest.mark.asyncio
 async def test_autonomous_proofs_only_brainstorm_handoff_returns_to_topic_exploration(monkeypatch, tmp_path):
     events = EventCollector()
@@ -215,6 +217,7 @@ async def test_autonomous_proofs_only_brainstorm_handoff_returns_to_topic_explor
     assert_proofs_only_never_enters_paper_phase(observation)
 
 
+@pytest.mark.asserts_law("provider.pause_preserves_checkpoint", checker=True)
 @pytest.mark.asyncio
 async def test_autonomous_provider_credit_pause_preserves_checkpoint_and_resumes(monkeypatch, tmp_path):
     events = EventCollector()
@@ -476,6 +479,7 @@ async def test_research_metadata_proof_checkpoint_roundtrip_preserves_resume_cur
     assert completed["theorem_names_by_candidate"] == checkpoint["theorem_names_by_candidate"]
 
 
+@pytest.mark.asserts_law("provider.stop_resume_preserves_pause")
 @pytest.mark.asyncio
 async def test_autonomous_provider_pause_stop_reset_restart_uses_real_event_and_metadata(
     monkeypatch,
@@ -626,6 +630,7 @@ async def test_autonomous_provider_pause_stop_reset_restart_uses_real_event_and_
         system_config.lean4_enabled = old_lean_enabled
 
 
+@pytest.mark.asserts_law("proof_scope.autonomous_events_not_manual")
 @pytest.mark.asyncio
 async def test_leanoj_master_proof_stop_resume_preserves_isolated_state(monkeypatch, tmp_path):
     request = _leanoj_request()
@@ -670,6 +675,7 @@ async def test_leanoj_master_proof_stop_resume_preserves_isolated_state(monkeypa
     assert observation.autonomous_proofs == set()
 
 
+@pytest.mark.asserts_law("provider.reset_wakes_without_corrupting_checkpoint")
 @pytest.mark.asyncio
 async def test_leanoj_persisted_provider_pause_resumes_before_nonfinal_workflow(
     monkeypatch,

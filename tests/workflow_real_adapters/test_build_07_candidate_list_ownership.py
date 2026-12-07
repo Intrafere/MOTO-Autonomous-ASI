@@ -117,6 +117,7 @@ async def _run_gate(
     return events, validate
 
 
+@pytest.mark.asserts_law("proof_runtime.candidate_list_validator_gate")
 @pytest.mark.asyncio
 async def test_real_candidate_list_gate_precedes_phase_a_and_forwards_approved_subset():
     candidates = [_candidate(index) for index in range(4)]
@@ -164,6 +165,7 @@ async def test_real_candidate_list_gate_precedes_phase_a_and_forwards_approved_s
     validate.assert_awaited_once()
 
 
+@pytest.mark.asserts_law("proof_runtime.candidate_list_autonomous_restart_owned")
 @pytest.mark.asyncio
 async def test_real_autonomous_candidate_list_checkpoint_survives_lifecycle_restart(
     tmp_path,
@@ -242,6 +244,7 @@ async def test_real_autonomous_candidate_list_checkpoint_survives_lifecycle_rest
     assert stale_scope != approved_state["review_scope"]
 
 
+@pytest.mark.asserts_law("proof_runtime.candidate_list_manual_process_local")
 @pytest.mark.asyncio
 async def test_real_manual_candidate_list_checkpoint_is_same_process_only():
     candidates = [_candidate(index) for index in range(4)]

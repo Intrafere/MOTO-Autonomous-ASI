@@ -37,7 +37,8 @@ async def test_formalizer_forwards_successful_completion_route(monkeypatch):
     from backend.shared.api_client_manager import api_client_manager
     metadata = dict(effective_provider='openrouter', effective_model='boost/model', boosted=True)
     async def complete(**kwargs):
-        return {api_client_manager.CALL_METADATA_KEY: metadata}
+        return {api_client_manager.CALL_METADATA_KEY: metadata,
+                'usage': {'prompt_tokens': 120, 'completion_tokens': 30}}
     monkeypatch.setattr(api_client_manager, 'generate_completion', complete)
     agent = ProofFormalizationAgent(model_id='configured', context_window=1000, max_output_tokens=100, role_id='test')
     captured = []
@@ -46,7 +47,18 @@ async def test_formalizer_forwards_successful_completion_route(monkeypatch):
     agent.completion_route_callback = capture
     await agent._generate_with_feedback_retries(prompt='test', retained_attempts=[],
                                                 build_prompt=lambda _: 'test', max_input_tokens=900)
-    assert captured == [metadata]
+    # The call's own usage rides along so the benchmark can total calls and tokens.
+    assert captured == [{**metadata, 'usage': {'model_calls': 1, 'input_tokens': 120, 'output_tokens': 30}}]
+
+
+def test_call_usage_counts_every_supercharge_call_and_keeps_unknown_tokens_unknown():
+    from backend.shared.api_client_manager import api_client_manager
+    assert api_client_manager.extract_call_usage({}) == {
+        'model_calls': 1, 'input_tokens': None, 'output_tokens': None}
+    combined = {'model_calls': 5, 'input_tokens': 900, 'output_tokens': None}
+    response = {api_client_manager.CALL_METADATA_KEY: {'supercharged': True, 'answer_usage': combined},
+                'usage': {'prompt_tokens': 10, 'completion_tokens': 5}}
+    assert api_client_manager.extract_call_usage(response) == combined
 
 
 def test_boost_is_observed_not_configured_and_missing_metadata_stays_unknown():
@@ -55,3 +67,23 @@ def test_boost_is_observed_not_configured_and_missing_metadata_stays_unknown():
                                 configured_provider='openai_codex_oauth', boosted=True))
     assert route['boosted'] and not route['fallback']
     assert route['model_id'] == 'boost/model'
+
+
+@pytest.mark.asyncio
+async def test_supercharge_answer_reports_usage_of_all_five_calls(monkeypatch):
+    from backend.shared.api_client_manager import api_client_manager
+    calls = []
+    async def once(**kwargs):
+        calls.append(kwargs['task_id'])
+        # One candidate reports no output count, so that total must stay unknown.
+        usage = {'prompt_tokens': 10} if kwargs['task_id'].endswith('attempt_2') else {
+            'prompt_tokens': 10, 'completion_tokens': 3}
+        return {'choices': [{'message': {'content': 'answer'}}], 'usage': usage,
+                api_client_manager.CALL_METADATA_KEY: {'effective_model': 'model', 'boosted': False}}
+    monkeypatch.setattr(api_client_manager, '_generate_completion_once', once)
+    monkeypatch.setattr(api_client_manager, '_determine_boost_mode', lambda task_id: None)
+    response = await api_client_manager._generate_supercharged_completion(
+        task_id='task', role_id='role', model='model', messages=[{'role': 'user', 'content': 'question'}])
+    assert len(calls) == 5
+    assert api_client_manager.extract_call_usage(response) == {
+        'model_calls': 5, 'input_tokens': 50, 'output_tokens': None}

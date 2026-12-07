@@ -37,6 +37,18 @@ support graph.
 - Passed production coverage must name explicit executable selectors, asserted invariant
   IDs, observed transitions, and real/faked dependency boundaries. Use focused-production,
   route, and coordinator maturity labels truthfully; never infer evidence from test names.
+- Passed pytest production coverage is run-bound (`tests/workflow_harness/law_evidence.py`):
+  a test that asserts a claimed law carries `@pytest.mark.asserts_law("<id>")`, with
+  `checker=True` only when it passes a production observation through the catalog checker.
+  Records and markers must agree both ways, and any run that includes a claimed selector
+  fails unless it passed cleanly (never skipped or xfailed) and reached each claimed checker.
+  `npm run test:evidence` runs exactly the claimed selectors strictly and writes the run's
+  evidence ledger; the support graph labels each passed claim `checker`, `direct`,
+  `selector_only` (Vitest/Playwright, not yet run-bound), or `model`.
+- After changing code, `npm run test:impact` (optionally `-- FILES`, `--base REF`, `--run`)
+  maps the changed files to the product laws whose records touch them, each law's evidence
+  strength and exact selectors, blocked or model-only laws, test files that import the
+  files directly, and changed code files that nothing reaches. Imports are direct only.
 - Frontend unit evidence is first-class only through exact executable Vitest selectors;
   keep it distinct from Playwright rendered/reload evidence.
 - Every stable invariant must belong to an inverse target risk or have an explicit

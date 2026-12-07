@@ -26,6 +26,7 @@ const SNAKE_ROLE = {
   lm_studio_fallback_id: 'lm-local',
   context_window: 131072,
   max_output_tokens: 25000,
+  temperature: 0.7,
 };
 
 const CAMEL_ROLE = {
@@ -36,6 +37,7 @@ const CAMEL_ROLE = {
   lmStudioFallbackId: 'lm-local',
   contextWindow: 131072,
   maxOutputTokens: 25000,
+  temperature: 0.7,
 };
 
 describe('role conversion', () => {
@@ -61,7 +63,14 @@ describe('role conversion', () => {
       lm_studio_fallback_id: null,
       context_window: 32768,
       max_output_tokens: 4096,
+      temperature: null,
     });
+  });
+
+  test('keeps a saved temperature on every route (the backend sends none where a route takes none)', () => {
+    expect(roleToSettings({ ...CAMEL_ROLE, provider: 'openai_codex_oauth', temperature: 0.3 }).temperature).toBe(0.3);
+    expect(roleToSettings({ ...CAMEL_ROLE, provider: 'kimi_code', temperature: 0.3 }).temperature).toBe(0.3);
+    expect(roleToSettings({ ...CAMEL_ROLE, temperature: 3 }).temperature).toBe(2);
   });
 
   test('keeps max reasoning effort only for providers that support it', () => {
@@ -167,6 +176,7 @@ describe('copy from Autonomous Research settings', () => {
       validator_context_window: 400000,
       validator_max_tokens: 64000,
       validator_supercharge_enabled: true,
+      validator_temperature: 0.4,
       writer_model: 'ignored',
     },
   };
@@ -182,6 +192,7 @@ describe('copy from Autonomous Research settings', () => {
         lmStudioFallbackId: null,
         contextWindow: 200000,
         maxOutputTokens: 40000,
+        temperature: null,
       },
       validator: {
         provider: 'openrouter',
@@ -191,6 +202,7 @@ describe('copy from Autonomous Research settings', () => {
         lmStudioFallbackId: 'lm-fallback',
         contextWindow: 400000,
         maxOutputTokens: 64000,
+        temperature: 0.4,
       },
     });
   });

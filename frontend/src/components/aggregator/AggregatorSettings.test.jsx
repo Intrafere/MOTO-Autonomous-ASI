@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import AggregatorSettings from './AggregatorSettings';
 import { buildAggregatorConfigFromStorage } from '../../App';
 import { api, cloudAccessAPI, openRouterAPI } from '../../services/api';
+import { expandRoleAdvancedSettings } from '../../test/roleAdvanced';
 
 vi.mock('../../services/api', () => ({
   api: {
@@ -132,17 +133,18 @@ test.each([false, true])('Codex effort covers all Aggregator roles with running=
   mockCloudProvider('openai_codex_oauth', { configured: true });
   mockCloudProvider('openai_codex_oauth', { modelsResponse: { models: [{ id: 'codex', supported_reasoning_levels: ['high', 'max'] }] } });
   const result = renderSettings({ isRunning, initialConfig: { ...baseConfig, validatorProvider: 'openai_codex_oauth', validatorModel: 'codex', validatorOpenrouterReasoningEffort: 'max', assistantProvider: 'openai_codex_oauth', assistantModel: 'codex', assistantOpenrouterReasoningEffort: 'max', submitterConfigs: [{ ...baseConfig.submitterConfigs[0], provider: 'openai_codex_oauth', modelId: 'codex', openrouterReasoningEffort: 'max' }] } });
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' })).toHaveLength(3));
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.value === 'max')).toBe(true));
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' })).toHaveLength(3); });
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.value === 'max')).toBe(true); });
   expect(result.getObservedConfig().assistantOpenrouterReasoningEffort).toBe('max');
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.disabled === isRunning)).toBe(true));
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.disabled === isRunning)).toBe(true); });
 });
 
 test.each([false, true])('xAI effort covers all Aggregator roles with running=%s', async isRunning => {
   mockCloudProvider('xai_grok_oauth', { configured: true });
   mockCloudProvider('xai_grok_oauth', { modelsResponse: { models: [{ id: 'grok-4.3' }] } });
   const result = renderSettings({ isRunning, initialConfig: { ...baseConfig, validatorProvider: 'xai_grok_oauth', validatorModel: 'grok-4.3', validatorOpenrouterReasoningEffort: 'medium', assistantProvider: 'xai_grok_oauth', assistantModel: 'grok-4.3', assistantOpenrouterReasoningEffort: 'medium', submitterConfigs: [{ ...baseConfig.submitterConfigs[0], provider: 'xai_grok_oauth', modelId: 'grok-4.3', openrouterReasoningEffort: 'medium' }] } });
-  const controls = await screen.findAllByRole('combobox', { name: 'xAI Reasoning Effort' });
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'xAI Reasoning Effort' }).length).toBeGreaterThan(0); });
+  const controls = screen.getAllByRole('combobox', { name: 'xAI Reasoning Effort' });
   expect(controls).toHaveLength(3);
   expect(controls.every(node => node.value === 'medium' && node.disabled === isRunning)).toBe(true);
   if (!isRunning) {
@@ -166,7 +168,8 @@ test('Kimi Code roles use the registry reasoning choices and model limits', asyn
     },
   });
   // Validator and the Assistant (which mirrors the Validator) both use Kimi Code.
-  const controls = await screen.findAllByRole('combobox', { name: 'Kimi Code Reasoning Effort' });
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Kimi Code Reasoning Effort' }).length).toBeGreaterThan(0); });
+  const controls = screen.getAllByRole('combobox', { name: 'Kimi Code Reasoning Effort' });
   expect(controls.length).toBeGreaterThanOrEqual(1);
   const control = controls[0];
   expect(control).toHaveValue('max');

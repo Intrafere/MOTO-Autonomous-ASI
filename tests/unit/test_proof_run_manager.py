@@ -4,6 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 
+import pytest
+
 from backend.autonomous.core.proof_run_manager import (
     NO_DISCOVERY_LIMIT_TERMINAL_REASON,
     ProofRunControl,
@@ -298,6 +300,7 @@ class ProofRunManagerTests(IsolatedAsyncioTestCase):
 
         self.assertFalse(events[-1][1]["next_round_automatic"])
 
+    @pytest.mark.asserts_law("proof_run.identity_generation_fenced")
     async def test_stop_wakes_wait_and_blocks_stale_nonterminal_update(self):
         self.control.snapshot = self.control.snapshot.model_copy(
             update={"run_mode": "loop_with_pruning", "status": "provider_paused"}
@@ -423,6 +426,7 @@ class ProofRunManagerTests(IsolatedAsyncioTestCase):
         )
         self.assertIn("n_ctx", collection.runs[0].last_error_summary)
 
+    @pytest.mark.asserts_law("proof_run.identity_generation_fenced")
     async def test_continuous_lifecycle_events_are_typed_and_generation_scoped(self):
         events = []
 

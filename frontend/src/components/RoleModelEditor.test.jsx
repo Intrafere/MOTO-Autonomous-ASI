@@ -2,6 +2,7 @@ import React from 'react';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import RoleModelEditorDefault, { RoleModelEditor, RoleModelSelector } from './RoleModelEditor';
 import { getConfiguredCloudAccessProviders } from '../utils/oauthProviders';
+import { expandRoleAdvancedSettings } from '../test/roleAdvanced';
 
 const OPENROUTER_MODELS = [
   { id: 'openrouter/alpha', name: 'Alpha', context_length: 131072 },
@@ -262,6 +263,8 @@ test('OpenRouter roles with a model show host provider and reasoning effort rows
   fireEvent.change(hostSelect, { target: { value: '' } });
   expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ openrouterProvider: null }));
 
+  expect(rowFor(container, 'Reasoning Effort')).toBeNull();
+  expandRoleAdvancedSettings();
   const reasoningSelect = selectFor(container, 'Reasoning Effort');
   expect(reasoningSelect).toHaveValue('medium');
   expect(within(rowFor(container, 'Reasoning Effort')).getByText(
@@ -367,7 +370,78 @@ test('RoleModelSelector tolerates a missing cloud provider view', () => {
       hasOpenRouterKey
       lmStudioEnabled
       isRunning={false}
+      section="main"
     />
   );
   expect(screen.getByRole('button', { name: 'Cloud' })).toBeDisabled();
+});
+
+test('RoleModelSelector renders the main rows by default and Advanced only as its own section', () => {
+  const selectorProps = {
+    config: { provider: 'openrouter', modelId: 'openrouter/alpha', lmStudioFallbackId: null },
+    onChange: vi.fn(),
+    openRouterModels: OPENROUTER_MODELS,
+    hasOpenRouterKey: true,
+    lmStudioEnabled: true,
+    isRunning: false,
+  };
+  const main = render(<RoleModelSelector {...selectorProps} />);
+  expect(main.container.querySelector('.role-advanced-settings')).toBeNull();
+  expect(rowFor(main.container, 'Local Fallback')).not.toBeNull();
+  main.unmount();
+
+  const advanced = render(<RoleModelSelector {...selectorProps} section="advanced" />);
+  expect(advanced.container.querySelector('.role-advanced-settings')).not.toBeNull();
+  expect(rowFor(advanced.container, 'Local Fallback')).toBeNull();
+  expect(advanced.container.querySelector('.provider-toggle-btn')).toBeNull();
+});
+
+test('the Advanced section edits the role temperature', () => {
+  const { onChange } = renderEditor({
+    config: {
+      provider: 'lm_studio',
+      modelId: 'lm-one',
+      contextWindow: 131072,
+      maxOutputTokens: 25000,
+    },
+  });
+  expandRoleAdvancedSettings();
+  fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: 'custom' } });
+  expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'lm_studio', temperature: 1 }));
+});
+
+test('places the Advanced section last on the card, below Supercharge', () => {
+  const { container } = renderEditor({
+    config: {
+      provider: 'openrouter',
+      modelId: 'openrouter/alpha',
+      openrouterReasoningEffort: 'auto',
+      contextWindow: 131072,
+      maxOutputTokens: 25000,
+    },
+  });
+  const card = container.querySelector('.submitter-config-section');
+  const advanced = card.querySelector('.role-advanced-settings');
+  const supercharge = card.querySelector('.settings-checkbox-label--supercharge');
+  expect(supercharge.compareDocumentPosition(advanced) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(card.lastElementChild).toBe(advanced);
+});
+
+test('a card without Supercharge never mentions Supercharge in the temperature hint', () => {
+  const config = {
+    provider: 'lm_studio',
+    modelId: 'lm-one',
+    temperature: 0.3,
+    contextWindow: 131072,
+    maxOutputTokens: 25000,
+  };
+  const translator = renderEditor({ showSupercharge: false, config });
+  expandRoleAdvancedSettings();
+  expect(screen.getByText('Sends temperature 0.3 for this role.')).toBeInTheDocument();
+  expect(screen.queryByText(/Supercharge/)).toBeNull();
+  translator.unmount();
+
+  renderEditor({ config });
+  expandRoleAdvancedSettings();
+  expect(screen.getByText(/Sends temperature 0\.3 for this role\. With Supercharge on/)).toBeInTheDocument();
 });

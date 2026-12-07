@@ -2010,9 +2010,11 @@ class XAIGrokClientTests(IsolatedAsyncioTestCase):
                 max_tokens=100,
                 response_format={"type": "json_object"},
                 reasoning_effort="xhigh",
+                temperature=0.3,
             )
 
         self.assertTrue(fake_http.url.endswith("/chat/completions"))
+        self.assertEqual(fake_http.payload["temperature"], 0.3)
         self.assertEqual(fake_http.payload["max_tokens"], 100)
         self.assertEqual(fake_http.payload["response_format"]["type"], "json_object")
         self.assertEqual(fake_http.payload["reasoning_effort"], "high")
@@ -2043,9 +2045,11 @@ class XAIGrokClientTests(IsolatedAsyncioTestCase):
                 model="grok-4.3",
                 messages=[{"role": "user", "content": "user"}],
                 reasoning_effort="none",
+                temperature=None,
             )
 
         self.assertNotIn("reasoning_effort", fake_http.payload)
+        self.assertNotIn("temperature", fake_http.payload)
 
     async def test_generate_completion_stops_after_four_exponential_xai_retries(self) -> None:
         client = XAIGrokClient()

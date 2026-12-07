@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, mock
 
 import httpx
+import pytest
 
 from backend.shared.api_client_manager import (
     APIClientManager,
@@ -126,6 +127,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
                 ["manual_proof_check"] * len(role_ids),
             )
 
+    @pytest.mark.asserts_law("provider.exact_role_and_cooldown_scope")
     def test_mark_and_read_provider_cooldown(self) -> None:
         error = OAuthUsageLimitError(
             provider="openai_codex_oauth",
@@ -337,6 +339,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
         ))
         self.assertIn(("sakana_fugu", "agg_sub1", "fugu"), self.manager._provider_resume_pending)
 
+    @pytest.mark.asserts_law("proof_runtime.truncation_is_attempt_failure")
     async def test_codex_output_truncation_bypasses_fallback_and_unrecoverable_notification(self) -> None:
         role_id = "autonomous_proof_formalization_brainstorm"
         self.manager.configure_role(
@@ -461,6 +464,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
             mock.call(120, None),
         ])
 
+    @pytest.mark.asserts_law("live_activity.provider_retry_each_wait_visible")
     async def test_retryable_provider_error_reports_wait_and_resume_activity(self) -> None:
         error = RetryableProviderError(
             provider="openai_codex_oauth",
@@ -522,6 +526,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
         self.assertEqual(retry_payload["host_routing"], "direct")
         self.assertNotIn("[Autonomous", retry_payload["error_summary"])
 
+    @pytest.mark.asserts_law("live_activity.provider_retry_identity_stable")
     async def test_retry_attempts_share_correlation_but_have_unique_event_ids(self) -> None:
         broadcast = mock.AsyncMock()
         self.manager.set_broadcast_callback(broadcast)
@@ -584,6 +589,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
         self.assertNotEqual(first["correlation_id"], second["correlation_id"])
         self.assertNotEqual(first["event_id"], second["event_id"])
 
+    @pytest.mark.asserts_law("live_activity.provider_retry_secret_safe")
     async def test_retry_activity_redacts_error_summary_at_broadcast_boundary(self) -> None:
         broadcast = mock.AsyncMock()
         self.manager.set_broadcast_callback(broadcast)

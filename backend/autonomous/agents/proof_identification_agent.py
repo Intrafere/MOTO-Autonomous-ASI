@@ -370,7 +370,6 @@ class ProofIdentificationAgent:
             model=self.model_id,
             messages=messages,
             max_tokens=self.max_output_tokens,
-            temperature=0.0,
         )
         retry_content = self._extract_response_content(response)
         return await self._parse_and_report(retry_content, task_id=f"{task_id}_retry")
@@ -444,7 +443,6 @@ class ProofIdentificationAgent:
                 model=self.model_id,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self.max_output_tokens,
-                temperature=0.0,
             )
             if not response or not response.get("choices"):
                 return ""
@@ -604,7 +602,6 @@ class ProofIdentificationAgent:
                         model=self.model_id,
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=self.max_output_tokens,
-                        temperature=0.0,
                         _moto_context_shed_pending=(
                             shed_oldest_feedback(retained_feedback) is not None
                         ),

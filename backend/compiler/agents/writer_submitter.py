@@ -265,7 +265,6 @@ class WritingSubmitter:
                     role_id=self.role_id,
                     model=self.model_name,
                     messages=[{"role": "user", "content": prompt}],
-                    temperature=0.0,
                     max_tokens=self.max_output_tokens,
                     _moto_context_shed_pending=len(visible_entries) > 1,
                 )
@@ -388,7 +387,6 @@ class WritingSubmitter:
                         role_id=self.role_id,
                         model=self.model_name,
                         messages=[{"role": "user", "content": prompt}],
-                        temperature=0.0,
                         max_tokens=self.max_output_tokens,
                         _moto_context_shed_pending=len(visible_slots) > 1,
                     )
@@ -837,7 +835,6 @@ class WritingSubmitter:
                     role_id=self.role_id,
                     model=self.model_name,
                     messages=[{"role": "user", "content": prompt}],
-                    temperature=0.0,
                     max_tokens=system_config.compiler_writer_max_output_tokens,
                 )
                 if not fallback.get("choices") or not fallback["choices"][0].get("message"):
@@ -1244,7 +1241,6 @@ class WritingSubmitter:
                 role_id=self.role_id,
                 model=self.model_name,
                 messages=messages,
-                temperature=0.0,
                 max_tokens=system_config.compiler_writer_max_output_tokens,
                 tools=tools_param,
                 _moto_context_shed_pending=context_shed_pending,
@@ -1469,7 +1465,6 @@ class WritingSubmitter:
                 role_id=self.role_id,
                 model=self.model_name,
                 messages=retry_messages,
-                temperature=0.0,  # Deterministic JSON formatting
                 max_tokens=self.max_output_tokens
             )
             

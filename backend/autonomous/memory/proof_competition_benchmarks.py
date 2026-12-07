@@ -25,8 +25,10 @@ from backend.shared.path_safety import resolve_path_within_root, validate_single
 CAVEAT = (
     "Conditional fallback benchmark, not an overall model ranking: later competitors "
     "see only earlier failures. Pairwise scores use shared actually-started problems, "
-    "not queued work. Supporting proof context can evolve between competitors; "
-    "compare context revisions and effective routes. Unknown token usage is not zero."
+    "not queued work. A verified outcome means Lean accepted the proof; target_match "
+    "says whether it proved the intended statement. Supporting proof context can differ "
+    "between competitors; compare context revisions and effective routes. Time is "
+    "wall-clock and includes queueing. Unknown token usage is not zero."
 )
 
 
@@ -41,6 +43,7 @@ class BenchmarkRoute(BenchmarkModel):
     reasoning_effort: str | None = Field(default=None, max_length=40)
     context_window: int | None = Field(default=None, ge=1)
     max_output_tokens: int | None = Field(default=None, ge=1)
+    temperature: float | None = Field(default=None, ge=0, le=2)
     boosted: bool = False
     fallback: bool = False
     supercharge: bool = False
@@ -61,14 +64,26 @@ class BenchmarkRecord(BenchmarkModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     attempts_consumed: int = Field(default=0, ge=0)
-    outcome: Literal["queued", "running", "verified", "exhausted", "interrupted", "unavailable", "cancelled", "skipped"] = "queued"
+    # integrity_rejected: Lean accepted the code, then the integrity check refused it.
+    outcome: Literal["queued", "running", "verified", "exhausted", "interrupted", "unavailable",
+                     "cancelled", "skipped", "integrity_rejected"] = "queued"
     proof_id: str | None = Field(default=None, max_length=250)
     interruption_kind: str | None = Field(default=None, max_length=100)
     elapsed_seconds: float | None = Field(default=None, ge=0)
+    # Completed proof-writing calls and their tokens (Supercharge counts all five calls).
+    # None means not recorded, never zero; failed or retried calls are not counted.
+    model_calls: int | None = Field(default=None, ge=0)
     input_tokens: int | None = Field(default=None, ge=0)
     output_tokens: int | None = Field(default=None, ge=0)
+    # Verified-proof context shown to this model: a proof-set revision, or
+    # "base_prompt_only" when the model saw the user prompt without that context.
     context_revision: str | None = Field(default=None, max_length=250)
     support_ids: list[str] = Field(default_factory=list, max_length=100)
+    # Set when a verified outcome is registered. matched: the proof proves the intended
+    # statement; different_statement: it was stored under another (often narrower)
+    # statement; unchecked: the alignment check gave no verdict. None: not recorded.
+    target_match: Literal["matched", "different_statement", "unchecked"] | None = None
+    novelty_tier: str | None = Field(default=None, max_length=100)
 
     @property
     def problem_key(self) -> str:
@@ -120,8 +135,11 @@ class BenchmarkReport(BenchmarkSummary):
     attempted: int
     verified: int
     secondary_rescues: int
+    # Of secondary_rescues: wins recorded as proving the intended statement.
+    secondary_rescues_matched: int = 0
     unavailable: int
     interrupted: int
+    integrity_rejected: int = 0
     caveat: str = CAVEAT
 
 
@@ -140,6 +158,11 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# A model that used its attempts, or whose Lean-accepted code failed the integrity check.
+_COMPLETED_LOSSES = {"exhausted", "integrity_rejected"}
+_FINAL_OUTCOMES = {"verified", "exhausted", "skipped", "integrity_rejected"}
+
+
 def build_report(summary: BenchmarkSummary, records: list[BenchmarkRecord]) -> BenchmarkReport:
     groups: dict[str, dict[str, BenchmarkRecord]] = {}
     for row in records:
@@ -156,7 +179,7 @@ def build_report(summary: BenchmarkSummary, records: list[BenchmarkRecord]) -> B
             sample = competitors[key]
             rows = [groups[key][problem] for problem in shared]
             successes = sum(row.outcome == "verified" for row in rows)
-            losses = sum(row.outcome == "exhausted" for row in rows)
+            losses = sum(row.outcome in _COMPLETED_LOSSES for row in rows)
             scores.append(CompetitorScore(
                 competitor_key=key, competitor_id=sample.competitor_id,
                 route_revision=sample.route_revision, configured_route=sample.configured_route,
@@ -166,7 +189,7 @@ def build_report(summary: BenchmarkSummary, records: list[BenchmarkRecord]) -> B
             ))
         opportunities = [problem for problem in shared
                          if groups[left_key][problem].outcome == "exhausted"
-                         and groups[right_key][problem].outcome in {"verified", "exhausted"}]
+                         and groups[right_key][problem].outcome in {"verified", *_COMPLETED_LOSSES}]
         rescues = sum(groups[right_key][problem].outcome == "verified" for problem in opportunities)
         pairwise.append(PairwiseComparison(shared_problem_count=len(shared), problem_keys=shared,
                                            shared_records=[groups[key][problem] for problem in shared for key in (left_key, right_key)],
@@ -178,8 +201,11 @@ def build_report(summary: BenchmarkSummary, records: list[BenchmarkRecord]) -> B
     return BenchmarkReport(**summary.model_dump(), records=records, pairwise=pairwise,
         attempted=len(attempted), verified=sum(row.outcome == "verified" for row in attempted),
         secondary_rescues=sum(row.outcome == "verified" and row.competitor_order > 0 for row in attempted),
+        secondary_rescues_matched=sum(row.outcome == "verified" and row.competitor_order > 0
+                                      and row.target_match == "matched" for row in attempted),
         unavailable=sum(row.outcome == "unavailable" for row in records),
-        interrupted=sum(row.outcome == "interrupted" for row in records))
+        interrupted=sum(row.outcome == "interrupted" for row in records),
+        integrity_rejected=sum(row.outcome == "integrity_rejected" for row in records))
 
 
 class ProofCompetitionBenchmarkStore:
@@ -242,7 +268,7 @@ class ProofCompetitionBenchmarkStore:
     async def record(self, report_id: str, record: BenchmarkRecord) -> bool:
         validate_single_path_component(report_id, "report ID")
         row = BenchmarkRecord.model_validate(record).model_copy(deep=True)
-        if row.outcome in {"running", "verified", "exhausted"} and row.started_at is None:
+        if row.outcome in {"running", "verified", "exhausted", "integrity_rejected"} and row.started_at is None:
             raise ValueError("Attempt outcome requires an actual start")
         if row.outcome in {"queued", "skipped"} and (row.started_at or row.attempts_consumed):
             raise ValueError("Queued/skipped work cannot contain attempts")
@@ -264,7 +290,9 @@ class ProofCompetitionBenchmarkStore:
                     raise ValueError("Changed configured route requires a new route revision")
                 if row.attempts_consumed < previous.attempts_consumed or (previous.started_at and row.started_at != previous.started_at):
                     raise ValueError("Benchmark attempt state cannot regress")
-                if previous.outcome in {"verified", "exhausted", "skipped"} and row.outcome != previous.outcome:
+                # Only the post-Lean integrity check may withdraw a verified outcome.
+                withdrawn = previous.outcome == "verified" and row.outcome == "integrity_rejected"
+                if previous.outcome in _FINAL_OUTCOMES and row.outcome != previous.outcome and not withdrawn:
                     raise ValueError("Completed benchmark outcome cannot regress")
             conn.execute("INSERT OR REPLACE INTO records VALUES (?, ?, ?)", (report_id, row.record_key, row.model_dump_json()))
             conn.execute("UPDATE reports SET updated_at=? WHERE report_id=?", (_now(), report_id))

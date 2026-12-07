@@ -1,0 +1,40 @@
+{
+  "adapter": "real_coordinator",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "provider.reset_wakes_without_corrupting_checkpoint"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_leanoj_persisted_provider_pause_resumes_before_nonfinal_workflow"
+  ],
+  "faked_dependencies": [
+    "LeanOJ workflow body"
+  ],
+  "fields": [
+    "provider_pause_resume",
+    "workflow_filesystem_state",
+    "proof_runtime_gating"
+  ],
+  "invariants": [
+    "provider.reset_wakes_without_corrupting_checkpoint"
+  ],
+  "observed_transition": "a restored provider-paused LeanOJ run waits, a provider reset wakes it, and it continues in its saved phase with the pause cleared",
+  "real_components": [
+    "backend/leanoj/core/leanoj_coordinator.py",
+    "backend/shared/provider_pause.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "real_leanoj_provider_reset_wakes_paused_work_in_saved_phase",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:eef262c1e577df01aba391ad2514f72fec971d3d9e13d602918c2b8b5f6305d9",
+  "test_file": "tests/workflow_real_adapters/test_proof_routes.py",
+  "test_selectors": [
+    "tests/workflow_real_adapters/test_proof_routes.py::test_leanoj_persisted_provider_pause_resumes_before_nonfinal_workflow"
+  ]
+}

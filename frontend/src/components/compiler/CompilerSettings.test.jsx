@@ -2,6 +2,7 @@ import React from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import CompilerSettings from './CompilerSettings';
 import { cloudAccessAPI, openRouterAPI, api, compilerAPI } from '../../services/api';
+import { expandRoleAdvancedSettings } from '../../test/roleAdvanced';
 
 vi.mock('../../services/api', () => ({
   api: {
@@ -68,9 +69,9 @@ test.each([false, true])('Codex effort survives saved settings and honors runnin
   for (const prefix of ['validator', 'assistant', 'writer', 'highParam']) Object.assign(settings, { [`${prefix}Provider`]: 'openai_codex_oauth', [`${prefix}Model`]: 'codex', [`${prefix}OpenrouterReasoningEffort`]: 'max' });
   localStorage.setItem('compiler_settings', JSON.stringify(settings));
   renderSettings({ isRunning });
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' })).toHaveLength(4));
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' })).toHaveLength(4); });
   expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.value === 'max')).toBe(true);
-  await waitFor(() => expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.disabled === isRunning)).toBe(true));
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'Codex Reasoning Effort' }).every(node => node.disabled === isRunning)).toBe(true); });
 });
 
 test.each([false, true])('xAI effort survives saved settings and honors running=%s for all compiler roles', async isRunning => {
@@ -80,7 +81,8 @@ test.each([false, true])('xAI effort survives saved settings and honors running=
   for (const prefix of ['validator', 'assistant', 'writer', 'highParam']) Object.assign(settings, { [`${prefix}Provider`]: 'xai_grok_oauth', [`${prefix}Model`]: 'grok-4.3', [`${prefix}OpenrouterReasoningEffort`]: 'low' });
   localStorage.setItem('compiler_settings', JSON.stringify(settings));
   renderSettings({ isRunning });
-  const controls = await screen.findAllByRole('combobox', { name: 'xAI Reasoning Effort' });
+  await waitFor(() => { expandRoleAdvancedSettings(); expect(screen.getAllByRole('combobox', { name: 'xAI Reasoning Effort' }).length).toBeGreaterThan(0); });
+  const controls = screen.getAllByRole('combobox', { name: 'xAI Reasoning Effort' });
   expect(controls).toHaveLength(4);
   expect(controls.every(node => node.value === 'low' && node.disabled === isRunning)).toBe(true);
 });

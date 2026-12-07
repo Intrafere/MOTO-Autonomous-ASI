@@ -36,6 +36,9 @@ RoleReasoningEffort = Annotated[
     Literal["auto", "xhigh", "high", "medium", "low", "minimal", "none", "max"],
     AfterValidator(_validate_role_reasoning_effort),
 ]
+# Per-role sampling temperature. None sends no temperature, so the provider
+# applies the model's own default; a number is sent as is where the route accepts one.
+RoleTemperature = Optional[Annotated[float, Field(ge=0.0, le=2.0)]]
 # Compatibility name for the existing provider-aware role fields below.
 OpenRouterReasoningEffort = RoleReasoningEffort
 ModelProvider = Literal[MODEL_PROVIDER_IDS]
@@ -150,6 +153,7 @@ class ModelConfig(BaseModel):
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     supercharge_enabled: bool = False
+    temperature: RoleTemperature = None
 
 
 class BoostConfig(BaseModel):
@@ -159,6 +163,7 @@ class BoostConfig(BaseModel):
     boost_model_id: str = ""  # OpenRouter model to use for boost
     boost_provider: Optional[str] = None  # Specific provider, or None to let OpenRouter choose
     boost_reasoning_effort: BoostReasoningEffort = DEFAULT_OPENROUTER_REASONING_EFFORT
+    boost_temperature: RoleTemperature = None
     boost_context_window: int = DEFAULT_CONTEXT_WINDOW
     boost_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
 
@@ -192,6 +197,7 @@ class SubmitterConfig(BaseModel):
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     supercharge_enabled: bool = False
+    temperature: RoleTemperature = None
 
 
 class AggregatorStartRequest(BaseModel):
@@ -208,6 +214,7 @@ class AggregatorStartRequest(BaseModel):
     validator_context_size: int = DEFAULT_CONTEXT_WINDOW
     validator_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     validator_supercharge_enabled: bool = False
+    validator_temperature: RoleTemperature = None
     # Parallel Assistant proof-retrieval role (defaults hydrate from Validator in routes/UI)
     assistant_provider: ModelProvider = "lm_studio"
     assistant_model: str = ""
@@ -217,6 +224,7 @@ class AggregatorStartRequest(BaseModel):
     assistant_context_size: int = DEFAULT_CONTEXT_WINDOW
     assistant_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     assistant_supercharge_enabled: bool = False
+    assistant_temperature: RoleTemperature = None
     uploaded_files: List[str] = Field(default_factory=list)
 
 
@@ -346,6 +354,7 @@ class CompilerStartRequest(BaseModel):
     validator_context_size: int = DEFAULT_CONTEXT_WINDOW
     validator_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     validator_supercharge_enabled: bool = False
+    validator_temperature: RoleTemperature = None
     # Writing submitter config
     writer_provider: ModelProvider = Field(
         default="lm_studio",
@@ -379,6 +388,7 @@ class CompilerStartRequest(BaseModel):
         default=False,
         validation_alias=AliasChoices("writer_supercharge_enabled", _legacy_writer_field("supercharge_enabled")),
     )
+    writer_temperature: RoleTemperature = None
     # Rigor & Proofs submitter config (legacy field prefix: high_param_*)
     high_param_provider: ModelProvider = "lm_studio"
     high_param_model: str
@@ -388,6 +398,7 @@ class CompilerStartRequest(BaseModel):
     high_param_context_size: int = DEFAULT_CONTEXT_WINDOW
     high_param_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     high_param_supercharge_enabled: bool = False
+    high_param_temperature: RoleTemperature = None
     # Deprecated compatibility aliases. Critique generation now uses the
     # Rigor & Proofs submitter config; routes may mirror high_param_* here for
     # older clients that still send/read critique_submitter_* fields.
@@ -399,6 +410,7 @@ class CompilerStartRequest(BaseModel):
     critique_submitter_context_window: int = DEFAULT_CONTEXT_WINDOW
     critique_submitter_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     critique_submitter_supercharge_enabled: bool = False
+    critique_submitter_temperature: RoleTemperature = None
     # Parallel Assistant proof-retrieval role (defaults hydrate from Validator in routes/UI)
     assistant_provider: ModelProvider = "lm_studio"
     assistant_model: str = ""
@@ -408,6 +420,7 @@ class CompilerStartRequest(BaseModel):
     assistant_context_size: int = DEFAULT_CONTEXT_WINDOW
     assistant_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     assistant_supercharge_enabled: bool = False
+    assistant_temperature: RoleTemperature = None
 
 
 # ============================================================================
@@ -677,6 +690,7 @@ class ProofRoleRuntimeConfig(BaseModel):
     context_window: int = Field(gt=0)
     max_output_tokens: int = Field(gt=0)
     supercharge_enabled: bool = False
+    temperature: RoleTemperature = None
 
     @model_validator(mode="after")
     def validate_input_budget(self):
@@ -712,6 +726,7 @@ class AutonomousResearchStartRequest(BaseModel):
     validator_context_window: int = DEFAULT_CONTEXT_WINDOW
     validator_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     validator_supercharge_enabled: bool = False
+    validator_temperature: RoleTemperature = None
     # Compiler writer settings (separate from aggregator submitters)
     writer_provider: ModelProvider = Field(
         default="lm_studio",
@@ -748,6 +763,7 @@ class AutonomousResearchStartRequest(BaseModel):
         default=False,
         validation_alias=AliasChoices("writer_supercharge_enabled", _legacy_writer_field("supercharge_enabled")),
     )
+    writer_temperature: RoleTemperature = None
     # Compiler Rigor & Proofs settings (legacy field prefix: high_param_*)
     high_param_provider: ModelProvider = "lm_studio"
     high_param_model: str = ""  # Empty string allowed, will use submitter model as fallback
@@ -757,6 +773,7 @@ class AutonomousResearchStartRequest(BaseModel):
     high_param_context_window: int = DEFAULT_CONTEXT_WINDOW
     high_param_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     high_param_supercharge_enabled: bool = False
+    high_param_temperature: RoleTemperature = None
     # Deprecated compatibility aliases. Critique generation now uses the
     # Rigor & Proofs submitter config; routes may mirror high_param_* here for
     # older clients that still send/read critique_submitter_* fields.
@@ -768,6 +785,7 @@ class AutonomousResearchStartRequest(BaseModel):
     critique_submitter_context_window: int = DEFAULT_CONTEXT_WINDOW
     critique_submitter_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     critique_submitter_supercharge_enabled: bool = False
+    critique_submitter_temperature: RoleTemperature = None
     # Parallel Assistant proof-retrieval role (defaults hydrate from Validator in routes/UI)
     assistant_provider: ModelProvider = "lm_studio"
     assistant_model: str = ""
@@ -777,6 +795,7 @@ class AutonomousResearchStartRequest(BaseModel):
     assistant_context_window: int = DEFAULT_CONTEXT_WINDOW
     assistant_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     assistant_supercharge_enabled: bool = False
+    assistant_temperature: RoleTemperature = None
     # Tier 3 Final Answer settings
     tier3_enabled: bool = False  # Default OFF — system stops at Tier 2 paper library
     # Optional user-set maximum runtime for this Start only. None runs until
@@ -885,6 +904,7 @@ class ProofRoleConfigSnapshot(BaseModel):
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     supercharge_enabled: bool = False
+    temperature: RoleTemperature = None
 
 
 class ProofRuntimeConfigSnapshot(BaseModel):
@@ -2155,6 +2175,7 @@ class LeanOJRoleConfig(BaseModel):
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     supercharge_enabled: bool = False
+    temperature: RoleTemperature = None
 
 
 class LeanOJStartRequest(BaseModel):
@@ -2483,3 +2504,4 @@ class CritiqueRequest(BaseModel):
     validator_openrouter_provider: Optional[str] = None  # Specific provider like "Anthropic"
     validator_openrouter_reasoning_effort: OpenRouterReasoningEffort = DEFAULT_OPENROUTER_REASONING_EFFORT
     validator_supercharge_enabled: bool = False
+    validator_temperature: RoleTemperature = None

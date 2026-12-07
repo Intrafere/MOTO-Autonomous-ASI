@@ -2,12 +2,15 @@ import asyncio
 import unittest
 from unittest import mock
 
+import pytest
+
 from backend.api.routes import proofs as proofs_route
 from backend.shared.config import system_config
 from backend.shared.models import ProofCheckRequest, ProofRoleConfigSnapshot, ProofRuntimeConfigSnapshot
 
 
 class ManualProofAssistantPrewarmTests(unittest.IsolatedAsyncioTestCase):
+    @pytest.mark.asserts_law("sleep.unique_owner_released")
     async def test_manual_proof_check_owns_sleep_until_terminal_cleanup(self) -> None:
         lifecycle = []
 
@@ -192,6 +195,7 @@ class ManualProofAssistantPrewarmTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshots[0].source_type, "manual_brainstorm")
         self.assertEqual(snapshots[0].source_id, "manual_aggregator")
 
+    @pytest.mark.asserts_law("assistant.non_blocking_retrieval")
     async def test_try_to_prove_does_not_wait_for_assistant_refresh(self) -> None:
         old_memory_enabled = system_config.agent_conversation_memory_enabled
         system_config.agent_conversation_memory_enabled = True

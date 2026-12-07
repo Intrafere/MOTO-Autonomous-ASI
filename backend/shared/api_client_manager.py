@@ -22,6 +22,8 @@ import httpx
 from backend.shared.lm_studio_client import lm_studio_client
 from backend.shared.openrouter_client import (
     OpenRouterClient, 
+    openrouter_sampling_metadata,
+    sampling_metadata_load_in_flight,
     CreditExhaustionError,
     OpenRouterPrivacyPolicyError,
     RateLimitError,
@@ -54,7 +56,9 @@ from backend.shared.subscription_providers.metadata import (
     CLOUD_PROVIDERS,
     cloud_provider_label,
     split_local_fallback,
+    temperature_unsupported_reason,
 )
+from backend.shared.role_temperature import UNIVERSAL_TEMPERATURE_ANCHOR, spread_temperature
 from backend.shared.subscription_providers.registry import get_api_key_subscription_client, vllm_client
 from backend.shared.xai_grok_client import (
     XAIGrokError,
@@ -69,7 +73,9 @@ from backend.shared.config import rag_config, system_config
 from backend.shared.fastembed_provider import FASTEMBED_MODEL_NAME, FastEmbedProvider
 from backend.shared.free_model_manager import free_model_manager
 from backend.shared.json_parser import sanitize_model_output_for_retry_context
+from backend.shared.activity import normalize_activity_payload
 from backend.shared.log_redaction import redact_log_text
+from backend.shared.model_output_contract import MODEL_OUTPUT_CONTRACT_FAILED_EVENT
 from backend.shared.models import ModelConfig
 from backend.shared.model_error_utils import (
     is_provider_context_length_error,
@@ -98,7 +104,17 @@ from backend.shared.provider_route_identity import (
 )
 from backend.shared.proof_search.assistant_coordinator import assistant_proof_search_coordinator
 from backend.shared.proof_search.assistant_models import AssistantTargetSnapshot
-from backend.shared.response_extraction import drop_unfinished_thinking, extract_response_text
+from backend.shared.reasoning_effort_ladder import (
+    effort_rank,
+    is_auto_effort,
+    next_lower_effort,
+    sent_reasoning_effort,
+)
+from backend.shared.response_extraction import (
+    choice_hit_output_limit,
+    drop_unfinished_thinking,
+    extract_response_text,
+)
 from backend.shared.token_calibration import normalize_model_key, token_calibration
 from backend.shared.token_tracker import token_tracker
 from backend.shared.master_proof_context import (
@@ -571,16 +587,11 @@ class APIClientManager:
     Handles fallback on credit exhaustion and boost integration.
     """
     CALL_METADATA_KEY = "_moto_call_metadata"
-    # Supercharge intentionally breaks the default 0.0 temperature policy for
-    # candidate attempts so parallel completions produce meaningfully different answers.
-    SUPERCHARGE_ATTEMPT_TEMPERATURES = (0.0, 0.2, 0.4, 0.8)
+    # Supercharge candidate 1 uses the call's own temperature; candidates 2-4 are
+    # spread from it (see role_temperature) so parallel answers differ.
+    SUPERCHARGE_ATTEMPTS = 4
+    AUTO_EFFORT_CEILING_LIMIT = 512
     SUPERCHARGE_CANDIDATE_MAX_CHARS = 20000
-    # Parallel brainstorm submitters use a lane-based ladder: submitter 1 stays
-    # deterministic, later lanes get increasing exploration pressure.
-    PARALLEL_BRAINSTORM_SUBMITTER_TEMPERATURES = (
-        0.0, 0.1, 0.2, 0.3, 0.4,
-        0.5, 0.6, 0.7, 0.8, 0.9,
-    )
     # Below this many tokens of room, moving Assistant memory to retrieval is not tried.
     ASSISTANT_MEMORY_MIN_RETRIEVAL_TOKENS = 300
     # Assistant memory is optional: it never fills the last part of a role's budget,
@@ -646,6 +657,9 @@ class APIClientManager:
     def __init__(self):
         self._openrouter_client: Optional[OpenRouterClient] = None
         self._openrouter_api_key: Optional[str] = None
+        # Long-lived client for the shared OpenRouter sampling-metadata load when
+        # no global key exists and only a Boost override key does.
+        self._sampling_metadata_client: Optional[OpenRouterClient] = None
         self._fastembed_provider: Optional[FastEmbedProvider] = None
         
         # Track which roles have fallen back to LM Studio
@@ -697,23 +711,82 @@ class APIClientManager:
         # checks), so their provider activity can be routed to the owning feed.
         self._role_activity_sources: Dict[str, Dict[str, str]] = {}
 
+        # Lower effort an Auto role keeps after a reply ran out of output while
+        # thinking, by (role, "role" | "boost"); each entry names its route.
+        self._auto_effort_ceilings: "OrderedDict[tuple[str, str], Dict[str, str]]" = OrderedDict()
+
         # In-flight comparisons of MOTO's token estimate with a provider's own count.
         self._token_measurement_tasks: set[asyncio.Task] = set()
 
         # Lock for thread-safe state updates
         self._state_lock = asyncio.Lock()
 
-    @classmethod
-    def parallel_brainstorm_submitter_temperature(cls, submitter_index: int) -> float:
-        """Return the deterministic temperature lane for a parallel brainstorm submitter."""
-        try:
-            index = int(submitter_index)
-        except (TypeError, ValueError):
-            index = 1
-        index = max(1, index)
-        ladder_index = min(index - 1, len(cls.PARALLEL_BRAINSTORM_SUBMITTER_TEMPERATURES) - 1)
-        return cls.PARALLEL_BRAINSTORM_SUBMITTER_TEMPERATURES[ladder_index]
+    async def _resolve_call_temperature(
+        self,
+        *,
+        provider: str,
+        model: str,
+        role_temperature: Optional[float],
+        variant: int,
+        openrouter_api_key: Optional[str] = None,
+    ) -> Optional[float]:
+        """Return the temperature one call sends; None sends none (the model's default).
+
+        Variant 0 is the role's own setting. A spread variant starts from the role's
+        setting, else the model's published default, else 1.0. Routes that never
+        take a temperature get None. ``openrouter_api_key`` is the key this call
+        uses (Boost's), for loading OpenRouter metadata when no global key exists.
+        """
+        if temperature_unsupported_reason(provider, model):
+            return None
+        if variant <= 0 and role_temperature is None:
+            return None
+        anchor = role_temperature
+        if provider == "openrouter":
+            # A set temperature or a spread copy needs to know whether the model
+            # takes a temperature at all, and its published default.
+            client = await self._sampling_metadata_load_client(openrouter_api_key)
+            if client is not None:
+                try:
+                    await client.ensure_sampling_metadata()
+                except Exception as error:  # metadata only picks the starting point
+                    logger.debug("OpenRouter sampling metadata unavailable: %s", type(error).__name__)
+            accepts, published = openrouter_sampling_metadata(model)
+            if accepts is False:
+                return None
+            if anchor is None:
+                anchor = published
+        if variant <= 0:
+            return role_temperature
+        if anchor is None:
+            anchor = UNIVERSAL_TEMPERATURE_ANCHOR
+        return spread_temperature(anchor, variant)
     
+    async def _sampling_metadata_load_client(
+        self, call_api_key: Optional[str]
+    ) -> Optional[OpenRouterClient]:
+        """Return a long-lived client for the shared OpenRouter metadata load.
+
+        The load is shared and outlives a cancelled caller, so it never runs on a
+        temporary Boost client that is closed right after its call. With no global
+        key, a long-lived metadata-only client is kept for the call's own key.
+        """
+        client = self._openrouter_client
+        if client is None:
+            from backend.shared.config import rag_config
+            if rag_config.openrouter_api_key:
+                self.set_openrouter_api_key(rag_config.openrouter_api_key)
+                client = self._openrouter_client
+        if client is not None or not call_api_key:
+            return client
+        current = self._sampling_metadata_client
+        if current is not None and (current.api_key == call_api_key or sampling_metadata_load_in_flight()):
+            return current
+        self._sampling_metadata_client = OpenRouterClient(call_api_key)
+        if current is not None:
+            await current.close()
+        return self._sampling_metadata_client
+
     def set_broadcast_callback(self, callback: Callable) -> None:
         """Set callback for broadcasting WebSocket events."""
         self._broadcast_callback = callback
@@ -2087,6 +2160,29 @@ class APIClientManager:
         return {}
 
     @staticmethod
+    def _response_token_usage(response: Any) -> Dict[str, Optional[int]]:
+        usage = response.get("usage") if isinstance(response, dict) else None
+        usage = usage if isinstance(usage, dict) else {}
+        return {
+            name: value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+            for name, value in (
+                ("input_tokens", usage.get("prompt_tokens")),
+                ("output_tokens", usage.get("completion_tokens")),
+            )
+        }
+
+    def extract_call_usage(self, response: Optional[Dict[str, Any]]) -> Dict[str, Optional[int]]:
+        """Completed model calls and tokens behind one answer.
+
+        A Supercharge answer reports all five of its calls. A token count the
+        provider did not report is None, never zero.
+        """
+        combined = self.extract_call_metadata(response).get("answer_usage")
+        if isinstance(combined, dict):
+            return dict(combined)
+        return {"model_calls": 1, **self._response_token_usage(response)}
+
+    @staticmethod
     def _effective_max_tokens(explicit_max_tokens: Optional[int], configured_max_tokens: Optional[int], role_id: str) -> int:
         """Use the configured role budget as the ceiling for every provider call."""
         try:
@@ -2211,6 +2307,20 @@ class APIClientManager:
                 )
                 config = config.model_copy(update={"lm_studio_fallback_id": None})
 
+        previous = self._role_model_configs.get(role_id)
+        if previous is None or any(
+            getattr(previous, name) != getattr(config, name)
+            for name in (
+                "provider",
+                "model_id",
+                "openrouter_model_id",
+                "openrouter_provider",
+                "openrouter_reasoning_effort",
+                "max_output_tokens",
+            )
+        ):
+            # Changed settings start Auto reasoning effort from the highest level again.
+            self._auto_effort_ceilings.pop((role_id, "role"), None)
         self._role_model_configs[role_id] = config
         self._oauth_cooldown_fallback_roles.discard(role_id)
         token_calibration.register_role(
@@ -2941,14 +3051,23 @@ class APIClientManager:
         role_id: str,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float = 0.0,
+        temperature_variant: int = 0,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
         **kwargs
     ) -> Dict[str, Any]:
-        """Generate a completion, optionally wrapping the role with Supercharge."""
+        """Generate a completion, optionally wrapping the role with Supercharge.
+
+        ``temperature_variant`` 0 sends the role's own temperature (none by default);
+        a duplicate copy of a model passes 1, 2, ... to be spread from it.
+        """
+        if "temperature" in kwargs:
+            raise TypeError(
+                "generate_completion() no longer takes 'temperature': each role sends its "
+                "configured temperature. Pass temperature_variant for a duplicate copy instead."
+            )
         disable_supercharge = bool(kwargs.pop("_moto_disable_supercharge", False))
         # Stays in kwargs: the routed call also reads it to scope a provider prompt-cache key.
         assistant_workflow_mode_override = kwargs.get("_moto_assistant_workflow_mode")
@@ -3004,7 +3123,7 @@ class APIClientManager:
                 role_id=role_id,
                 model=model,
                 messages=call_messages,
-                temperature=temperature,
+                temperature_variant=temperature_variant,
                 max_tokens=max_tokens,
                 response_format=response_format,
                 tools=tools,
@@ -3021,7 +3140,7 @@ class APIClientManager:
                 role_id=role_id,
                 model=model,
                 messages=call_messages,
-                temperature=temperature,
+                temperature_variant=temperature_variant,
                 max_tokens=max_tokens,
                 response_format=response_format,
                 **kwargs
@@ -3169,12 +3288,17 @@ class APIClientManager:
         role_id: str,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float = 0.0,
+        temperature_variant: int = 0,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
         **kwargs
     ) -> Dict[str, Any]:
-        """Run four parallel diverse attempts, then a deterministic same-route synthesis call."""
+        """Run four parallel diverse attempts, then a same-route synthesis call.
+
+        Candidate 1 uses the call's own temperature and candidates 2-4 are spread
+        from it. The synthesis call sends the role's own temperature, which is no
+        temperature unless the role sets one.
+        """
         boost_mode = self._determine_boost_mode(task_id)
         forced_boost_mode = boost_mode if boost_mode else "__none__"
         attempts: List[str] = []
@@ -3193,7 +3317,7 @@ class APIClientManager:
                     role_id=role_id,
                     model=model,
                     messages=self._build_supercharge_attempt_messages(messages, attempt_index),
-                    temperature=attempt_temperature,
+                    temperature_variant=temperature_variant + attempt_index - 1,
                     max_tokens=max_tokens,
                     response_format=response_format,
                     _moto_force_boost_mode=forced_boost_mode,
@@ -3203,10 +3327,7 @@ class APIClientManager:
                 ),
                 name=f"{task_id}_supercharge_attempt_{attempt_index}",
             )
-            for attempt_index, attempt_temperature in enumerate(
-                self.SUPERCHARGE_ATTEMPT_TEMPERATURES,
-                start=1,
-            )
+            for attempt_index in range(1, self.SUPERCHARGE_ATTEMPTS + 1)
         ]
         try:
             attempt_responses = await asyncio.gather(*attempt_tasks)
@@ -3226,7 +3347,6 @@ class APIClientManager:
             role_id=role_id,
             model=model,
             messages=self._build_supercharge_synthesis_messages(messages, attempts),
-            temperature=0.0,
             max_tokens=max_tokens,
             response_format=response_format,
             _moto_force_boost_mode=forced_boost_mode,
@@ -3240,11 +3360,20 @@ class APIClientManager:
             await boost_manager.consume_boost_count()
 
         if isinstance(synthesis_response, dict):
+            calls = [self._response_token_usage(item) for item in (*attempt_responses, synthesis_response)]
             synthesis_response[self.CALL_METADATA_KEY] = {
                 **metadata,
                 "supercharged": True,
-                "supercharge_attempts": 4,
-                "supercharge_attempt_temperatures": list(self.SUPERCHARGE_ATTEMPT_TEMPERATURES),
+                "supercharge_attempts": self.SUPERCHARGE_ATTEMPTS,
+                # Usage of every call behind this one answer, not only the synthesis call.
+                "answer_usage": {
+                    "model_calls": len(calls),
+                    **{
+                        name: None if any(call[name] is None for call in calls)
+                        else sum(call[name] for call in calls)
+                        for name in ("input_tokens", "output_tokens")
+                    },
+                },
             }
         return synthesis_response
 
@@ -3254,7 +3383,7 @@ class APIClientManager:
         role_id: str,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float = 0.0,
+        temperature_variant: int = 0,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -3276,7 +3405,7 @@ class APIClientManager:
             role_id: Role identifier for fallback tracking
             model: Model identifier (LM Studio format)
             messages: Chat messages
-            temperature: Sampling temperature
+            temperature_variant: 0 for the role's own temperature, or a spread copy
             max_tokens: Maximum tokens to generate
             response_format: Optional response format
             **kwargs: Additional arguments
@@ -3285,19 +3414,20 @@ class APIClientManager:
             API response dict
         """
         try:
-            response = await self._generate_completion_once_routed(
+            response = await self._complete_with_auto_effort_step_down(
                 task_id=task_id,
                 role_id=role_id,
-                model=model,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                response_format=response_format,
-                tools=tools,
-                tool_choice=tool_choice,
-                **kwargs,
+                call_kwargs={
+                    "model": model,
+                    "messages": messages,
+                    "temperature_variant": temperature_variant,
+                    "max_tokens": max_tokens,
+                    "response_format": response_format,
+                    "tools": tools,
+                    "tool_choice": tool_choice,
+                    **kwargs,
+                },
             )
-            drop_unfinished_thinking(response, context=task_id)
             self._schedule_token_measurement(
                 response,
                 messages,
@@ -3322,13 +3452,332 @@ class APIClientManager:
                 configured_model=configured.model_id if configured else model,
             ) from error
 
+    @staticmethod
+    def _call_reasoning_effort(
+        configured: Optional[str],
+        *,
+        override: Optional[str],
+        auto_step: Optional[str],
+    ) -> Optional[str]:
+        """Effort one route requests: a caller override, else an Auto step-down, else its setting.
+
+        A step-down only ever replaces ``auto``, so it never changes an effort the
+        user chose.
+        """
+        if override is not None:
+            return override
+        if auto_step and is_auto_effort(configured):
+            return auto_step
+        return configured
+
+    def _remembered_auto_effort_steps(self, role_id: str) -> Dict[str, str]:
+        """Lower efforts this role's Auto routes already stepped down to."""
+        steps: Dict[str, str] = {}
+        role_step = self._auto_effort_ceilings.get((role_id, "role"))
+        if role_step:
+            steps["role"] = role_step["effort"]
+        boost_step = self._auto_effort_ceilings.get((role_id, "boost"))
+        boost_config = boost_manager.boost_config
+        if boost_step and boost_config and boost_step["model"] == boost_config.boost_model_id:
+            steps["boost"] = boost_step["effort"]
+        return steps
+
+    def _remember_auto_effort_step(self, role_id: str, scope: str, *, model: str, effort: str) -> None:
+        key = (role_id, scope)
+        self._auto_effort_ceilings[key] = {"model": model, "effort": effort}
+        self._auto_effort_ceilings.move_to_end(key)
+        while len(self._auto_effort_ceilings) > self.AUTO_EFFORT_CEILING_LIMIT:
+            self._auto_effort_ceilings.popitem(last=False)
+
+    @staticmethod
+    def _reply_cut_off_before_answer(response: Any) -> bool:
+        """True when a reply stopped at the output limit with no answer and no tool call."""
+        if not isinstance(response, dict):
+            return False
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return False
+        if not choice_hit_output_limit(choices[0]):
+            return False
+        message = choices[0].get("message")
+        if not isinstance(message, dict) or message.get("tool_calls"):
+            return False
+        return not extract_response_text(response).strip()
+
+    async def _complete_with_auto_effort_step_down(
+        self,
+        *,
+        task_id: str,
+        role_id: str,
+        call_kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Run one routed call; resend at lower effort while an Auto reply has no answer.
+
+        A reply that reaches its output limit before writing any answer spent the
+        whole allowance thinking. Under ``auto`` the same request is sent again at
+        the next lower effort the route offers, and the role keeps that level
+        until its settings change. An effort the user chose is never lowered: the
+        reply is returned as it is, with one Live Activity line saying what
+        happened.
+        """
+        override = call_kwargs.get("_moto_reasoning_effort_override")
+        steps = {} if override is not None else self._remembered_auto_effort_steps(role_id)
+        step_number = 0
+        # One correlation for this call's step-downs; each step is its own attempt.
+        correlation_id = f"auto-effort-step-down:{uuid.uuid4().hex}"
+        while True:
+            routed_kwargs = dict(call_kwargs)
+            if steps:
+                routed_kwargs["_moto_auto_effort_steps"] = dict(steps)
+            response: Optional[Dict[str, Any]] = None
+            truncation: Optional[BaseException] = None
+            try:
+                response = await self._generate_completion_once_routed(
+                    task_id=task_id,
+                    role_id=role_id,
+                    **routed_kwargs,
+                )
+            except OpenAICodexError as error:
+                # Codex reports a reply stopped at its output limit as an error.
+                if not is_retryable_model_output_error(error):
+                    raise
+                truncation = error
+            if truncation is None:
+                drop_unfinished_thinking(response, context=task_id)
+                if not self._reply_cut_off_before_answer(response):
+                    return response
+
+            cut_off = self._output_cut_off_route(role_id, response, steps)
+            lower = None
+            if override is None and cut_off["auto"]:
+                lower = await next_lower_effort(
+                    cut_off["provider"], cut_off["model"], cut_off["requested"]
+                )
+            if lower is None:
+                sent = await sent_reasoning_effort(
+                    cut_off["provider"], cut_off["model"], cut_off["requested"]
+                )
+                await self._report_output_cut_off(
+                    role_id=role_id,
+                    task_id=task_id,
+                    cut_off=cut_off,
+                    sent_effort=sent,
+                    caller_override=override is not None,
+                    stepped_down=step_number > 0,
+                )
+                if truncation is not None:
+                    raise truncation
+                return response
+
+            from_effort, lower_request, lower_sent = lower
+            # A parallel call of this role may already have stepped lower; never go back up.
+            remembered = self._remembered_auto_effort_steps(role_id).get(cut_off["scope"])
+            if remembered:
+                remembered_sent = await sent_reasoning_effort(
+                    cut_off["provider"], cut_off["model"], remembered
+                )
+                if 0 <= effort_rank(remembered_sent) < effort_rank(lower_sent):
+                    lower_request, lower_sent = remembered, str(remembered_sent)
+            steps[cut_off["scope"]] = lower_request
+            self._remember_auto_effort_step(
+                role_id, cut_off["scope"], model=cut_off["model"], effort=lower_request
+            )
+            step_number += 1
+            await self._announce_auto_effort_step_down(
+                role_id=role_id,
+                task_id=task_id,
+                cut_off=cut_off,
+                from_effort=from_effort,
+                to_effort=lower_sent,
+                step_number=step_number,
+                correlation_id=correlation_id,
+            )
+
+    def _output_cut_off_route(
+        self,
+        role_id: str,
+        response: Optional[Dict[str, Any]],
+        steps: Dict[str, str],
+    ) -> Dict[str, Any]:
+        """Describe the route whose reply ran out of output, from its call metadata.
+
+        A Codex truncation arrives as an error with no reply, so its route is the
+        role's own configured one.
+        """
+        role_config = self._role_model_configs.get(role_id)
+        metadata = self.extract_call_metadata(response)
+        boost_config = boost_manager.boost_config
+        if response is None:
+            scope = "role"
+            provider = str(role_config.provider if role_config else "")
+            model = _configured_role_model(role_config) if role_config else ""
+            requested = self._call_reasoning_effort(
+                role_config.openrouter_reasoning_effort if role_config else None,
+                override=None,
+                auto_step=steps.get("role"),
+            )
+        else:
+            # A reply without call metadata names no route, so it is never stepped down.
+            scope = "boost" if metadata.get("boosted") else "role"
+            provider = str(metadata.get("effective_provider") or "")
+            model = str(metadata.get("effective_model") or response.get("model") or "")
+            requested = metadata.get("openrouter_reasoning_effort")
+        configured_effort = (
+            (boost_config.boost_reasoning_effort if boost_config else None)
+            if scope == "boost"
+            else (role_config.openrouter_reasoning_effort if role_config else None)
+        )
+        usage = response.get("usage") if isinstance(response, dict) else None
+        output_tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
+        return {
+            "scope": scope,
+            "provider": provider,
+            "model": model,
+            "requested": requested,
+            "auto": is_auto_effort(configured_effort),
+            "has_reply": response is not None,
+            "output_tokens": (
+                output_tokens
+                if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens > 0
+                else None
+            ),
+        }
+
+    @staticmethod
+    def _output_cut_off_summary(cut_off: Dict[str, Any], effort: Optional[str]) -> str:
+        """One sentence saying how a reply ran out of output."""
+        model = cut_off["model"] or "The model"
+        tokens = cut_off["output_tokens"]
+        limit = f"its output limit ({tokens:,} tokens)" if tokens else "its output limit"
+        at_effort = f" at reasoning effort {effort}" if effort else ""
+        if cut_off["has_reply"] and effort:
+            return f"{model} reached {limit} while still thinking{at_effort} and wrote no answer."
+        if cut_off["has_reply"]:
+            return f"{model} reached {limit} before writing any answer."
+        return f"{model} reached {limit}{at_effort} before it finished its reply."
+
+    async def _announce_auto_effort_step_down(
+        self,
+        *,
+        role_id: str,
+        task_id: str,
+        cut_off: Dict[str, Any],
+        from_effort: str,
+        to_effort: str,
+        step_number: int,
+        correlation_id: str,
+    ) -> None:
+        """Publish the error and the step-down as one retry item, then resend at once."""
+        summary = self._output_cut_off_summary(cut_off, from_effort)
+        logger.warning(
+            "Reply for role '%s' task '%s' ran out of output at reasoning effort %s; "
+            "Auto steps down to %s.",
+            redact_log_text(role_id, 160),
+            redact_log_text(task_id, 120),
+            from_effort,
+            to_effort,
+        )
+        await self.emit_and_wait_for_retry(
+            {
+                "provider": cut_off["provider"],
+                "provider_label": provider_display_label(cut_off["provider"]),
+                "role_id": role_id,
+                "model": cut_off["model"],
+                "task_id": task_id,
+                "route_kind": "boost" if cut_off["scope"] == "boost" else "primary",
+                "retry_attempt": step_number,
+                "correlation_id": correlation_id,
+                "retry_after_seconds": 0,
+                "retry_layer": "router",
+                "reason": "reasoning_output_exhausted",
+                "error_summary": summary,
+                "message": (
+                    f"{summary} Auto reasoning effort is stepping down from {from_effort} to "
+                    f"{to_effort} and sending the request again. This role stays at {to_effort} "
+                    "until its settings change or MOTO restarts."
+                ),
+            },
+            role_id=role_id,
+        )
+
+    async def _report_output_cut_off(
+        self,
+        *,
+        role_id: str,
+        task_id: str,
+        cut_off: Dict[str, Any],
+        sent_effort: Optional[str],
+        caller_override: bool,
+        stepped_down: bool,
+    ) -> None:
+        """Publish one operational item for a cut-off reply that is not resent here.
+
+        The reply (or Codex error) still goes back to the caller unchanged, so each
+        workflow keeps its own handling. Publication failure never fails the call.
+        """
+        summary = self._output_cut_off_summary(cut_off, sent_effort)
+        if caller_override or not sent_effort:
+            advice = "Raise this role's Max Output Tokens, or use a model that needs less thinking."
+        elif cut_off["auto"]:
+            advice = (
+                "Auto reasoning effort has no lower level to step down to. Raise this role's "
+                "Max Output Tokens, or use a model that needs less thinking."
+            )
+        else:
+            setting = "Boost's" if cut_off["scope"] == "boost" else "This role's"
+            advice = (
+                f"{setting} reasoning effort is set to a fixed level, so MOTO did not lower it. "
+                "Choose a lower effort or Auto, or raise Max Output Tokens."
+            )
+        logger.warning(
+            "Reply for role '%s' task '%s' ran out of output before any answer "
+            "(effort %s, stepped down: %s).",
+            redact_log_text(role_id, 160),
+            redact_log_text(task_id, 120),
+            sent_effort or "none",
+            stepped_down,
+        )
+        try:
+            fields = self.route_identity_for_role(
+                role_id,
+                model=cut_off["model"],
+                provider=cut_off["provider"],
+                route_kind="boost" if cut_off["scope"] == "boost" else "",
+                task_id=task_id,
+            )
+            payload: Dict[str, Any] = {
+                "event_id": f"{MODEL_OUTPUT_CONTRACT_FAILED_EVENT}:{uuid.uuid4().hex}",
+                "role_id": role_id,
+                "task_id": task_id,
+                "workflow_mode": str(fields.get("workflow_mode") or ""),
+                "contract_stage": "output_limit",
+                "error_summary": summary,
+                "message": with_route_identity(f"{summary} {advice}", fields),
+                "activity_classification": "operational",
+                "activity_category": "model_output",
+                "activity_severity": "warning",
+                "activity_outcome": "output_limit_reached",
+                **self._role_activity_source_fields(role_id),
+            }
+            payload = merge_route_identity(payload, fields)
+            await self._broadcast(
+                MODEL_OUTPUT_CONTRACT_FAILED_EVENT,
+                normalize_activity_payload(MODEL_OUTPUT_CONTRACT_FAILED_EVENT, payload),
+            )
+        except Exception as exc:  # visibility must never fail the role's work
+            logger.warning(
+                "Could not publish output-limit activity for role '%s': %s",
+                redact_log_text(role_id, 160),
+                type(exc).__name__,
+            )
+
     async def _generate_completion_once_routed(
         self,
         task_id: str,
         role_id: str,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float = 0.0,
+        temperature_variant: int = 0,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -3340,6 +3789,8 @@ class APIClientManager:
         consume_boost_count = kwargs.pop("_moto_consume_boost_count", True)
         strict_boost = kwargs.pop("_moto_strict_boost", False)
         reasoning_effort_override = kwargs.pop("_moto_reasoning_effort_override", None)
+        # Lower efforts chosen for this call's Auto routes: {"role" | "boost": effort}.
+        auto_effort_steps = kwargs.pop("_moto_auto_effort_steps", None) or {}
         workflow_mode_hint = kwargs.pop("_moto_assistant_workflow_mode", None)
         # True while the caller can still shrink this prompt (drop its oldest
         # feedback or an optional block): a context rejection then goes back to
@@ -3349,10 +3800,20 @@ class APIClientManager:
         async with self._state_lock:
             initial_role_config = self._role_model_configs.get(role_id)
         configured_provider = initial_role_config.provider if initial_role_config else None
-        role_reasoning_effort = (
-            reasoning_effort_override
-            if reasoning_effort_override is not None
-            else (initial_role_config.openrouter_reasoning_effort if initial_role_config else None)
+        role_reasoning_effort = self._call_reasoning_effort(
+            initial_role_config.openrouter_reasoning_effort if initial_role_config else None,
+            override=reasoning_effort_override,
+            auto_step=auto_effort_steps.get("role"),
+        )
+        temperature = (
+            await self._resolve_call_temperature(
+                provider=initial_role_config.provider,
+                model=_configured_role_model(initial_role_config),
+                role_temperature=initial_role_config.temperature,
+                variant=temperature_variant,
+            )
+            if initial_role_config
+            else None
         )
 
         # Check if task should use boost (unified check for all boost modes)
@@ -3388,12 +3849,24 @@ class APIClientManager:
                 # Create temporary client with boost API key
                 boost_client = OpenRouterClient(boost_api_key)
                 boost_provider = boost_manager.boost_config.boost_provider
+                boost_reasoning_effort = self._call_reasoning_effort(
+                    boost_manager.boost_config.boost_reasoning_effort,
+                    override=reasoning_effort_override,
+                    auto_step=auto_effort_steps.get("boost"),
+                )
                 try:
+                    boost_temperature = await self._resolve_call_temperature(
+                        provider="openrouter",
+                        model=boost_model,
+                        role_temperature=boost_manager.boost_config.boost_temperature,
+                        variant=temperature_variant,
+                        openrouter_api_key=boost_api_key,
+                    )
                     result = await self._with_hung_connection_watchdog(
                         boost_client.generate_completion(
                             model=boost_model,
                             messages=messages,
-                            temperature=temperature,
+                            temperature=boost_temperature,
                             max_tokens=self._effective_max_tokens(
                                 max_tokens,
                                 boost_manager.boost_config.boost_max_output_tokens,
@@ -3401,11 +3874,7 @@ class APIClientManager:
                             ),
                             response_format=response_format,
                             provider=boost_provider,
-                            reasoning_effort=(
-                                reasoning_effort_override
-                                if reasoning_effort_override is not None
-                                else boost_manager.boost_config.boost_reasoning_effort
-                            ),
+                            reasoning_effort=boost_reasoning_effort,
                             tools=tools,
                             tool_choice=tool_choice,
                             retry_callback=self._provider_retry_callback(
@@ -3483,11 +3952,7 @@ class APIClientManager:
                         boosted=True,
                         boost_mode=boost_mode,
                         openrouter_provider=boost_provider,
-                        openrouter_reasoning_effort=(
-                            reasoning_effort_override
-                            if reasoning_effort_override is not None
-                            else boost_manager.boost_config.boost_reasoning_effort
-                        ),
+                        openrouter_reasoning_effort=boost_reasoning_effort,
                     )
                     
                     # Log the boost call
@@ -4092,7 +4557,8 @@ class APIClientManager:
                         configured_model=requested_model,
                         configured_provider=role_config.provider if role_config else configured_provider or "openrouter",
                         messages=messages,
-                        temperature=temperature,
+                        role_temperature=role_config.temperature,
+                        temperature_variant=temperature_variant,
                         max_tokens=self._effective_max_tokens(max_tokens, role_config.max_output_tokens, role_id),
                         response_format=response_format,
                         reasoning_effort=role_reasoning_effort,
@@ -5539,6 +6005,16 @@ class APIClientManager:
             model = role_config.lm_studio_fallback_id
 
         lm_studio_route_kind = "fallback" if role_config.provider != "lm_studio" else "primary"
+        if lm_studio_route_kind == "fallback":
+            # The local fallback takes its own temperature; the one resolved for the
+            # cloud route may be none (Codex, Claude) or anchored on another model.
+            local_provider, local_model = split_local_fallback(model)
+            temperature = await self._resolve_call_temperature(
+                provider=local_provider,
+                model=local_model,
+                role_temperature=role_config.temperature,
+                variant=temperature_variant,
+            )
         if lm_studio_route_kind == "fallback" and not system_config.generic_mode:
             fallback_provider, _label, fallback_model, fallback_kind = _local_fallback_route(model)
             fallback_client = get_api_key_subscription_client(fallback_provider)
@@ -5730,7 +6206,7 @@ class APIClientManager:
         model: str,
         route_kind: str,
         messages: List[Dict[str, Any]],
-        temperature: float,
+        temperature: Optional[float],
         max_tokens: Optional[int],
         response_format: Optional[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]],
@@ -5949,17 +6425,19 @@ class APIClientManager:
         configured_model: str,
         configured_provider: str,
         messages: List[Dict[str, str]],
-        temperature: float,
+        role_temperature: Optional[float],
         max_tokens: int,
         response_format: Optional[Dict[str, str]],
         reasoning_effort: Optional[str] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
         has_lm_studio_fallback: bool = False,
+        temperature_variant: int = 0,
     ) -> Optional[Dict[str, Any]]:
         """
         Attempt free model rotation chain: looping -> auto-selector.
         Returns API result on success, None if all options exhausted.
+        Each rotated model gets the role's temperature resolved for that model.
 
         A transient failure of one rotation route moves on to the next route.
         If no route succeeds and the role has no local fallback, the last
@@ -5999,11 +6477,17 @@ class APIClientManager:
                     configured_host_provider="",
                 )))
                 try:
+                    alt_temperature = await self._resolve_call_temperature(
+                        provider="openrouter",
+                        model=alt_model,
+                        role_temperature=role_temperature,
+                        variant=temperature_variant,
+                    )
                     result = await self._with_hung_connection_watchdog(
                         self._openrouter_client.generate_completion(
                             model=alt_model,
                             messages=messages,
-                            temperature=temperature,
+                            temperature=alt_temperature,
                             max_tokens=max_tokens,
                             response_format=response_format,
                             reasoning_effort=reasoning_effort,
@@ -6144,11 +6628,17 @@ class APIClientManager:
                 configured_host_provider="",
             )))
             try:
+                auto_temperature = await self._resolve_call_temperature(
+                    provider="openrouter",
+                    model=auto_model,
+                    role_temperature=role_temperature,
+                    variant=temperature_variant,
+                )
                 result = await self._with_hung_connection_watchdog(
                     self._openrouter_client.generate_completion(
                         model=auto_model,
                         messages=messages,
-                        temperature=temperature,
+                        temperature=auto_temperature,
                         max_tokens=max_tokens,
                         response_format=response_format,
                         reasoning_effort=reasoning_effort,

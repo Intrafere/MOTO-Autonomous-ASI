@@ -15,44 +15,48 @@ afterEach(() => {
 
 describe('release highlights', () => {
   it('remembers acknowledgement independently for each version', () => {
-    expect(hasSeenRelease('1.1.11')).toBe(false);
-    markReleaseSeen('1.1.11');
-    expect(hasSeenRelease('1.1.11')).toBe(true);
     expect(hasSeenRelease('1.1.12')).toBe(false);
+    markReleaseSeen('1.1.12');
+    expect(hasSeenRelease('1.1.12')).toBe(true);
+    expect(hasSeenRelease('1.1.13')).toBe(false);
   });
 
   it('shows readable highlights, a safe GitHub link, and dismiss controls', () => {
     const onClose = vi.fn();
-    render(<WhatsNewModal version="1.1.12" onClose={onClose} />);
+    render(<WhatsNewModal version="1.1.13" onClose={onClose} />);
     expect(screen.getByRole('dialog').getAttribute('aria-modal')).toBe('true');
-    expect(screen.getByRole('heading', { name: 'What’s New with MOTO v1.1.12?' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'What’s New with MOTO v1.1.13?' })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Explore MOTO on GitHub/ }).getAttribute('href')).toBe(MOTO_GITHUB_URL);
     fireEvent.click(screen.getByRole('button', { name: 'Got it' }));
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it('leads 1.1.12 with kept submitter feedback, then recovery, provider, and research fixes', () => {
-    render(<WhatsNewModal version="1.1.12" onClose={() => {}} />);
+  it('leads 1.1.13 with per-role temperature, then effort, benchmark, proof, launcher, and model updates', () => {
+    render(<WhatsNewModal version="1.1.13" onClose={() => {}} />);
     const headings = screen.getAllByRole('heading', { level: 3 });
     expect(headings.map((heading) => heading.textContent)).toEqual([
-      'Submitters keep their feedback',
-      'Prompts that are too long',
-      'Connections that hold up on long runs',
-      'Provider keys and sign-ins',
-      'OpenRouter free models',
-      'Autonomous Research',
+      'A temperature for every role',
+      'Direct solutions first',
+      'Auto reasoning effort',
+      'Proof competition benchmarks',
+      'Proof model competition fixes',
+      'Master proofs',
+      'Launcher and updates',
+      'Other fixes',
+      'Highlighted models',
     ]);
     const feature = headings[0].closest('section');
     expect(feature.className).toContain('whats-new-section--feature');
-    expect(within(feature).getByText('last five validator rejections').tagName).toBe('STRONG');
-    const providers = headings[3].closest('section');
-    expect(providers.className).not.toContain('whats-new-section--feature');
-    expect(within(providers).getByText('brotli').tagName).toBe('STRONG');
-    expect(document.getElementById('whats-new-summary').textContent).toMatch(/^A reliability release/);
+    expect(within(feature).getByText('Temperature').tagName).toBe('STRONG');
+    const effort = headings[2].closest('section');
+    expect(effort.className).not.toContain('whats-new-section--feature');
+    expect(within(effort).getByText('resends at the next lower effort').tagName).toBe('STRONG');
+    expect(within(headings[8].closest('section')).getByText('GPT 6.2 Sol').tagName).toBe('STRONG');
+    expect(document.getElementById('whats-new-summary').textContent).toMatch(/^Every role gets its own temperature/);
     expect(screen.queryByRole('figure')).toBeNull();
     expect(screen.queryByText(/\*\*/)).toBeNull();
     expect(screen.getByText("Stay tuned for SyntheticLib's imminent launch!")).toBeTruthy();
-    expect(releaseNotes['1.1.11']).toBeUndefined();
+    expect(releaseNotes['1.1.12']).toBeUndefined();
   });
 
   it('illustrates a master-proof feature section accessibly', () => {
@@ -117,7 +121,7 @@ describe('release highlights', () => {
     document.body.appendChild(trigger);
     trigger.focus();
     const onClose = vi.fn();
-    const { unmount } = render(<WhatsNewModal version="1.1.12" onClose={onClose} />);
+    const { unmount } = render(<WhatsNewModal version="1.1.13" onClose={onClose} />);
     const close = screen.getByRole('button', { name: "Close What's New" });
     expect(document.activeElement).toBe(close);
     fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
@@ -134,7 +138,7 @@ describe('release highlights', () => {
     const alreadyInert = document.createElement('div');
     alreadyInert.inert = true;
     document.body.append(background, alreadyInert);
-    const { unmount } = render(<WhatsNewModal version="1.1.12" onClose={() => {}} />);
+    const { unmount } = render(<WhatsNewModal version="1.1.13" onClose={() => {}} />);
     expect(background.inert).toBe(true);
     background.focus();
     expect(document.activeElement).toBe(screen.getByRole('button', { name: "Close What's New" }));
@@ -155,6 +159,7 @@ describe('release highlights', () => {
     render(<WhatsNewModal version="9.0.0" onClose={() => {}} />);
     expect(screen.queryByText('Manage more with fewer clicks')).toBeNull();
     expect(screen.queryByText('Submitters keep their feedback')).toBeNull();
+    expect(screen.queryByText('A temperature for every role')).toBeNull();
     expect(screen.getByText(/Visit the project on GitHub/)).toBeTruthy();
   });
 

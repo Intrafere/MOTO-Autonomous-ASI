@@ -21,8 +21,8 @@ Schema version: 2.
 | `events.context_overflow_persists_across_reload` | passed | uncovered | passed | passed |
 | `events.context_overflow_route_identity` | passed | uncovered | passed | passed |
 | `events.context_overflow_terminal_stop_once` | passed | uncovered | passed | passed |
-| `events.continuous_manual_overflow_terminal_after_drain` | passed | uncovered | uncovered | uncovered |
-| `events.frontend_events_include_scope_phase` | passed | uncovered | uncovered | uncovered |
+| `events.continuous_manual_overflow_terminal_after_drain` | passed | passed | uncovered | uncovered |
+| `events.frontend_events_include_scope_phase` | passed | blocked (Proof-run, proof-stage and pruning events carry workflow, run, generation, source and phase at the WebSocket boundary (test_proof_events_reach_the_websocket_with_owning_scope_and_phase), but assistant_proof_pack_stopped is broadcast with a workflow only, so the law does not hold for every event family it names.) | uncovered | uncovered |
 | `events.proof_context_overflow_nonfatal` | passed | uncovered | passed | passed |
 | `events.proof_verified_after_registration` | passed | uncovered | blocked (The production final loop combines unbounded model iteration, Lean execution, semantic review, persistence, and registration without a bounded route-level seam. Direct registration ordering is covered elsewhere; publishing a full lifecycle pass would require faking the transition owner rather than observing it.) | uncovered |
 | `feedback_projection.newest_five_whole` | passed | uncovered | uncovered | uncovered |
@@ -37,7 +37,7 @@ Schema version: 2.
 | `model_output.contract_failure_not_semantic` | passed | uncovered | uncovered | uncovered |
 | `model_output.normalizations_visible_and_guarded` | passed | uncovered | uncovered | uncovered |
 | `outputs.at_least_one_output_enabled` | passed | passed | uncovered | passed |
-| `outputs.papers_only_skips_proof_work` | passed | uncovered | uncovered | uncovered |
+| `outputs.papers_only_skips_proof_work` | passed | uncovered | passed | uncovered |
 | `outputs.proofs_only_no_paper_phase` | passed | uncovered | passed | uncovered |
 | `prompt.direct_sources_excluded_from_rag` | passed | uncovered | passed | uncovered |
 | `prompt.generated_appendices_stripped` | passed | uncovered | passed | uncovered |
@@ -51,15 +51,15 @@ Schema version: 2.
 | `proof_loop.continuous_explicit_ownership` | passed | passed | uncovered | uncovered |
 | `proof_novelty.group_atomic_same_run` | passed | uncovered | uncovered | uncovered |
 | `proof_pruning.artifacts_and_future_memory_preserved` | passed | uncovered | uncovered | uncovered |
-| `proof_pruning.commit_lifecycle_fenced` | passed | uncovered | blocked (The focused snapshot test proves target/revision rechecks, but not the lifecycle-generation fence included in the invariant.) | uncovered |
-| `proof_pruning.context_overflow_truthful` | passed | uncovered | blocked (Existing isolated tests observe nonfatal proof overflow and pruning triggers separately; no bounded seam observes an overflow arriving during a prune commit without synthesizing the transition owner.) | uncovered |
+| `proof_pruning.commit_lifecycle_fenced` | passed | uncovered | passed | uncovered |
+| `proof_pruning.context_overflow_truthful` | passed | uncovered | passed | uncovered |
 | `proof_pruning.no_prune_is_valid` | passed | uncovered | uncovered | uncovered |
-| `proof_pruning.occurrence_scope_isolated` | passed | uncovered | blocked (The focused snapshot test proves same-run review exclusion only, not the full occurrence and owning-run isolation contract.) | uncovered |
-| `proof_pruning.owning_run_context_excludes_pruned` | passed | uncovered | blocked (The linked focused test proves one cached-pack filter, not every owning-run direct-context and Assistant reuse surface claimed by the invariant.) | uncovered |
+| `proof_pruning.occurrence_scope_isolated` | passed | uncovered | passed | uncovered |
+| `proof_pruning.owning_run_context_excludes_pruned` | passed | uncovered | passed | uncovered |
 | `proof_pruning.review_non_blocking` | passed | uncovered | uncovered | uncovered |
-| `proof_pruning.semantic_distinct_review_preserves_unique_routes` | passed | uncovered | blocked (Focused unit tests cover durable retained-support protection and section arbitration, but no bounded real-coordinator adapter yet observes canonically distinct semantic routes through proposal, validation, commit, and a later support-prune attempt.) | uncovered |
-| `proof_pruning.validator_gates_automatic_mutation` | passed | uncovered | blocked (The focused contract test rejects Validator retargeting, but does not observe the complete proposal-to-validation-to-mutation gate.) | uncovered |
-| `proof_run.identity_generation_fenced` | passed | uncovered | uncovered | uncovered |
+| `proof_pruning.semantic_distinct_review_preserves_unique_routes` | passed | uncovered | passed | uncovered |
+| `proof_pruning.validator_gates_automatic_mutation` | passed | uncovered | passed | uncovered |
+| `proof_run.identity_generation_fenced` | passed | passed | uncovered | uncovered |
 | `proof_runtime.candidate_list_autonomous_restart_owned` | uncovered | uncovered | uncovered | uncovered |
 | `proof_runtime.candidate_list_manual_process_local` | uncovered | uncovered | uncovered | uncovered |
 | `proof_runtime.candidate_list_validator_gate` | uncovered | uncovered | uncovered | uncovered |
@@ -73,10 +73,10 @@ Schema version: 2.
 | `proof_scope.manual_not_in_autonomous_current` | passed | passed | passed | uncovered |
 | `provider.exact_role_and_cooldown_scope` | passed | uncovered | uncovered | uncovered |
 | `provider.pause_preserves_checkpoint` | passed | uncovered | passed | uncovered |
-| `provider.reset_wakes_without_corrupting_checkpoint` | passed | uncovered | uncovered | uncovered |
-| `provider.stop_resume_preserves_pause` | passed | uncovered | blocked (Existing coordinator coverage observes pause/reset resume, but no bounded test seam independently interleaves user Stop while the provider wait is active.) | uncovered |
+| `provider.reset_wakes_without_corrupting_checkpoint` | passed | uncovered | passed | uncovered |
+| `provider.stop_resume_preserves_pause` | passed | uncovered | passed | uncovered |
 | `runtime.child_tasks_count_as_active` | uncovered | passed | uncovered | uncovered |
-| `runtime.parent_action_fences_child_outputs` | uncovered | uncovered | blocked (The invariant catalog declares model-only support and no existing isolated production seam exposes stale child output acceptance after parent takeover.) | uncovered |
+| `runtime.parent_action_fences_child_outputs` | uncovered | uncovered | blocked (Focused tests fence a stale child reply after force-paper and LeanOJ Skip/Force, but no bounded real-coordinator adapter observes a stale lower-tier output arriving after a parent takeover across a whole run.) | uncovered |
 | `runtime.single_active_workflow` | passed | passed | uncovered | passed |
 | `runtime_root.single_owner_bound_paths` | passed | uncovered | uncovered | uncovered |
 | `sleep.unique_owner_released` | passed | uncovered | uncovered | uncovered |

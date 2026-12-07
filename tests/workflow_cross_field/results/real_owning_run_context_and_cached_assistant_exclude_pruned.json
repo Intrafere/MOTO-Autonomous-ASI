@@ -1,16 +1,20 @@
 {
   "adapter": "real_coordinator",
   "artifact_type": "result",
-  "asserted_invariants": [],
-  "blocked_dependencies": [
-    "direct proof injection",
-    "all Assistant cache reuse paths"
+  "asserted_invariants": [
+    "proof_pruning.owning_run_context_excludes_pruned"
   ],
-  "diagnostics": {
-    "reason": "The linked focused test proves one cached-pack filter, not every owning-run direct-context and Assistant reuse surface claimed by the invariant."
-  },
-  "evidence": [],
-  "faked_dependencies": [],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "direct_injection",
+    "model_context_enumeration",
+    "unified_search",
+    "assistant_pack_reuse"
+  ],
+  "faked_dependencies": [
+    "proposer and Validator model replies"
+  ],
   "fields": [
     "proof_pruning",
     "prompt_context",
@@ -20,19 +24,23 @@
   "invariants": [
     "proof_pruning.owning_run_context_excludes_pruned"
   ],
-  "observed_transition": null,
+  "observed_transition": "after a real automatic prune, direct proof injection, the model-context enumeration, unified search and a reused Assistant pack drop the occurrence for the owning run and keep it for a future run",
   "real_components": [
     "backend/autonomous/memory/proof_database.py",
-    "backend/shared/proof_search/assistant_cache.py"
+    "backend/autonomous/core/proof_pruning_coordinator.py",
+    "backend/shared/proof_search/indexer.py",
+    "backend/shared/proof_search/assistant_coordinator.py"
   ],
   "replay": [],
-  "result": "blocked",
-  "runner": null,
+  "result": "passed",
+  "runner": "pytest",
   "scenario_id": "real_owning_run_context_and_cached_assistant_exclude_pruned",
   "schema_version": 2,
   "seed": null,
   "source": "real_adapter",
-  "source_identity": "workflow-source-v1:4c73e0f6c69679e2df26dc6724be0c4d4748bd08d499c16e9e4f27787e80fba3",
-  "test_file": "tests/workflow_real_adapters/test_build_07_source_mappings.py",
-  "test_selectors": []
+  "source_identity": "workflow-source-v1:6e1ecd1137903f22bae542b8e4def29f413b721c8a78417fb9cec46b34782d43",
+  "test_file": "tests/workflow_real_adapters/test_proof_pruning_laws.py",
+  "test_selectors": [
+    "tests/workflow_real_adapters/test_proof_pruning_laws.py::test_pruned_occurrence_leaves_owning_run_context_and_stays_for_future_runs"
+  ]
 }

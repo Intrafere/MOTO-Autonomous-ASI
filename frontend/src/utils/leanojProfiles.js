@@ -5,6 +5,7 @@ import {
   DEFAULT_OPENROUTER_REASONING_EFFORT,
   normalizeOpenRouterReasoningEffort,
 } from './openRouterSelection';
+import { normalizeRoleTemperature } from './roleTemperature';
 
 export const LEANOJ_SETTINGS_STORAGE_KEY = 'leanoj_solver_settings';
 export const LEANOJ_PROFILES_STORAGE_KEY = 'leanoj_solver_profiles';
@@ -39,6 +40,7 @@ const DEFAULT_ROLE_CONFIG = {
   contextWindow: DEFAULT_CONTEXT_WINDOW,
   maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
   superchargeEnabled: false,
+  temperature: null,
 };
 
 const DEFAULT_SUBMITTER_CONFIG = {
@@ -159,6 +161,7 @@ function normalizeRoleConfig(config = {}) {
     openrouterProvider: config.openrouterProvider || null,
     openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(config.openrouterReasoningEffort, config.provider),
     lmStudioFallbackId: config.lmStudioFallbackId || null,
+    temperature: normalizeRoleTemperature(config.temperature),
   };
 }
 
@@ -235,6 +238,7 @@ const roleToApi = (config = {}, label = 'Role') => ({
   context_window: positiveRoleSetting(config.contextWindow, `${label} context window`),
   max_output_tokens: positiveRoleSetting(config.maxOutputTokens, `${label} max output tokens`),
   supercharge_enabled: Boolean(config.superchargeEnabled),
+  temperature: normalizeRoleTemperature(config.temperature),
 });
 
 export function settingsToLeanOJRequest(settings, prompt, leanTemplate, options = {}) {

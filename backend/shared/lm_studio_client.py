@@ -1,15 +1,9 @@
 """
 LM Studio HTTP API client for generating completions and embeddings.
 
-TEMPERATURE POLICY: All completions use temperature=0.0 (deterministic generation) by default.
-The system's evolving context provides sufficient diversity through:
-- Growing aggregator/compiler databases
-- Rejection feedback loops
-- Cyclic RAG chunk sizes (256→512→768→1024 for submitters)
-- Completion reviews and cleanup cycles
-
-Deterministic generation ensures reproducible results, consistent JSON formatting,
-and stable validation decisions across long research sessions.
+TEMPERATURE POLICY: A completion sends a temperature only when the role sets one
+(or a duplicate submitter or Supercharge candidate is spread from it). Otherwise the
+field is left out and LM Studio applies the model's own inference settings.
 """
 import httpx
 import asyncio
@@ -383,7 +377,7 @@ class LMStudioClient:
         self,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float = 0.0,  # Default to deterministic generation - evolving context provides diversity
+        temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
         skip_semaphore: bool = False,
@@ -437,7 +431,7 @@ class LMStudioClient:
         self,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float,
+        temperature: Optional[float],
         max_tokens: Optional[int],
         response_format: Optional[Dict[str, str]],
         tools: Optional[List[Dict[str, Any]]] = None,
@@ -452,8 +446,9 @@ class LMStudioClient:
         payload = {
             "model": model,
             "messages": messages,
-            "temperature": temperature,
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
         
         if max_tokens is None:
             raise ValueError("LM Studio calls require an explicit max_tokens value from user settings.")
@@ -962,7 +957,6 @@ class LMStudioClient:
             response = await self.generate_completion(
                 model=model_name,
                 messages=[{"role": "user", "content": test_prompt}],
-                temperature=0.0,  # Deterministic generation for model health checks
                 max_tokens=max_tokens
             )
             

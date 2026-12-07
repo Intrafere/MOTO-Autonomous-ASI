@@ -102,6 +102,12 @@ def _cli_start_args(prompt: str) -> argparse.Namespace:
     return argparse.Namespace(config=None, prompt=prompt, prompt_file=None, set=None)
 
 
+@pytest.mark.asserts_law(
+    "cli_control.start_template_only_after_committed_start",
+    "cli_control.start_template_credentials_stripped",
+    "cli_control.template_replays_into_valid_start",
+    checker=True,
+)
 @pytest.mark.asyncio
 async def test_real_start_template_replays_through_cli_into_the_next_real_start(monkeypatch, tmp_path):
     fake = _patch_real_aggregator_start(monkeypatch, tmp_path)
@@ -150,6 +156,7 @@ async def test_real_start_template_replays_through_cli_into_the_next_real_start(
         assert_observed_invariant(observation, invariant_id)
 
 
+@pytest.mark.asserts_law("cli_control.start_template_only_after_committed_start", checker=True)
 @pytest.mark.asyncio
 async def test_real_conflicting_start_saves_no_template(monkeypatch, tmp_path):
     _patch_real_aggregator_start(
@@ -170,6 +177,7 @@ async def test_real_conflicting_start_saves_no_template(monkeypatch, tmp_path):
     assert_observed_invariant(observation, invariant_id)
 
 
+@pytest.mark.asserts_law("cli_control.hosted_writes_no_artifacts", checker=True)
 @pytest.mark.asyncio
 async def test_real_hosted_start_writes_no_cli_artifacts(monkeypatch, tmp_path):
     _patch_real_aggregator_start(monkeypatch, tmp_path)
@@ -210,6 +218,7 @@ def _lifespan_call_lines() -> dict[str, int]:
     return lines
 
 
+@pytest.mark.asserts_law("cli_control.control_file_owner_lifecycle", checker=True)
 def test_control_file_published_when_ready_and_removed_only_by_owner(monkeypatch, tmp_path):
     monkeypatch.setattr(system_config, "data_dir", tmp_path)
     monkeypatch.setattr(system_config, "desktop_api_token", "launch-token")

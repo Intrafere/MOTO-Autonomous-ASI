@@ -1,0 +1,42 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "runtime_root.single_owner_bound_paths"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_runtime_root_lease_rejects_same_process_owner",
+    "test_bind_runtime_roots_rederives_complete_mutable_graph"
+  ],
+  "faked_dependencies": [
+    "temporary data roots"
+  ],
+  "fields": [
+    "runtime_root_ownership",
+    "runtime_exclusivity",
+    "workflow_filesystem_state"
+  ],
+  "invariants": [
+    "runtime_root.single_owner_bound_paths"
+  ],
+  "observed_transition": "a second lease on an owned root is refused until release, and binding a new root re-derives every mutable path under it",
+  "real_components": [
+    "backend/shared/runtime_root_lock.py",
+    "backend/shared/config.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_runtime_root_single_owner_and_rebind",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:e0855af847f25ae7cfb139f34040a8d33edc35aac1c2a4bdb92c39e85633c5cc",
+  "test_file": "tests/test_runtime_root_lock.py",
+  "test_selectors": [
+    "tests/test_runtime_root_lock.py::test_runtime_root_lease_rejects_same_process_owner",
+    "tests/test_runtime_root_isolation.py::test_bind_runtime_roots_rederives_complete_mutable_graph"
+  ]
+}

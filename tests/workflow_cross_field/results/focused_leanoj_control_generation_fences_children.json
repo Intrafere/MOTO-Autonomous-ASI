@@ -1,0 +1,41 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "leanoj.parent_control_generation_fences_children"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_skip_generation_fences_inflight_brainstorm_submitter",
+    "test_force_generation_fences_inflight_prune_review"
+  ],
+  "faked_dependencies": [
+    "model calls"
+  ],
+  "fields": [
+    "leanoj_parent_control",
+    "runtime_exclusivity",
+    "workflow_filesystem_state"
+  ],
+  "invariants": [
+    "leanoj.parent_control_generation_fences_children"
+  ],
+  "observed_transition": "a submitter reply after Skip is not enqueued, and a prune review that returns after Force applies no operation",
+  "real_components": [
+    "backend/leanoj/core/leanoj_coordinator.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_leanoj_control_generation_fences_children",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:f08c03c5ca1b73cdbe5a5ca4533c1492ba95e9dc856b929bd204a91b235b3054",
+  "test_file": "tests/integration/test_leanoj_coordinator.py",
+  "test_selectors": [
+    "tests/integration/test_leanoj_coordinator.py::LeanOJCoordinatorTests::test_skip_generation_fences_inflight_brainstorm_submitter",
+    "tests/integration/test_leanoj_coordinator.py::LeanOJCoordinatorTests::test_force_generation_fences_inflight_prune_review"
+  ]
+}

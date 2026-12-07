@@ -11,6 +11,8 @@ from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock
 
+import pytest
+
 # The coordinator imports the agents in dependency order.
 import backend.autonomous.core.autonomous_coordinator  # noqa: F401
 from backend.autonomous.agents import output_contract
@@ -300,6 +302,7 @@ class ProofFramingGateTests(_ContractTestCase):
         self.assertFalse(coordinator._proof_framing_unresolved)
         self.assertEqual(self.metadata.framing_states[-1]["reasoning"], "Empirical.")
 
+    @pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
     async def test_unresolved_gate_defaults_framing_on_and_is_visible(self):
         self.script("not json", "still not json")
         coordinator = self._coordinator()
@@ -397,6 +400,7 @@ class CompletionReviewerTests(_ContractTestCase):
         )
         return reviewer
 
+    @pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
     async def test_unusable_self_validation_continues_without_feedback(self):
         self.script("not json", '{"validated": "yes"}')
         result, validated = await self._reviewer().review_completion(
@@ -433,6 +437,7 @@ class CompletionReviewerTests(_ContractTestCase):
 
 
 class ValidatorContractTests(_ContractTestCase):
+    @pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
     async def test_topic_validator_contract_failure_is_not_a_rejection(self):
         self.script({"reasoning": "missing decision"}, "not json")
         validator = TopicValidatorAgent("gemma", context_window=32000, max_output_tokens=1000)

@@ -112,7 +112,5 @@ def test_plan2_real_adapter_gaps_are_explicitly_model_only_or_future_work():
 
     assert model_only_or_future
     assert {
-        "runtime.parent_action_fences_child_outputs",
-        "proof_runtime.no_smt_when_disabled",
-        "prompt.proof_source_context_required",
+        "events.frontend_events_include_scope_phase",
     }.issubset(model_only_or_future)

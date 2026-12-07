@@ -170,7 +170,6 @@ class ProofCandidateListValidator:
             model=self.model_id,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=self.max_output_tokens,
-            temperature=0.0,
         )
         content = self._extract_content(response)
         try:
@@ -208,7 +207,6 @@ class ProofCandidateListValidator:
                 model=self.model_id,
                 messages=messages,
                 max_tokens=self.max_output_tokens,
-                temperature=0.0,
             )
             retry_content = self._extract_content(retry_response)
             try:

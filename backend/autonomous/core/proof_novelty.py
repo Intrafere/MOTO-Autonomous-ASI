@@ -290,7 +290,6 @@ async def _retry_novelty_payload(
         model=validator_model,
         messages=retry_messages,
         max_tokens=validator_max_tokens,
-        temperature=0.0,
     )
     retry_content = _extract_novelty_content(retry_response, "retry")
     return await _parse_and_report_novelty(
@@ -403,7 +402,6 @@ async def assess_proof_novelty_details(
         model=validator_model,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=validator_max_tokens,
-        temperature=0.0,
     )
 
     content = ""

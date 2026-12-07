@@ -53,6 +53,7 @@ const ROLE = (modelId, overrides = {}) => ({
   lm_studio_fallback_id: null,
   context_window: 131072,
   max_output_tokens: 25000,
+  temperature: null,
   ...overrides,
 });
 

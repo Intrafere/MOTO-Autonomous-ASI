@@ -101,6 +101,7 @@ async def test_prelaunch_connectivity_status_does_not_read_credentials() -> None
     get_status.assert_not_called()
 
 
+@pytest.mark.asserts_law("assistant.disable_clears_live_pack")
 @pytest.mark.asyncio
 async def test_disabling_session_history_clears_live_and_durable_assistant_state() -> None:
     old_enabled = system_config.agent_conversation_memory_enabled

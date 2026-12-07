@@ -1,0 +1,43 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "assistant.no_validator_injection",
+    "prompt.validator_excludes_assistant_memory"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_validator_and_critique_calls_do_not_schedule_or_receive_memory",
+    "test_prewarm_keeps_validator_excluded"
+  ],
+  "faked_dependencies": [
+    "Assistant coordinator"
+  ],
+  "fields": [
+    "assistant_memory",
+    "prompt_context",
+    "proof_scope_isolation"
+  ],
+  "invariants": [
+    "assistant.no_validator_injection",
+    "prompt.validator_excludes_assistant_memory"
+  ],
+  "observed_transition": "validator and critique calls keep their messages unchanged and schedule no Assistant retrieval, including through prewarm",
+  "real_components": [
+    "backend/shared/api_client_manager.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_validators_never_receive_assistant_memory",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:b1cd0d79298190727b3dacbe304871261bf9afecbce5ca45c27c8fc9413c654c",
+  "test_file": "tests/unit/test_assistant_memory_injection.py",
+  "test_selectors": [
+    "tests/unit/test_assistant_memory_injection.py::AssistantMemoryInjectionTests::test_validator_and_critique_calls_do_not_schedule_or_receive_memory",
+    "tests/unit/test_assistant_memory_injection.py::AssistantMemoryInjectionTests::test_prewarm_keeps_validator_excluded"
+  ]
+}

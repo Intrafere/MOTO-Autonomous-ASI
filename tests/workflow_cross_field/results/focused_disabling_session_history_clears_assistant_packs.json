@@ -1,0 +1,39 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "assistant.disable_clears_live_pack"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_disabling_session_history_clears_live_and_durable_assistant_state"
+  ],
+  "faked_dependencies": [
+    "Assistant coordinator stop and cooldown clearing"
+  ],
+  "fields": [
+    "assistant_memory",
+    "prompt_context",
+    "proof_scope_isolation"
+  ],
+  "invariants": [
+    "assistant.disable_clears_live_pack"
+  ],
+  "observed_transition": "turning Session History Memory off asks the Assistant coordinator to stop with packs cleared and clears durable cooldown state",
+  "real_components": [
+    "backend/api/routes/connectivity.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_disabling_session_history_clears_assistant_packs",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:ad73ddd85795d8e772700afc6e511794725dcf5dfc25fa4d22a234d3553427c8",
+  "test_file": "tests/unit/test_connectivity_status.py",
+  "test_selectors": [
+    "tests/unit/test_connectivity_status.py::test_disabling_session_history_clears_live_and_durable_assistant_state"
+  ]
+}

@@ -827,7 +827,7 @@ class XAIGrokClient:
         *,
         model: str,
         messages: List[Dict[str, Any]],
-        temperature: float = 0.0,
+        temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
         reasoning_effort: Optional[str] = None,
@@ -846,8 +846,9 @@ class XAIGrokClient:
         payload: Dict[str, Any] = {
             "model": selected_model,
             "messages": messages,
-            "temperature": temperature,
         }
+        if temperature is not None:
+            payload["temperature"] = temperature
         if max_tokens:
             payload["max_tokens"] = int(max_tokens)
         json_format = self._response_format(response_format)

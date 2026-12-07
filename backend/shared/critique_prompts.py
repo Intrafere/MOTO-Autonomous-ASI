@@ -229,7 +229,6 @@ async def generate_validated_paper_critique(
         model=model,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=max_output_tokens,
-        temperature=0.0,
     )
     content = response_text(response)
     report_task_id = task_id
@@ -253,7 +252,6 @@ async def generate_validated_paper_critique(
                 ),
             ),
             max_tokens=max_output_tokens,
-            temperature=0.0,
         )
         repairs = []
         try:

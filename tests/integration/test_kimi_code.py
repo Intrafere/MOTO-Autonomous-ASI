@@ -92,7 +92,11 @@ class KimiClientHarness(IsolatedAsyncioTestCase):
 class KimiRequestShapingTests(KimiClientHarness):
     def test_reasoning_effort_maps_to_kimi_values(self) -> None:
         normalize = self.profile.normalize_reasoning_effort
-        self.assertIsNone(normalize("auto", model="k3"))
+        # auto is the highest effort Kimi offers, never the model's own default.
+        self.assertEqual(normalize("auto", model="k3"), "max")
+        self.assertEqual(normalize("auto", model="kimi-for-coding"), "max")
+        self.assertIsNone(normalize("auto", model="kimi-for-coding-highspeed"))
+        self.assertIsNone(normalize("", model="k3"))
         self.assertEqual(normalize("max", model="k3"), "max")
         self.assertEqual(normalize("xhigh", model="k3"), "max")
         self.assertEqual(normalize("medium", model="k3"), "high")

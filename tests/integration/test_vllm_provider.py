@@ -387,7 +387,7 @@ class VllmCompletionTests(VllmHarness):
         body = json.loads(chat[0].content)
         self.assertEqual(body["model"], CHAT_MODEL)
         self.assertEqual(body["max_tokens"], 4096)
-        self.assertEqual(body["temperature"], 0.0)
+        self.assertNotIn("temperature", body)
         self.assertTrue(body["stream"])
         self.assertEqual(body["stream_options"], {"include_usage": True})
         self.assertNotIn("reasoning", body)

@@ -6,6 +6,8 @@ from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from backend.api.routes import aggregator as aggregator_route
 from backend.api.routes import compiler as compiler_route
 from backend.api.routes import proofs as proofs_route
@@ -193,6 +195,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self._candidate_list_validator_patch.start()
         self.addAsyncCleanup(self._candidate_list_validator_patch.stop)
 
+    @pytest.mark.asserts_law("proof_novelty.group_atomic_same_run")
     async def test_group_novelty_injection_is_atomic_and_not_standalone(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             database = ProofDatabase()
@@ -266,6 +269,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(member["novelty_group_anchor_proof_ids"], ["proof_anchor"])
         self.assertEqual(resolved["proof_id"], "proof_anchor")
 
+    @pytest.mark.asserts_law("proof_novelty.group_atomic_same_run")
     async def test_incomplete_group_injection_returns_no_marker_block(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
             database = ProofDatabase()
@@ -388,6 +392,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
             "high_param_openrouter_reasoning_effort": getattr(proofs_route.compiler_coordinator, "high_param_openrouter_reasoning_effort", None),
             "high_param_lm_studio_fallback": getattr(proofs_route.compiler_coordinator, "high_param_lm_studio_fallback", None),
             "high_param_supercharge_enabled": getattr(proofs_route.compiler_coordinator, "high_param_supercharge_enabled", None),
+            "high_param_temperature": getattr(proofs_route.compiler_coordinator, "high_param_temperature", None),
             "validator_provider": getattr(proofs_route.compiler_coordinator, "validator_provider", None),
             "validator_openrouter_provider": getattr(proofs_route.compiler_coordinator, "validator_openrouter_provider", None),
             "validator_openrouter_reasoning_effort": getattr(proofs_route.compiler_coordinator, "validator_openrouter_reasoning_effort", None),
@@ -395,6 +400,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
             "validator_context_window": getattr(proofs_route.compiler_coordinator, "validator_context_window", None),
             "validator_max_tokens": getattr(proofs_route.compiler_coordinator, "validator_max_tokens", None),
             "validator_supercharge_enabled": getattr(proofs_route.compiler_coordinator, "validator_supercharge_enabled", None),
+            "validator_temperature": getattr(proofs_route.compiler_coordinator, "validator_temperature", None),
             "compiler_high_param_context_window": system_config.compiler_high_param_context_window,
             "compiler_high_param_max_output_tokens": system_config.compiler_high_param_max_output_tokens,
         }
@@ -406,6 +412,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
             proofs_route.compiler_coordinator.high_param_openrouter_reasoning_effort = "xhigh"
             proofs_route.compiler_coordinator.high_param_lm_studio_fallback = "rigor-fallback"
             proofs_route.compiler_coordinator.high_param_supercharge_enabled = True
+            proofs_route.compiler_coordinator.high_param_temperature = 0.6
             proofs_route.compiler_coordinator.validator_provider = "openrouter"
             proofs_route.compiler_coordinator.validator_openrouter_provider = "ValidatorHost"
             proofs_route.compiler_coordinator.validator_openrouter_reasoning_effort = "high"
@@ -413,6 +420,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
             proofs_route.compiler_coordinator.validator_context_window = 4096
             proofs_route.compiler_coordinator.validator_max_tokens = 512
             proofs_route.compiler_coordinator.validator_supercharge_enabled = False
+            proofs_route.compiler_coordinator.validator_temperature = None
             system_config.compiler_high_param_context_window = 8192
             system_config.compiler_high_param_max_output_tokens = 1024
 
@@ -437,7 +445,9 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.paper.context_window, 8192)
         self.assertEqual(snapshot.paper.max_output_tokens, 1024)
         self.assertTrue(snapshot.paper.supercharge_enabled)
+        self.assertEqual(snapshot.paper.temperature, 0.6)
         self.assertEqual(snapshot.validator.model_id, "validator-model")
+        self.assertIsNone(snapshot.validator.temperature)
 
     async def test_cross_source_exact_match_runs_novelty_and_stores_current_occurrence(self):
         existing_record = ProofRecord(
@@ -975,7 +985,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Retry recovered", reasoning)
         self.assertEqual(len(fake_api_client_manager.calls), 2)
         self.assertEqual(fake_api_client_manager.calls[1]["task_id"], "proof_novelty_test_retry")
-        self.assertEqual(fake_api_client_manager.calls[1]["temperature"], 0.0)
+        self.assertNotIn("temperature", fake_api_client_manager.calls[1])
         self.assertEqual(fake_api_client_manager.calls[1]["role_id"], "autonomous_proof_novelty")
         self.assertIn("previous proof-novelty response", fake_api_client_manager.calls[1]["messages"][-1]["content"])
 
@@ -1037,6 +1047,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("valid tier", reasoning)
         self.assertEqual(len(fake_api_client_manager.calls), 2)
 
+    @pytest.mark.asserts_law("proof_novelty.group_atomic_same_run")
     async def test_proof_novelty_group_scope_requires_supplied_verified_ids(self):
         class FakeApiClientManager:
             async def generate_completion(self, **kwargs):
@@ -1775,6 +1786,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
                     writer_context_size=4000,
                     writer_max_output_tokens=1000,
                     writer_supercharge_enabled=False,
+                    writer_temperature=None,
                     high_param_provider="lm_studio",
                     high_param_model="rigor-model",
                     high_param_openrouter_provider=None,
@@ -1783,6 +1795,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
                     high_param_context_size=5000,
                     high_param_max_output_tokens=1200,
                     high_param_supercharge_enabled=False,
+                    high_param_temperature=None,
                     validator_provider="lm_studio",
                     validator_model="validator-model",
                     validator_openrouter_provider=None,
@@ -1791,6 +1804,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
                     validator_context_size=4000,
                     validator_max_output_tokens=1000,
                     validator_supercharge_enabled=False,
+                    validator_temperature=None,
                     assistant_provider="lm_studio",
                     assistant_model=None,
                     assistant_openrouter_provider=None,
@@ -1799,6 +1813,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
                     assistant_context_size=4000,
                     assistant_max_output_tokens=1000,
                     assistant_supercharge_enabled=False,
+                    assistant_temperature=None,
                 )
             )
         finally:
@@ -2641,6 +2656,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Accepted brainstorm content sentinel.", submissions[0]["content"])
         self.assertNotIn("brainstorm_appended_duplicate", submissions[0]["content"])
 
+    @pytest.mark.asserts_law("prompt.proof_source_context_required")
     async def test_full_source_context_overflow_is_retryable_stage_error(self):
         old_lean4_enabled = system_config.lean4_enabled
         system_config.lean4_enabled = True
@@ -2697,6 +2713,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("proof_context_overflow", events)
         self.assertNotIn("proof_attempts_exhausted", events)
 
+    @pytest.mark.asserts_law("proof_runtime.truncation_is_attempt_failure")
     async def test_codex_max_output_incomplete_counts_as_failed_attempt(self):
         old_lean4_enabled = system_config.lean4_enabled
         system_config.lean4_enabled = True

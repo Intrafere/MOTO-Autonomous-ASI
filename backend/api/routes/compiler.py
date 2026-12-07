@@ -237,6 +237,7 @@ async def _run_saved_compiler_paper_proof_check(
             context_window=_positive_int_setting(submitter_context, "submitter proof context window"),
             max_output_tokens=_positive_int_setting(submitter_max_tokens, "submitter proof max output tokens"),
             supercharge_enabled=bool(proof_config.get("submitter_supercharge_enabled", False)),
+            temperature=proof_config.get("submitter_temperature"),
         )
         validator_config = ModelConfig(
             provider=str(proof_config.get("validator_provider") or "lm_studio"),
@@ -247,6 +248,7 @@ async def _run_saved_compiler_paper_proof_check(
             context_window=_positive_int_setting(validator_context, "validator proof context window"),
             max_output_tokens=_positive_int_setting(validator_max_tokens, "validator proof max output tokens"),
             supercharge_enabled=bool(proof_config.get("validator_supercharge_enabled", False)),
+            temperature=proof_config.get("validator_temperature"),
         )
         _configure_proof_stage_roles(
             role_suffix,
@@ -353,6 +355,7 @@ async def _run_compiler_aggregator_proof_check(
             context_window=request.high_param_context_size,
             max_output_tokens=request.high_param_max_output_tokens,
             supercharge_enabled=request.high_param_supercharge_enabled,
+            temperature=request.high_param_temperature,
         )
         validator_config = ModelConfig(
             provider=request.validator_provider,
@@ -363,6 +366,7 @@ async def _run_compiler_aggregator_proof_check(
             context_window=request.validator_context_size,
             max_output_tokens=request.validator_max_output_tokens,
             supercharge_enabled=request.validator_supercharge_enabled,
+            temperature=request.validator_temperature,
         )
         _configure_proof_stage_roles(
             role_suffix,
@@ -399,6 +403,11 @@ async def _run_compiler_aggregator_proof_check(
                     request.assistant_supercharge_enabled
                     if request.assistant_model
                     else request.validator_supercharge_enabled
+                ),
+                temperature=(
+                    request.assistant_temperature
+                    if request.assistant_model
+                    else request.validator_temperature
                 ),
             ),
         )
@@ -655,6 +664,11 @@ async def start_compiler(request: CompilerStartRequest):
                         if request.assistant_model
                         else request.validator_supercharge_enabled
                     ),
+                    temperature=(
+                        request.assistant_temperature
+                        if request.assistant_model
+                        else request.validator_temperature
+                    ),
                 ),
             )
 
@@ -714,7 +728,6 @@ async def start_compiler(request: CompilerStartRequest):
                                 role_id=reviewer_role_id,
                                 model=primary.model_id,
                                 messages=messages,
-                                temperature=0.0,
                                 max_tokens=primary.max_output_tokens,
                             )
 
@@ -769,9 +782,13 @@ async def start_compiler(request: CompilerStartRequest):
                 critique_submitter_openrouter_reasoning_effort=request.high_param_openrouter_reasoning_effort,
                 critique_submitter_lm_studio_fallback=request.high_param_lm_studio_fallback,
                 validator_supercharge_enabled=request.validator_supercharge_enabled,
+                validator_temperature=request.validator_temperature,
                 writer_supercharge_enabled=request.writer_supercharge_enabled,
+                writer_temperature=request.writer_temperature,
                 high_param_supercharge_enabled=request.high_param_supercharge_enabled,
+                high_param_temperature=request.high_param_temperature,
                 critique_submitter_supercharge_enabled=request.high_param_supercharge_enabled,
+                critique_submitter_temperature=request.high_param_temperature,
                 allow_mathematical_proofs=effective_allow_mathematical_proofs
             )
 
@@ -1108,6 +1125,7 @@ async def _save_paper_unlocked():
                 "submitter_context": system_config.compiler_high_param_context_window,
                 "submitter_max_tokens": system_config.compiler_high_param_max_output_tokens,
                 "submitter_supercharge_enabled": getattr(compiler_coordinator, "high_param_supercharge_enabled", False),
+                "submitter_temperature": getattr(compiler_coordinator, "high_param_temperature", None),
                 "validator_model": compiler_coordinator.validator_model,
                 "validator_provider": compiler_coordinator.validator_provider,
                 "validator_openrouter_provider": compiler_coordinator.validator_openrouter_provider,
@@ -1116,6 +1134,7 @@ async def _save_paper_unlocked():
                 "validator_context": compiler_coordinator.validator_context_window,
                 "validator_max_tokens": compiler_coordinator.validator_max_tokens,
                 "validator_supercharge_enabled": getattr(compiler_coordinator, "validator_supercharge_enabled", False),
+                "validator_temperature": getattr(compiler_coordinator, "validator_temperature", None),
             }
             try:
                 reservation_token = await ProofVerificationStage.reserve_source(
@@ -1354,6 +1373,7 @@ async def request_compiler_critique(critique_request: CritiqueRequest = None):
         validator_openrouter_provider = critique_request.validator_openrouter_provider
         validator_openrouter_reasoning_effort = critique_request.validator_openrouter_reasoning_effort
         validator_supercharge_enabled = bool(critique_request.validator_supercharge_enabled)
+        validator_temperature = critique_request.validator_temperature
         
         # If validator config not provided in request, fall back to coordinator config
         if not validator_model:
@@ -1364,6 +1384,7 @@ async def request_compiler_critique(critique_request: CritiqueRequest = None):
             validator_openrouter_provider = getattr(compiler_coordinator, 'validator_openrouter_provider', None)
             validator_openrouter_reasoning_effort = getattr(compiler_coordinator, 'validator_openrouter_reasoning_effort', 'auto')
             validator_supercharge_enabled = bool(getattr(compiler_coordinator, 'validator_supercharge_enabled', False))
+            validator_temperature = getattr(compiler_coordinator, 'validator_temperature', None)
         
         if not validator_model:
             raise HTTPException(
@@ -1432,7 +1453,8 @@ async def request_compiler_critique(critique_request: CritiqueRequest = None):
                 lm_studio_fallback_id=None,  # No fallback for direct critique calls
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
-                supercharge_enabled=validator_supercharge_enabled
+                supercharge_enabled=validator_supercharge_enabled,
+                temperature=validator_temperature
             )
         )
         

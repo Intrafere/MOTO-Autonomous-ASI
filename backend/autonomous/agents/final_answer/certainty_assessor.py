@@ -338,7 +338,6 @@ class CertaintyAssessor:
                 model=self.submitter_model,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self.max_output_tokens,
-                temperature=0.0
             )
             
             if self.task_tracking_callback:
@@ -584,7 +583,6 @@ USER'S RESEARCH QUESTION:
                         model=self.submitter_model,
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=self.max_output_tokens,
-                        temperature=0.0,
                         _moto_context_shed_pending=len(retained_rejections) > 1,
                     )
                     break
@@ -673,7 +671,6 @@ USER'S RESEARCH QUESTION:
                 model=self.validator_model,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=self.validator_max_output_tokens,
-                temperature=0.0
             )
             
             if self.task_tracking_callback:

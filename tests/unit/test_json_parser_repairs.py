@@ -26,6 +26,7 @@ def _gemma_payload(stray_line: str = GEMMA_LINE) -> str:
     )
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 def test_exact_gemma_stray_line_is_dropped_and_reported():
     repairs: list = []
     result = parse_json(_gemma_payload(), repairs=repairs)
@@ -97,6 +98,7 @@ def test_stray_needs_whitespace_before_the_next_key():
         parse_json('{\n  "a": "x",\n  s"b": "y"\n}')
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 @pytest.mark.parametrize(
     "text",
     [
@@ -150,6 +152,7 @@ def test_repair_count_is_capped():
     assert len(repairs) == 5
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 @pytest.mark.parametrize(
     "text",
     [

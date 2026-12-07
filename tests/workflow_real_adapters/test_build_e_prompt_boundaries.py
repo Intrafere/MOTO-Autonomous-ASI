@@ -35,6 +35,10 @@ def _completion(content: str) -> dict:
     return {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
 
 
+@pytest.mark.asserts_law(
+    "prompt.generated_appendices_stripped",
+    "proof_scope.generated_appendices_stripped_from_prompts",
+)
 @pytest.mark.asyncio
 async def test_real_proof_formalization_message_keeps_source_boundaries_and_verified_library(
     monkeypatch,
@@ -120,6 +124,10 @@ async def test_real_proof_formalization_message_keeps_source_boundaries_and_veri
     assert verified_library in model_visible
 
 
+@pytest.mark.asserts_law(
+    "prompt.generated_appendices_stripped",
+    "proof_scope.generated_appendices_stripped_from_prompts",
+)
 @pytest.mark.asyncio
 async def test_real_compiler_rigor_message_strips_theorem_appendix_and_keeps_proof_summary(
     monkeypatch,
@@ -195,6 +203,7 @@ async def test_real_compiler_rigor_message_strips_theorem_appendix_and_keeps_pro
     assert verified_summary in model_visible
 
 
+@pytest.mark.asserts_law("prompt.mandatory_source_overflow_fails_visible")
 @pytest.mark.asyncio
 async def test_real_compiler_rigor_mandatory_full_source_overflow_is_visible_and_pre_llm(
     monkeypatch,

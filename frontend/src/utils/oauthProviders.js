@@ -25,14 +25,14 @@ export const XAI_GROK_REASONING_EFFORT_OPTIONS = [
   { value: 'none', label: 'none / disabled' },
 ];
 export const KIMI_CODE_REASONING_EFFORT_OPTIONS = [
-  { value: 'auto', label: 'Auto (model default)' },
+  { value: 'auto', label: 'Auto (max)' },
   { value: 'max', label: 'max' },
   { value: 'high', label: 'high' },
   { value: 'low', label: 'low' },
   { value: 'none', label: 'none / thinking off' },
 ];
 export const CLAUDE_REASONING_EFFORT_OPTIONS = [
-  { value: 'auto', label: 'Auto (model default)' },
+  { value: 'auto', label: 'Auto (max supported)' },
   { value: 'max', label: 'max' },
   { value: 'xhigh', label: 'xhigh' },
   { value: 'high', label: 'high' },
@@ -44,6 +44,10 @@ const CLAUDE_REASONING = {
   options: CLAUDE_REASONING_EFFORT_OPTIONS,
   aliases: { maximum: 'max', highest: 'max', minimal: 'low', none: 'low' },
 };
+
+// Claude runs with thinking on in MOTO, and thinking only allows the default temperature.
+const CLAUDE_TEMPERATURE_REASON = 'MOTO runs Claude with thinking on, and Claude only allows its default temperature with thinking.';
+const CLAUDE_MODEL_PATTERN = /anthropic|claude/i;
 
 export const CLOUD_ACCESS_PROVIDERS = [
   {
@@ -59,6 +63,10 @@ export const CLOUD_ACCESS_PROVIDERS = [
     modelErrorLabel: 'OpenAI Codex OAuth',
     noModelsMessage: 'OpenAI Codex OAuth is connected, but no Codex models were returned. Reconnect OAuth or check account access.',
     reasoning: { control: 'codex' },
+    temperature: {
+      supported: false,
+      reason: 'The Codex backend rejects a temperature setting, so Codex always uses its own default.',
+    },
     autoSettings: 'codex',
   },
   {
@@ -80,6 +88,7 @@ export const CLOUD_ACCESS_PROVIDERS = [
       aliases: { xhigh: 'high', max: 'high', maximum: 'high', highest: 'high', minimal: 'low' },
       hint: 'Auto sends high reasoning effort; disabled omits the xAI reasoning setting.',
     },
+    temperature: { supported: true },
     autoSettings: 'xai',
   },
   {
@@ -101,6 +110,7 @@ export const CLOUD_ACCESS_PROVIDERS = [
       aliases: { max: 'xhigh', maximum: 'xhigh', highest: 'xhigh' },
       hint: 'Sakana Fugu supports high and xhigh reasoning effort only; auto maps to xhigh.',
     },
+    temperature: { supported: true },
     autoSettings: 'generic',
     apiKey: {
       inputId: 'sakana-fugu-api-key',
@@ -128,8 +138,12 @@ export const CLOUD_ACCESS_PROVIDERS = [
       ariaLabel: 'Kimi Code Reasoning Effort',
       options: KIMI_CODE_REASONING_EFFORT_OPTIONS,
       aliases: { xhigh: 'max', maximum: 'max', highest: 'max', medium: 'high', minimal: 'low' },
-      hint: 'Auto uses the model default (high for K3, max for Kimi for Coding); none turns thinking off.',
+      hint: 'Auto uses max, the highest effort Kimi Code offers; none turns thinking off.',
       noEffortModels: ['kimi-for-coding-highspeed'],
+    },
+    temperature: {
+      supported: false,
+      reason: 'Kimi fixes the temperature for each model and rejects other values.',
     },
     autoSettings: 'generic',
     apiKey: {
@@ -160,8 +174,9 @@ export const CLOUD_ACCESS_PROVIDERS = [
     reasoning: {
       ...CLAUDE_REASONING,
       ariaLabel: 'Claude Reasoning Effort',
-      hint: 'Auto uses the model\'s own default effort. A level a model does not offer falls to the next lower one.',
+      hint: 'Auto uses the highest effort the model supports. A level a model does not offer falls to the next lower one.',
     },
+    temperature: { supported: false, reason: CLAUDE_TEMPERATURE_REASON },
     autoSettings: 'generic',
     apiKey: {
       inputId: 'claude-api-key',
@@ -190,7 +205,12 @@ export const CLOUD_ACCESS_PROVIDERS = [
     reasoning: {
       ...CLAUDE_REASONING,
       ariaLabel: 'Amazon Bedrock Reasoning Effort',
-      hint: 'Applies to Claude models; Auto uses the model\'s own default effort. Other Bedrock models ignore this setting.',
+      hint: 'Applies to Claude models; Auto uses the highest effort the model supports. Other Bedrock models ignore this setting.',
+    },
+    temperature: {
+      supported: true,
+      unsupportedModelPattern: CLAUDE_MODEL_PATTERN,
+      reason: CLAUDE_TEMPERATURE_REASON,
     },
     autoSettings: 'generic',
     apiKey: {
@@ -218,6 +238,7 @@ export const CLOUD_ACCESS_PROVIDERS = [
     unavailableTitle: 'Add your vLLM server in Inference Connectivity first',
     modelErrorLabel: 'vLLM',
     noModelsMessage: 'vLLM is set up, but its servers list no chat models. Start a vLLM server with a chat model, then refresh.',
+    temperature: { supported: true },
     autoSettings: 'local_server',
   },
 ];

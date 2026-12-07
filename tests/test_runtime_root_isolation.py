@@ -14,6 +14,7 @@ def restore_runtime_roots():
     bind_runtime_roots(original_data, original_logs)
 
 
+@pytest.mark.asserts_law("runtime_root.single_owner_bound_paths")
 def test_bind_runtime_roots_rederives_complete_mutable_graph(
     tmp_path, monkeypatch, restore_runtime_roots,
 ):

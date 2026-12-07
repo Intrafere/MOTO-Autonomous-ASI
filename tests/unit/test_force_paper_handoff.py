@@ -11,6 +11,7 @@ from backend.autonomous.core.autonomous_coordinator import AutonomousCoordinator
 module = import_module("backend.autonomous.core.autonomous_coordinator")
 
 
+@pytest.mark.asserts_law("runtime.parent_action_fences_child_outputs")
 @pytest.mark.asyncio
 async def test_force_claims_ownership_before_stop_and_proofs_wait_for_drain():
     coordinator = AutonomousCoordinator()
@@ -77,6 +78,7 @@ async def test_force_waits_for_child_start_before_stopping():
         )
 
 
+@pytest.mark.asserts_law("runtime.parent_action_fences_child_outputs")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("force_during_init", [False, True])
 async def test_real_monitor_honors_force_without_restarting_child(monkeypatch, tmp_path, force_during_init):

@@ -554,6 +554,8 @@ export const compilerAPI = {
       body.validator_provider = validatorConfig.validator_provider;
       body.validator_openrouter_provider = validatorConfig.validator_openrouter_provider;
       body.validator_openrouter_reasoning_effort = validatorConfig.validator_openrouter_reasoning_effort || 'auto';
+      body.validator_supercharge_enabled = Boolean(validatorConfig.validator_supercharge_enabled);
+      body.validator_temperature = validatorConfig.validator_temperature ?? null;
     }
 
     const response = await fetch(`${API_BASE}/compiler/critique-paper`, {
@@ -1264,6 +1266,8 @@ export const autonomousAPI = {
       body.validator_provider = validatorConfig.validator_provider;
       body.validator_openrouter_provider = validatorConfig.validator_openrouter_provider;
       body.validator_openrouter_reasoning_effort = validatorConfig.validator_openrouter_reasoning_effort || 'auto';
+      body.validator_supercharge_enabled = Boolean(validatorConfig.validator_supercharge_enabled);
+      body.validator_temperature = validatorConfig.validator_temperature ?? null;
     }
     
     const response = await fetch(`${API_BASE}/auto-research/paper/${paperId}/critique`, {
@@ -1308,6 +1312,8 @@ export const autonomousAPI = {
       body.validator_provider = validatorConfig.validator_provider;
       body.validator_openrouter_provider = validatorConfig.validator_openrouter_provider;
       body.validator_openrouter_reasoning_effort = validatorConfig.validator_openrouter_reasoning_effort || 'auto';
+      body.validator_supercharge_enabled = Boolean(validatorConfig.validator_supercharge_enabled);
+      body.validator_temperature = validatorConfig.validator_temperature ?? null;
     }
 
     const response = await fetch(
@@ -1351,6 +1357,8 @@ export const autonomousAPI = {
       body.validator_provider = validatorConfig.validator_provider;
       body.validator_openrouter_provider = validatorConfig.validator_openrouter_provider;
       body.validator_openrouter_reasoning_effort = validatorConfig.validator_openrouter_reasoning_effort || 'auto';
+      body.validator_supercharge_enabled = Boolean(validatorConfig.validator_supercharge_enabled);
+      body.validator_temperature = validatorConfig.validator_temperature ?? null;
     }
     
     const response = await fetch(`${API_BASE}/auto-research/final-answer-library/${answerId}/critique`, {

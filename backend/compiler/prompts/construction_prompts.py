@@ -112,7 +112,7 @@ SOURCE USAGE PRINCIPLE:
 - Do NOT ignore clearly crucial source material for the scope you are writing
 
 DIRECT-ANSWER-FIRST PRINCIPLE:
-- Prefer writing sections that directly solve, partially solve, refute, or sharply constrain the user's question
+- Prefer writing sections that directly solve or partially solve the user's question first, then sections that refute or sharply constrain it
 - Use background and supporting exposition only to the extent needed to support the strongest rigorous direct answer
 - Do not broaden the paper with side material that weakens answer focus
 

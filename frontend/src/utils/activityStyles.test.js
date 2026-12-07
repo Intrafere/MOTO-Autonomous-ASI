@@ -14,6 +14,9 @@ import {
   MODEL_OUTPUT_NORMALIZED_EVENT,
   formatModelOutputNormalizedMessage,
   formatMasterProofMessage,
+  formatProofAttemptStartedMessage,
+  formatProofModelLabel,
+  formatProofName,
   masterProofCountNote,
   formatProofRunEventMessage,
   formatProofCheckCompleteText,
@@ -119,6 +122,30 @@ test('master proof progress is styled by kind and names the proof and feedback',
     message: 'Validator rejected the scaffold change proposed for `step`.',
     validator_feedback: 'No gain.',
   })).toBe('Proof - Validator rejected the scaffold change proposed for `step`. Validator feedback: No gain.');
+});
+
+test('proof attempt lines name the proof model when proof model competition is on', () => {
+  const base = { proof_label: 'B', theorem_statement: 'Target T' };
+  // Without competition nothing changes.
+  expect(formatProofModelLabel(base)).toBe('');
+  expect(formatProofName(base)).toBe('Proof B');
+  expect(formatProofAttemptStartedMessage({ ...base, attempt: 2, message: 'B, Attempt 2 started' }))
+    .toBe('B, Attempt 2 started Target: Target T');
+
+  const primary = { ...base, competitor_index: 0, competitor_model: 'grok-4.7' };
+  const secondary = { ...base, competitor_index: 1, competitor_model: 'claude-haiku-5-5' };
+  expect(formatProofName(primary)).toBe('Proof B (primary proof model: grok-4.7)');
+  expect(formatProofName({ ...base, competitor_index: 2 })).toBe('Proof B (secondary proof model 2)');
+  expect(formatProofAttemptStartedMessage({ ...primary, attempt: 1, message: 'B, Attempt 1 started' }))
+    .toBe('B, Attempt 1 started (primary proof model: grok-4.7). Target: Target T');
+  // The secondary's first attempt is the hand-off; later ones only name the model.
+  expect(formatProofAttemptStartedMessage({ ...secondary, attempt: 1, message: 'B, Attempt 1 started' }))
+    .toBe('B, Attempt 1 started (secondary proof model 1: claude-haiku-5-5). It takes over after the primary proof model used all its attempts. Target: Target T');
+  expect(formatProofAttemptStartedMessage({ ...secondary, attempt: 2, message: 'B, Attempt 2 started after truncation using compact same model.' }))
+    .toBe('B, Attempt 2 started after truncation using compact same model (secondary proof model 1: claude-haiku-5-5). Target: Target T');
+  // Compiler rigor attempts carry no backend message.
+  expect(formatProofAttemptStartedMessage({ ...secondary, proof_label: 'A', attempt: 3 }))
+    .toBe('Proof A (secondary proof model 1: claude-haiku-5-5), Attempt 3 started: Target T');
 });
 
 test('proof candidate-list Validator events have visible activity styles', () => {

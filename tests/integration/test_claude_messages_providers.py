@@ -74,7 +74,6 @@ class ClaudeEffortAndModelIdentityTests(TestCase):
 
     def test_effort_is_never_raised_above_the_request(self) -> None:
         opus = known_claude_traits("claude-opus-5-5")
-        self.assertIsNone(resolve_claude_effort("auto", opus))
         self.assertIsNone(resolve_claude_effort("", opus))
         self.assertEqual(resolve_claude_effort("max", opus), "max")
         self.assertEqual(resolve_claude_effort("xhigh", opus), "xhigh")
@@ -88,6 +87,16 @@ class ClaudeEffortAndModelIdentityTests(TestCase):
         # An unknown model gets the request as given.
         self.assertEqual(resolve_claude_effort("high", None), "high")
         self.assertIsNone(resolve_claude_effort("bogus", None))
+
+    def test_auto_effort_is_the_highest_level_the_model_supports(self) -> None:
+        self.assertEqual(resolve_claude_effort("auto", known_claude_traits("claude-opus-5-5")), "max")
+        self.assertEqual(resolve_claude_effort("AUTO", known_claude_traits("claude-opus-4-6")), "max")
+        # A model the provider reports with fewer levels gets its own highest one.
+        limited = ClaudeModelTraits("Limited", efforts=("low", "medium", "high"))
+        self.assertEqual(resolve_claude_effort("auto", limited), "high")
+        # Haiku 4.5 takes no effort setting, and an unknown model's levels are not guessed.
+        self.assertIsNone(resolve_claude_effort("auto", known_claude_traits("claude-haiku-4-5")))
+        self.assertIsNone(resolve_claude_effort("auto", None))
 
     def test_message_conversion_keeps_order_and_never_sends_empty_text(self) -> None:
         system, turns = convert_messages([
@@ -187,11 +196,11 @@ class ClaudeApiRequestTests(ClaudeHarness):
         self.assertNotIn("tools", body)
         self.assertNotIn("cache_control", body)
 
-    async def test_auto_effort_uses_the_model_default_and_output_cap_is_respected(self) -> None:
+    async def test_auto_effort_sends_the_model_maximum_and_output_cap_is_respected(self) -> None:
         self.use(lambda request: messages_response())
         await self.complete(reasoning_effort="auto", max_tokens=500_000)
         body = self.body()
-        self.assertNotIn("output_config", body)
+        self.assertEqual(body["output_config"], {"effort": "max"})
         self.assertEqual(body["max_tokens"], 128_000)
 
     async def test_models_without_adaptive_thinking_or_effort_get_neither(self) -> None:

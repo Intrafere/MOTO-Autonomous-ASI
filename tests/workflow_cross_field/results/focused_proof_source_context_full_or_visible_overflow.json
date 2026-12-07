@@ -1,0 +1,41 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "prompt.proof_source_context_required"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_rigor_proof_source_preserves_full_source_context",
+    "test_full_source_context_overflow_is_retryable_stage_error"
+  ],
+  "faked_dependencies": [
+    "external providers and proof toolchains"
+  ],
+  "fields": [
+    "prompt_context",
+    "proof_runtime_gating"
+  ],
+  "invariants": [
+    "prompt.proof_source_context_required"
+  ],
+  "observed_transition": "proof source context is passed whole, and a source too large to fit produces a visible proof overflow instead of a truncated or failed attempt",
+  "real_components": [
+    "backend/compiler/agents/high_param_submitter.py",
+    "backend/autonomous/core/proof_verification_stage.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_proof_source_context_full_or_visible_overflow",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:637bd31f4e700ecb1dfbc6099c65b4f5ba7cd348be99a7cbffdb57347cedae79",
+  "test_file": "tests/regressions/test_output_sabotage_regressions.py",
+  "test_selectors": [
+    "tests/regressions/test_output_sabotage_regressions.py::test_rigor_proof_source_preserves_full_source_context",
+    "tests/regressions/test_proof_context_regressions.py::ProofContextRegressionTests::test_full_source_context_overflow_is_retryable_stage_error"
+  ]
+}

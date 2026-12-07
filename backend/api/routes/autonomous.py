@@ -510,6 +510,7 @@ def _resolve_validator_config(request: Optional[CritiqueRequest]) -> Dict[str, A
     validator_openrouter_provider = None
     validator_openrouter_reasoning_effort = "auto"
     validator_supercharge_enabled = False
+    validator_temperature = None
     custom_prompt = None
 
     if request:
@@ -522,6 +523,7 @@ def _resolve_validator_config(request: Optional[CritiqueRequest]) -> Dict[str, A
             validator_provider = request.validator_provider or "lm_studio"
             validator_openrouter_provider = request.validator_openrouter_provider
             validator_openrouter_reasoning_effort = request.validator_openrouter_reasoning_effort
+            validator_temperature = request.validator_temperature
 
     if not validator_model:
         coordinator_config = autonomous_coordinator.get_validator_config()
@@ -533,6 +535,7 @@ def _resolve_validator_config(request: Optional[CritiqueRequest]) -> Dict[str, A
             validator_openrouter_provider = coordinator_config.get("validator_openrouter_provider")
             validator_openrouter_reasoning_effort = coordinator_config.get("validator_openrouter_reasoning_effort", "auto")
             validator_supercharge_enabled = bool(coordinator_config.get("validator_supercharge_enabled", False))
+            validator_temperature = coordinator_config.get("validator_temperature")
 
     if not validator_model:
         raise HTTPException(
@@ -554,6 +557,7 @@ def _resolve_validator_config(request: Optional[CritiqueRequest]) -> Dict[str, A
         "validator_openrouter_provider": validator_openrouter_provider,
         "validator_openrouter_reasoning_effort": validator_openrouter_reasoning_effort,
         "validator_supercharge_enabled": validator_supercharge_enabled,
+        "validator_temperature": validator_temperature,
     }
 
 
@@ -620,6 +624,7 @@ async def _generate_autonomous_paper_critique(
             context_window=config["validator_context_window"],
             max_output_tokens=config["validator_max_tokens"],
             supercharge_enabled=bool(config.get("validator_supercharge_enabled", False)),
+            temperature=config.get("validator_temperature"),
         )
     )
 
@@ -1185,13 +1190,22 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
                 proof_competition=request.proof_competition,
                 allow_research_papers=request.allow_research_papers,
                 validator_supercharge_enabled=request.validator_supercharge_enabled,
+                validator_temperature=request.validator_temperature,
                 writer_supercharge_enabled=request.writer_supercharge_enabled,
+                writer_temperature=request.writer_temperature,
                 high_param_supercharge_enabled=request.high_param_supercharge_enabled,
+                high_param_temperature=request.high_param_temperature,
                 critique_submitter_supercharge_enabled=request.high_param_supercharge_enabled,
+                critique_submitter_temperature=request.high_param_temperature,
                 assistant_supercharge_enabled=(
                     request.assistant_supercharge_enabled
                     if request.assistant_model
                     else request.validator_supercharge_enabled
+                ),
+                assistant_temperature=(
+                    request.assistant_temperature
+                    if request.assistant_model
+                    else request.validator_temperature
                 ),
             )
 
@@ -3330,6 +3344,7 @@ async def request_final_answer_critique(answer_id: str, request: CritiqueRequest
         validator_openrouter_provider = None
         validator_openrouter_reasoning_effort = "auto"
         validator_supercharge_enabled = False
+        validator_temperature = None
         custom_prompt = None
         
         if request:
@@ -3343,6 +3358,7 @@ async def request_final_answer_critique(answer_id: str, request: CritiqueRequest
                 validator_provider = request.validator_provider or "lm_studio"
                 validator_openrouter_provider = request.validator_openrouter_provider
                 validator_openrouter_reasoning_effort = request.validator_openrouter_reasoning_effort
+                validator_temperature = request.validator_temperature
         
         # If no validator config from request, try coordinator
         if not validator_model:
@@ -3355,6 +3371,7 @@ async def request_final_answer_critique(answer_id: str, request: CritiqueRequest
                 validator_openrouter_provider = coordinator_config.get("validator_openrouter_provider")
                 validator_openrouter_reasoning_effort = coordinator_config.get("validator_openrouter_reasoning_effort", "auto")
                 validator_supercharge_enabled = bool(coordinator_config.get("validator_supercharge_enabled", False))
+                validator_temperature = coordinator_config.get("validator_temperature")
         
         # If still no config, error
         if not validator_model:
@@ -3413,7 +3430,8 @@ async def request_final_answer_critique(answer_id: str, request: CritiqueRequest
                 lm_studio_fallback_id=None,  # No fallback for direct critique calls
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
-                supercharge_enabled=validator_supercharge_enabled
+                supercharge_enabled=validator_supercharge_enabled,
+                temperature=validator_temperature
             )
         )
         

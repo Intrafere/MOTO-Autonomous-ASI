@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from backend.shared import provider_route_identity
 from tests.workflow_harness.provider_error_activity_inventory import (
     ACTIVITY_POLICIES,
@@ -17,6 +19,7 @@ from tests.workflow_harness.provider_error_activity_inventory import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.asserts_law("live_activity.provider_error_sources_route_attributed")
 def test_every_provider_error_activity_source_is_route_attributed_or_exempt() -> None:
     inventory = build_provider_error_activity_inventory(REPO_ROOT)
     problems = [

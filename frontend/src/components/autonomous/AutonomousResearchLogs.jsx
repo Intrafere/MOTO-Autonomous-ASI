@@ -13,6 +13,8 @@ import {
   formatHungConnectionMessage,
   formatProofRunEventMessage,
   formatMasterProofMessage,
+  formatProofAttemptStartedMessage,
+  formatProofName,
   withRouteIdentity,
   masterProofCountNote,
   formatProofCheckCompleteText,
@@ -101,7 +103,7 @@ const AutonomousResearchLogs = ({ stats, events }) => {
 
   const formatEventMessage = (event) => {
     const data = event.data || {};
-    const proofName = data.proof_label ? `Proof ${data.proof_label}` : 'Proof';
+    const proofName = formatProofName(data);
     const proofTarget = data.theorem_statement || data.theorem_id || '';
     const proofRoundLabel = () => {
       const round = Number(data.proof_round_index || 0);
@@ -249,9 +251,7 @@ const AutonomousResearchLogs = ({ stats, events }) => {
       case 'proof_candidate_list_regeneration_started':
         return `Regenerating proof candidates after Validator rejection (attempt ${data.list_attempt || 1})`;
       case 'proof_attempt_started':
-        return data.message
-          ? `${data.message} Target: ${proofTarget}`
-          : `${proofName}, Attempt ${data.attempt || 1} started: ${proofTarget}`;
+        return formatProofAttemptStartedMessage(data);
       case 'proof_attempt_failed':
         return data.failure_kind === 'output_truncated' || data.lean_was_run === false
           ? `${proofName}, Attempt ${data.attempt || '?'} final: ${data.message || 'Model output truncated before usable Lean code was returned; Lean 4 was not run.'}`

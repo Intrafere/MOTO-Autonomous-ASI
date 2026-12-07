@@ -2,6 +2,8 @@ import asyncio
 import unittest
 from unittest import mock
 
+import pytest
+
 from backend.autonomous.agents import proof_formalization_agent as formalization
 from backend.shared import api_client_manager as manager_module
 from backend.shared.api_client_manager import APIClientManager
@@ -78,6 +80,7 @@ class AssistantMemoryInjectionTests(unittest.IsolatedAsyncioTestCase):
         system_config.agent_conversation_memory_enabled = self.old_memory_enabled
         manager_module.assistant_proof_search_coordinator = self.old_assistant
 
+    @pytest.mark.asserts_law("assistant.non_blocking_retrieval")
     async def test_creative_producer_gets_latest_compatible_memory_without_blocking(self) -> None:
         pack = AssistantProofPack(
             workflow_mode="aggregator",
@@ -239,6 +242,10 @@ class AssistantMemoryInjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(consumed_hash, "")
         self.assertNotIn("OPTIONAL ASSISTANT MEMORY CONTEXT", messages[0]["content"])
 
+    @pytest.mark.asserts_law(
+        "assistant.no_validator_injection",
+        "prompt.validator_excludes_assistant_memory",
+    )
     async def test_validator_and_critique_calls_do_not_schedule_or_receive_memory(self) -> None:
         fake_assistant = _FakeAssistantCoordinator()
         manager_module.assistant_proof_search_coordinator = fake_assistant
@@ -414,6 +421,10 @@ class AssistantMemoryInjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(title_hash, "")
         self.assertEqual(fake_assistant.snapshots, [])
 
+    @pytest.mark.asserts_law(
+        "assistant.no_validator_injection",
+        "prompt.validator_excludes_assistant_memory",
+    )
     async def test_prewarm_keeps_validator_excluded(self) -> None:
         fake_assistant = _FakeAssistantCoordinator()
         manager_module.assistant_proof_search_coordinator = fake_assistant

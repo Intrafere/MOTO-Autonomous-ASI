@@ -17,6 +17,7 @@ def _candidate() -> ProofCandidate:
     )
 
 
+@pytest.mark.asserts_law("proof_runtime.no_smt_when_disabled")
 @pytest.mark.asyncio
 async def test_disabled_smt_makes_no_translation_or_solver_call(monkeypatch) -> None:
     stage = ProofVerificationStage()

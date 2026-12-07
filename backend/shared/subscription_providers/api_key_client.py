@@ -560,12 +560,18 @@ class SubscriptionApiKeyClient:
     def _extract_responses_text(data: Dict[str, Any]) -> str:
         if isinstance(data.get("output_text"), str):
             return data["output_text"]
+        # Only message output is the answer: reasoning items (and reasoning or
+        # summary parts) are private thinking and never become answer text.
         parts: List[str] = []
         for item in data.get("output") or []:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or item.get("type", "message") != "message":
                 continue
             for content in item.get("content") or []:
-                if isinstance(content, dict) and isinstance(content.get("text"), str):
+                if (
+                    isinstance(content, dict)
+                    and content.get("type", "output_text") in {"output_text", "text"}
+                    and isinstance(content.get("text"), str)
+                ):
                     parts.append(content["text"])
         return "".join(parts)
 
@@ -642,7 +648,7 @@ class SubscriptionApiKeyClient:
         *,
         model: str,
         messages: List[Dict[str, Any]],
-        temperature: float,
+        temperature: Optional[float],
         max_tokens: Optional[int],
         response_format: Optional[Dict[str, Any]],
         reasoning_effort: Optional[str],
@@ -884,7 +890,7 @@ class SubscriptionApiKeyClient:
         *,
         model: str,
         messages: List[Dict[str, Any]],
-        temperature: float = 0.0,
+        temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, Any]] = None,
         reasoning_effort: Optional[str] = None,

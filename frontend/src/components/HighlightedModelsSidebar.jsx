@@ -63,7 +63,7 @@ export default function HighlightedModelsSidebar() {
               <div className="flex-row-center">
                 <ProofStrengthBadge variant="leaderboard" className="ps-badge-anchor--model-only" />
                 <div className="model-item-title">
-                  <div className="model-item-name">GPT 6.1  Sol</div>
+                  <div className="model-item-name">GPT 6.2 Sol</div>
                   <div className="model-item-subtitle">Maximum Thinking</div>
                 </div>
                 <div

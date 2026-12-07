@@ -35,6 +35,7 @@ import { solutionPathEventMatches } from './utils/solutionPathPresentation';
 import { reconcileAutonomousLifecycle } from './utils/workflowLifecycle';
 import { getNoveltyGroupSize } from './utils/proofPresentation';
 import { MANUAL_AGGREGATOR_PROOF_SOURCE_ID } from './utils/manualProofSources';
+import { normalizeRoleTemperature } from './utils/roleTemperature';
 import BoostControlModal from './components/BoostControlModal';
 import StartupProviderSetupModal from './components/StartupProviderSetupModal';
 import StartupDisclaimerModal from './components/StartupDisclaimerModal';
@@ -112,6 +113,8 @@ import {
   formatEmptyProofDiscoveryMessage,
   formatProofRunEventMessage,
   formatMasterProofMessage,
+  formatProofAttemptStartedMessage,
+  formatProofName,
   formatProviderUsageLimitActivityMessage,
   formatProviderUsageLimitResumedMessage,
   formatProviderRetryCooldownMessage,
@@ -557,6 +560,7 @@ const createDefaultAggregatorSubmitterConfigs = () => (
     contextWindow: DEFAULT_CONTEXT_WINDOW,
     maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
     superchargeEnabled: false,
+    temperature: null,
   }))
 );
 
@@ -594,6 +598,7 @@ export function buildAggregatorConfigFromStorage() {
     validatorContextSize: settings.validatorContextSize ?? legacy.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW,
     validatorMaxOutput: settings.validatorMaxOutput ?? legacy.validatorMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS,
     validatorSuperchargeEnabled: Boolean(settings.validatorSuperchargeEnabled ?? legacy.validatorSuperchargeEnabled),
+    validatorTemperature: settings.validatorTemperature ?? legacy.validatorTemperature ?? null,
     assistantModel: settings.assistantModel ?? legacy.assistantModel ?? '',
     assistantProvider: settings.assistantProvider ?? legacy.assistantProvider ?? settings.validatorProvider ?? legacy.validatorProvider ?? 'lm_studio',
     assistantOpenrouterProvider: settings.assistantOpenrouterProvider ?? legacy.assistantOpenrouterProvider ?? null,
@@ -602,6 +607,7 @@ export function buildAggregatorConfigFromStorage() {
     assistantContextSize: settings.assistantContextSize ?? legacy.assistantContextSize ?? settings.validatorContextSize ?? legacy.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW,
     assistantMaxOutput: settings.assistantMaxOutput ?? legacy.assistantMaxOutput ?? settings.validatorMaxOutput ?? legacy.validatorMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS,
     assistantSuperchargeEnabled: Boolean(settings.assistantSuperchargeEnabled ?? legacy.assistantSuperchargeEnabled),
+    assistantTemperature: settings.assistantTemperature ?? legacy.assistantTemperature ?? null,
     creativityEmphasisBoostEnabled: Boolean(settings.creativityEmphasisBoostEnabled ?? legacy.creativityEmphasisBoostEnabled),
     uploadedFiles: Array.isArray(settings.uploadedFiles)
       ? settings.uploadedFiles
@@ -937,6 +943,7 @@ function App() {
       validatorContextSize: config.validatorContextSize,
       validatorMaxOutput: config.validatorMaxOutput,
       validatorSuperchargeEnabled: config.validatorSuperchargeEnabled,
+      validatorTemperature: config.validatorTemperature ?? null,
       assistantModel: config.assistantModel,
       assistantProvider: config.assistantProvider,
       assistantOpenrouterProvider: config.assistantOpenrouterProvider,
@@ -945,6 +952,7 @@ function App() {
       assistantContextSize: config.assistantContextSize,
       assistantMaxOutput: config.assistantMaxOutput,
       assistantSuperchargeEnabled: config.assistantSuperchargeEnabled,
+      assistantTemperature: config.assistantTemperature ?? null,
       creativityEmphasisBoostEnabled: config.creativityEmphasisBoostEnabled,
       uploadedFiles: config.uploadedFiles || [],
     };
@@ -955,7 +963,7 @@ function App() {
     } catch (error) {
       console.warn('Could not persist Aggregator settings to localStorage:', error);
     }
-  }, [config.userPrompt, config.submitterConfigs, config.validatorModel, config.validatorProvider, config.validatorOpenrouterProvider, config.validatorOpenrouterReasoningEffort, config.validatorLmStudioFallback, config.validatorContextSize, config.validatorMaxOutput, config.validatorSuperchargeEnabled, config.assistantModel, config.assistantProvider, config.assistantOpenrouterProvider, config.assistantOpenrouterReasoningEffort, config.assistantLmStudioFallback, config.assistantContextSize, config.assistantMaxOutput, config.assistantSuperchargeEnabled, config.creativityEmphasisBoostEnabled, config.uploadedFiles]);
+  }, [config.userPrompt, config.submitterConfigs, config.validatorModel, config.validatorProvider, config.validatorOpenrouterProvider, config.validatorOpenrouterReasoningEffort, config.validatorLmStudioFallback, config.validatorContextSize, config.validatorMaxOutput, config.validatorSuperchargeEnabled, config.validatorTemperature, config.assistantModel, config.assistantProvider, config.assistantOpenrouterProvider, config.assistantOpenrouterReasoningEffort, config.assistantLmStudioFallback, config.assistantContextSize, config.assistantMaxOutput, config.assistantSuperchargeEnabled, config.assistantTemperature, config.creativityEmphasisBoostEnabled, config.uploadedFiles]);
 
   // Autonomous mode state
   const [autonomousRunning, setAutonomousRunning] = useState(false);
@@ -1212,6 +1220,7 @@ function App() {
         validator_context_window: autonomousConfig.validator_context_window,
         validator_max_tokens: autonomousConfig.validator_max_tokens,
         validator_supercharge_enabled: autonomousConfig.validator_supercharge_enabled,
+        validator_temperature: autonomousConfig.validator_temperature ?? null,
         assistant_provider: autonomousConfig.assistant_provider,
         assistant_model: autonomousConfig.assistant_model,
         assistant_openrouter_provider: autonomousConfig.assistant_openrouter_provider,
@@ -1220,6 +1229,7 @@ function App() {
         assistant_context_window: autonomousConfig.assistant_context_window,
         assistant_max_tokens: autonomousConfig.assistant_max_tokens,
         assistant_supercharge_enabled: autonomousConfig.assistant_supercharge_enabled,
+        assistant_temperature: autonomousConfig.assistant_temperature ?? null,
         writer_provider: autonomousConfig.writer_provider,
         writer_model: autonomousConfig.writer_model,
         writer_openrouter_provider: autonomousConfig.writer_openrouter_provider,
@@ -1228,6 +1238,7 @@ function App() {
         writer_context_window: autonomousConfig.writer_context_window,
         writer_max_tokens: autonomousConfig.writer_max_tokens,
         writer_supercharge_enabled: autonomousConfig.writer_supercharge_enabled,
+        writer_temperature: autonomousConfig.writer_temperature ?? null,
         high_param_provider: autonomousConfig.high_param_provider,
         high_param_model: autonomousConfig.high_param_model,
         high_param_openrouter_provider: autonomousConfig.high_param_openrouter_provider,
@@ -1236,6 +1247,7 @@ function App() {
         high_param_context_window: autonomousConfig.high_param_context_window,
         high_param_max_tokens: autonomousConfig.high_param_max_tokens,
         high_param_supercharge_enabled: autonomousConfig.high_param_supercharge_enabled,
+        high_param_temperature: autonomousConfig.high_param_temperature ?? null,
         proof_competition: autonomousConfig.proof_competition || { enabled: false, secondaries: [] },
         critique_submitter_provider: autonomousConfig.high_param_provider,
         critique_submitter_model: autonomousConfig.high_param_model,
@@ -1245,6 +1257,7 @@ function App() {
         critique_submitter_context_window: autonomousConfig.high_param_context_window,
         critique_submitter_max_tokens: autonomousConfig.high_param_max_tokens,
         critique_submitter_supercharge_enabled: autonomousConfig.high_param_supercharge_enabled,
+        critique_submitter_temperature: autonomousConfig.high_param_temperature ?? null,
       },
       allowMathematicalProofs: autonomousConfig.allow_mathematical_proofs ?? existingSettings.allowMathematicalProofs ?? false,
       allowResearchPapers: autonomousConfig.allow_research_papers ?? existingSettings.allowResearchPapers ?? true,
@@ -1859,7 +1872,7 @@ function App() {
       if (!cleaned) return '';
       return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}...` : cleaned;
     };
-    const proofName = (data = {}) => (data.proof_label ? `Proof ${data.proof_label}` : 'Proof');
+    const proofName = formatProofName;
     const proofTarget = (data = {}) => data.theorem_statement || data.theorem_id || '';
     const proofRoundLabel = (data = {}) => {
       const round = Number(data.proof_round_index || 0);
@@ -2402,9 +2415,7 @@ function App() {
       addActivity({
         event: 'proof_attempt_started',
         timestamp: getTimestamp(data),
-        message: data.message
-          ? `${data.message} Target: ${proofTarget(data)}`
-          : `${proofName(data)}, Attempt ${data.attempt || 1} started: ${proofTarget(data)}`,
+        message: formatProofAttemptStartedMessage(data),
         data
       });
     }));
@@ -3684,7 +3695,8 @@ function App() {
         lm_studio_fallback_id: lmStudioEnabled ? (cfg.lmStudioFallbackId || null) : null,
         context_window: coercePositiveIntegerSetting(cfg.contextWindow, DEFAULT_CONTEXT_WINDOW),
         max_output_tokens: coercePositiveIntegerSetting(cfg.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS),
-        supercharge_enabled: Boolean(cfg.superchargeEnabled || cfg.supercharge_enabled)
+        supercharge_enabled: Boolean(cfg.superchargeEnabled || cfg.supercharge_enabled),
+        temperature: normalizeRoleTemperature(cfg.temperature),
       })) || [];
 
       await autonomousAPI.start({
@@ -3705,6 +3717,7 @@ function App() {
         validator_context_window: coercePositiveIntegerSetting(autonomousConfig.validator_context_window, DEFAULT_CONTEXT_WINDOW),
         validator_max_tokens: coercePositiveIntegerSetting(autonomousConfig.validator_max_tokens, DEFAULT_MAX_OUTPUT_TOKENS),
         validator_supercharge_enabled: Boolean(autonomousConfig.validator_supercharge_enabled),
+        validator_temperature: normalizeRoleTemperature(autonomousConfig.validator_temperature),
         // Writing submitter config with OpenRouter support
         writer_provider: normalizeRuntimeProvider(
           autonomousConfig.writer_provider,
@@ -3719,6 +3732,7 @@ function App() {
         writer_context_window: coercePositiveIntegerSetting(autonomousConfig.writer_context_window, DEFAULT_CONTEXT_WINDOW),
         writer_max_tokens: coercePositiveIntegerSetting(autonomousConfig.writer_max_tokens, DEFAULT_MAX_OUTPUT_TOKENS),
         writer_supercharge_enabled: Boolean(autonomousConfig.writer_supercharge_enabled),
+        writer_temperature: normalizeRoleTemperature(autonomousConfig.writer_temperature),
         // Rigor & Proofs Submitter config with OpenRouter support
         high_param_provider: normalizeRuntimeProvider(
           autonomousConfig.high_param_provider,
@@ -3733,6 +3747,7 @@ function App() {
         high_param_context_window: coercePositiveIntegerSetting(autonomousConfig.high_param_context_window, DEFAULT_CONTEXT_WINDOW),
         high_param_max_tokens: coercePositiveIntegerSetting(autonomousConfig.high_param_max_tokens, DEFAULT_MAX_OUTPUT_TOKENS),
         high_param_supercharge_enabled: Boolean(autonomousConfig.high_param_supercharge_enabled),
+        high_param_temperature: normalizeRoleTemperature(autonomousConfig.high_param_temperature),
         proof_competition: {
           enabled: Boolean(autonomousConfig.proof_competition?.enabled),
           secondaries: enabledCompetitionSecondaries(autonomousConfig.proof_competition).map(({ max_tokens, ...route }) => ({
@@ -3741,6 +3756,7 @@ function App() {
             provider: normalizeRuntimeProvider(route.provider, lmStudioEnabled),
             lm_studio_fallback_id: lmStudioEnabled ? route.lm_studio_fallback_id || null : null,
             supercharge_enabled: Boolean(route.supercharge_enabled),
+            temperature: normalizeRoleTemperature(route.temperature),
           })),
         },
         // Deprecated critique fields mirror Rigor & Proofs for compatibility.
@@ -3757,6 +3773,7 @@ function App() {
         critique_submitter_context_window: coercePositiveIntegerSetting(autonomousConfig.high_param_context_window, DEFAULT_CONTEXT_WINDOW),
         critique_submitter_max_tokens: coercePositiveIntegerSetting(autonomousConfig.high_param_max_tokens, DEFAULT_MAX_OUTPUT_TOKENS),
         critique_submitter_supercharge_enabled: Boolean(autonomousConfig.high_param_supercharge_enabled),
+        critique_submitter_temperature: normalizeRoleTemperature(autonomousConfig.high_param_temperature),
         assistant_provider: assistantMemoryEnabled
           ? normalizeRuntimeProvider(
               autonomousConfig.assistant_provider,
@@ -3786,6 +3803,7 @@ function App() {
             )
           : 0,
         assistant_supercharge_enabled: assistantMemoryEnabled && Boolean(autonomousConfig.assistant_supercharge_enabled),
+        assistant_temperature: assistantMemoryEnabled ? normalizeRoleTemperature(autonomousConfig.assistant_temperature) : null,
         allow_mathematical_proofs: !capabilities.genericMode && (autonomousConfig.allow_mathematical_proofs ?? false),
         allow_research_papers: autonomousConfig.allow_research_papers ?? true,
         tier3_enabled: autonomousConfig.tier3_enabled ?? false
@@ -3880,6 +3898,7 @@ function App() {
       openrouter_provider: shouldResetLmState ? null : (roleConfig.openrouter_provider || null),
       lm_studio_fallback_id: lmStudioEnabled ? (roleConfig.lm_studio_fallback_id || null) : null,
       supercharge_enabled: Boolean(roleConfig.supercharge_enabled),
+      temperature: normalizeRoleTemperature(roleConfig.temperature),
     };
   };
 
@@ -5265,20 +5284,35 @@ function App() {
         capabilities={capabilities}
       />
 
-      <ProofNotificationStack
-        notifications={proofNotifications}
-        onDismiss={handleDismissProofNotification}
-        onClickNotification={handleClickProofNotification}
-        panelCollapsed={workflowPanelCollapsed}
-      />
-      
-      {/* Critique Notification Stack - Persists across all screens */}
-      <CritiqueNotificationStack
-        notifications={critiqueNotifications}
-        onDismiss={handleDismissNotification}
-        onClickNotification={handleClickNotification}
-        panelCollapsed={workflowPanelCollapsed}
-      />
+      {/* Bottom-right lane: proof discoveries above high-score critiques, both persisting across screens */}
+      <div
+        data-testid="right-notification-lane"
+        style={{
+          position: 'fixed',
+          bottom: 20,
+          right: workflowPanelCollapsed ? 20 : 340,
+          maxHeight: 'calc(100vh - 40px)',
+          zIndex: 999999,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'flex-end',
+          gap: 11,
+          pointerEvents: 'none',
+          transition: 'right 0.15s ease',
+        }}
+      >
+        <ProofNotificationStack
+          notifications={proofNotifications}
+          onDismiss={handleDismissProofNotification}
+          onClickNotification={handleClickProofNotification}
+        />
+
+        <CritiqueNotificationStack
+          notifications={critiqueNotifications}
+          onDismiss={handleDismissNotification}
+          onClickNotification={handleClickNotification}
+        />
+      </div>
       
       {/* Credit Exhaustion Notification Stack - Persists until user dismisses */}
       <CreditExhaustionNotificationStack
@@ -5347,14 +5381,6 @@ function App() {
               className="footer-link footer-link-github"
             >
               How MOTO's Superintelligence Works
-            </a>
-            <a
-              href="https://intrafere.com/order-a-custom-orchestrator/"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="footer-link footer-link-purchase"
-            >
-              Purchase Custom Industrial-Grade ASI Programs
             </a>
             <a
               href="https://github.com/Intrafere/MOTO-Autonomous-ASI"

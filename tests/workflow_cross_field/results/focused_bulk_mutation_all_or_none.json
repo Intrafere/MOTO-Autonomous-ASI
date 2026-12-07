@@ -1,0 +1,44 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "bulk_mutation.atomic_revision_fenced"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "test_bulk_live_context_validation_failure_changes_nothing",
+    "test_bulk_live_context_rolls_back_all_records_on_index_failure",
+    "test_paper_batch_rolls_back_selected_files_without_erasing_unrelated_write"
+  ],
+  "faked_dependencies": [
+    "forced index and file failures"
+  ],
+  "fields": [
+    "bulk_mutation",
+    "workflow_filesystem_state",
+    "proof_scope_isolation"
+  ],
+  "invariants": [
+    "bulk_mutation.atomic_revision_fenced"
+  ],
+  "observed_transition": "a bulk proof change with one stale occurrence or a failed index write leaves every record and the revision unchanged; a failed paper batch restores its own files and keeps an unrelated concurrent write",
+  "real_components": [
+    "backend/autonomous/memory/proof_database.py",
+    "backend/api/routes/autonomous.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_bulk_mutation_all_or_none",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:6832336b11ffc8093e3b103f5d1d3e637c58da7a69686a4b531df9b0272f9898",
+  "test_file": "tests/integration/test_proof_routes.py",
+  "test_selectors": [
+    "tests/integration/test_proof_routes.py::ProofBuild01PersistenceTests::test_bulk_live_context_validation_failure_changes_nothing",
+    "tests/integration/test_proof_routes.py::ProofBuild01PersistenceTests::test_bulk_live_context_rolls_back_all_records_on_index_failure",
+    "tests/integration/test_paper_bulk_prune_contract.py::test_paper_batch_rolls_back_selected_files_without_erasing_unrelated_write"
+  ]
+}

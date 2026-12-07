@@ -16,7 +16,7 @@ clean-source release attestation.
 ## Supported MOTO package/build identity
 
 - Product: `MOTO Autonomous ASI`
-- Package version: `1.1.12`
+- Package version: `1.1.13`
 - Build commit: `40be14c63aee7027f02d36479416e1341385b6e3`
 - Update channel: `main`
 - Identity source: repository-root `moto-update-manifest.json`
@@ -27,7 +27,7 @@ release receipt.
 
 ## Contract versions
 
-- MOTO API contract version: `build6-v126`
+- MOTO API contract version: `build6-v127`
 - Compatibility matrix: `moto-syntheticlib-compatibility-matrix.v1`
 - Contract-test result: `moto-syntheticlib-contract-test-result.v1`
 - Compatibility receipt: `moto-syntheticlib-compatibility-receipt.v1`
@@ -88,12 +88,12 @@ Normalization rules:
    has no trailing newline.
 
 ```json
-{"canonicalization":"moto-canonical-json-v1","compatibility":{"reasonCode":"frozen_syntheticlib_contract_unpublished","status":"blocked","supportedForLiveProofTrade":false},"moto":{"apiContractVersion":"build6-v126","buildCommit":"40be14c63aee7027f02d36479416e1341385b6e3","manifestVersion":1,"updateChannel":"main","version":"1.1.12"},"receiptId":"moto-1.1.12-build6-v126-40be14c63aee7027f02d36479416e1341385b6e3","schemaVersion":"moto-syntheticlib-compatibility-receipt.v1","syntheticLib":{"fixtureVersion":null,"nativeClientProfileVersion":null,"proofTradeContractVersion":null,"serverRelease":null}}
+{"canonicalization":"moto-canonical-json-v1","compatibility":{"reasonCode":"frozen_syntheticlib_contract_unpublished","status":"blocked","supportedForLiveProofTrade":false},"moto":{"apiContractVersion":"build6-v127","buildCommit":"40be14c63aee7027f02d36479416e1341385b6e3","manifestVersion":1,"updateChannel":"main","version":"1.1.13"},"receiptId":"moto-1.1.13-build6-v127-40be14c63aee7027f02d36479416e1341385b6e3","schemaVersion":"moto-syntheticlib-compatibility-receipt.v1","syntheticLib":{"fixtureVersion":null,"nativeClientProfileVersion":null,"proofTradeContractVersion":null,"serverRelease":null}}
 ```
 
 Normalized receipt SHA-256:
 
-`508ba9aeb36dbb940e12140421a8e25ac6e972a2c8b98310a3983aacd84fe43f`
+`61dcf97d204c2e12033de2ed8d8ffcfb22836ce205ee9efc88a9dcbb6f739654`
 
 The detached digest is `moto-compatibility-receipt.sha256`.
 

@@ -144,7 +144,7 @@ async def test_one_call_answers_the_question_from_the_explored_ideas(exploring, 
     call = calls[0]
     assert call["role_id"] == "autonomous_direct_answer" and call["model"] == "a/b"
     assert call["task_id"].startswith("agg_sub1_direct_answer_")
-    assert call["temperature"] == 0.0 and call["max_tokens"] == 8000
+    assert "temperature" not in call and call["max_tokens"] == 8000
     user = call["messages"][1]["content"]
     assert QUESTION in user
     # The topic being explored comes first; a topic with no accepted ideas is left out.

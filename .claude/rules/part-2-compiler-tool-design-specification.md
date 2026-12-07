@@ -139,7 +139,7 @@ Body content is ALWAYS inserted BEFORE CONCLUSION_PLACEHOLDER. `_apply_edit()` a
 - 2x Writing Submitter review → validator
 - Then, if body is still active, run the Rigor & Proofs Submitter Lean-4 theorem-search rigor loop until the first decline or 5 consecutive rigor cycles, whichever comes first. Each successful rigor cycle lands one verified theorem inline or in the Theorems Appendix; after the cap the compiler returns to construction/review before any later rigor loop.
 
-**Autonomous competition exception**: An explicitly enabled Autonomous-owned compiler may try ordered secondary formalization-only routes after the primary's five full-proof attempts exhaust. Each secondary owns an isolated five-attempt budget; first Lean success ends the chain. Discovery, novelty, serial placement, and primary failure policies remain unchanged. Secondary route interruptions are visible and nonfatal, not proof losses; Manual compiler and LeanOJ never inherit this scoped option.
+**Autonomous competition exception**: An explicitly enabled Autonomous-owned compiler may try ordered secondary formalization-only routes after the primary's five full-proof attempts exhaust. Each secondary owns an isolated five-attempt budget; first Lean success ends the chain. Discovery, novelty, serial placement, and primary failure policies remain unchanged. Secondary route interruptions are visible and nonfatal, not proof losses; attempt activity names the proof model, and an integrity-rejected Lean pass is a benchmark loss; Manual compiler and LeanOJ never inherit this scoped option.
 
 **Rigor Mode (Lean 4 verified theorems, 4-stage)**:
 The rigor loop no longer rewrites prose. Each rigor cycle:

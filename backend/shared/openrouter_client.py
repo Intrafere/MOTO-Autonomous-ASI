@@ -1,8 +1,9 @@
 """
 OpenRouter HTTP API client for generating completions.
 
-TEMPERATURE POLICY: All completions use temperature=0.0 (deterministic generation) by default.
-The system's evolving context provides sufficient diversity through growing databases and feedback loops.
+TEMPERATURE POLICY: A completion sends a temperature only when the role sets one (or a
+duplicate submitter or Supercharge candidate is spread from it); otherwise the model's
+own default applies.
 """
 import httpx
 import asyncio
@@ -10,7 +11,7 @@ import json
 import logging
 import re
 import time
-from typing import Awaitable, Callable, List, Dict, Any, Optional
+from typing import Awaitable, Callable, List, Dict, Any, Optional, Tuple
 
 from backend.shared.chat_completion_stream import (
     ChatCompletionStreamAccumulator,
@@ -169,6 +170,63 @@ _FREE_TIER_DAILY_LIMIT_SOURCE = "openrouter_free_tier_daily"
 _FREE_TIER_DAILY_MARKER = "free-models-per-day"
 # A daily window resets within a day; anything further out is not credible.
 _MAX_CREDIBLE_FREE_TIER_RESET_SECONDS = 48 * 3600
+
+
+# Per-model sampling metadata from OpenRouter's model list, shared by every
+# client in this process: whether the model accepts a temperature, and the
+# temperature its publisher recommends. Unknown models are absent.
+_SAMPLING_METADATA: Dict[str, Tuple[Optional[bool], Optional[float]]] = {}
+_SAMPLING_METADATA_LOADED_AT = 0.0
+SAMPLING_METADATA_MAX_AGE_SECONDS = 6 * 60 * 60
+# The metadata only picks a temperature, so it never holds up a call for long:
+# callers wait for a load at most this long after it starts, then go ahead with
+# what is known while the load finishes in the background. Stale cached entries
+# are refreshed in the background without waiting at all.
+SAMPLING_METADATA_TIMEOUT_SECONDS = 15.0
+# A load still running after this is abandoned as failed.
+SAMPLING_METADATA_LOAD_LIMIT_SECONDS = 120.0
+# A failed or abandoned load is not retried before this.
+_SAMPLING_METADATA_FAILED_AT = 0.0
+SAMPLING_METADATA_RETRY_SECONDS = 5 * 60
+# The one load in flight, shared by concurrent callers on the same event loop.
+_SAMPLING_METADATA_FETCH: Optional["asyncio.Task[None]"] = None
+_SAMPLING_METADATA_FETCH_STARTED_AT = 0.0
+
+
+def _record_sampling_metadata(models: List[Dict[str, Any]]) -> bool:
+    """Record each well-formed catalog entry; return whether any was recorded."""
+    global _SAMPLING_METADATA_LOADED_AT
+    if not isinstance(models, list):
+        return False
+    recorded = False
+    for model in models:
+        if not isinstance(model, dict) or not model.get("id"):
+            continue
+        parameters = model.get("supported_parameters")
+        supports = "temperature" in parameters if isinstance(parameters, list) else None
+        defaults = model.get("default_parameters")
+        default = defaults.get("temperature") if isinstance(defaults, dict) else None
+        published = (
+            float(default)
+            if isinstance(default, (int, float)) and not isinstance(default, bool)
+            else None
+        )
+        _SAMPLING_METADATA[str(model["id"])] = (supports, published)
+        recorded = True
+    if recorded:
+        _SAMPLING_METADATA_LOADED_AT = time.time()
+    return recorded
+
+
+def sampling_metadata_load_in_flight() -> bool:
+    """Return true while the shared sampling-metadata load is still running."""
+    fetch = _SAMPLING_METADATA_FETCH
+    return fetch is not None and not fetch.done()
+
+
+def openrouter_sampling_metadata(model: str) -> Tuple[Optional[bool], Optional[float]]:
+    """Return ``(accepts_temperature, published_default)`` for a model; None when unknown."""
+    return _SAMPLING_METADATA.get(str(model or ""), (None, None))
 
 
 def is_openrouter_free_model(model: Any) -> bool:
@@ -458,6 +516,7 @@ class OpenRouterClient:
             response.raise_for_status()
             data = response.json()
             models = data.get("data", [])
+            _record_sampling_metadata(models)
             
             # Filter for free models if requested
             if free_only:
@@ -644,7 +703,7 @@ class OpenRouterClient:
         self,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float = 0.0,
+        temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
         provider: Optional[str] = None,
@@ -660,7 +719,7 @@ class OpenRouterClient:
         Args:
             model: OpenRouter model identifier
             messages: Chat messages
-            temperature: Sampling temperature (default 0.0 for deterministic)
+            temperature: Sampling temperature; None leaves the model's own default
             max_tokens: Maximum tokens to generate
             response_format: Optional response format constraints
             provider: Optional specific provider to use (None lets OpenRouter choose)
@@ -694,32 +753,61 @@ class OpenRouterClient:
             retry_callback=retry_callback,
             )
     
-    def _is_reasoning_model_without_temperature(self, model: str) -> bool:
-        """
-        Check if the model is a reasoning model that doesn't support temperature parameter.
-        
-        OpenAI's o-series reasoning models (o1, o1-mini, o1-preview, o4-mini, etc.)
-        do not support the temperature parameter.
-        
-        Args:
-            model: OpenRouter model identifier
-            
-        Returns:
-            True if model doesn't support temperature, False otherwise
-        """
-        model_lower = model.lower()
-        
-        # OpenAI o-series reasoning models
-        reasoning_model_patterns = [
-            "/o1-",           # Matches openai/o1-mini, openai/o1-preview
-            "/o1:",           # Matches openai/o1:version
-            "/o4-mini",       # Matches openai/o4-mini-*
-            "/o4:",           # Matches openai/o4:version
-        ]
-        
-        return any(pattern in model_lower for pattern in reasoning_model_patterns)
+    async def ensure_sampling_metadata(self) -> None:
+        """Load per-model sampling metadata unless a recent model list already did.
 
-    def _build_reasoning_config(self, reasoning_effort: Optional[str]) -> Optional[Dict[str, str]]:
+        Concurrent callers share one load and wait for it at most
+        ``SAMPLING_METADATA_TIMEOUT_SECONDS`` after it starts; past that they go
+        ahead with whatever is known while it finishes in the background. Stale
+        cached entries are refreshed in the background without waiting. A failed
+        load is not retried for a few minutes. Run the load only on a client that
+        outlives it: it is shared and keeps running after a caller is cancelled.
+        """
+        global _SAMPLING_METADATA_FETCH, _SAMPLING_METADATA_FETCH_STARTED_AT
+        now = time.time()
+        if now - _SAMPLING_METADATA_LOADED_AT < SAMPLING_METADATA_MAX_AGE_SECONDS:
+            return
+        if now - _SAMPLING_METADATA_FAILED_AT < SAMPLING_METADATA_RETRY_SECONDS:
+            return
+        loop = asyncio.get_running_loop()
+        fetch = _SAMPLING_METADATA_FETCH
+        if fetch is None or fetch.done() or fetch.get_loop() is not loop:
+            fetch = loop.create_task(self._load_sampling_metadata())
+            _SAMPLING_METADATA_FETCH = fetch
+            _SAMPLING_METADATA_FETCH_STARTED_AT = now
+        if _SAMPLING_METADATA and _SAMPLING_METADATA_LOADED_AT > 0:
+            return  # only stale: keep using the cached entries meanwhile
+        remaining = SAMPLING_METADATA_TIMEOUT_SECONDS - (now - _SAMPLING_METADATA_FETCH_STARTED_AT)
+        if remaining <= 0:
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(fetch), remaining)
+        except asyncio.TimeoutError:
+            logger.debug("OpenRouter sampling metadata still loading; continuing without it")
+
+    async def _load_sampling_metadata(self) -> None:
+        """Fetch the model list once, within a bounded time, for sampling metadata."""
+        global _SAMPLING_METADATA_FAILED_AT
+        try:
+            response = await asyncio.wait_for(
+                self.client.get(
+                    f"{self.BASE_URL}/models",
+                    headers=self._get_headers(),
+                    timeout=httpx.Timeout(SAMPLING_METADATA_TIMEOUT_SECONDS),
+                ),
+                SAMPLING_METADATA_LOAD_LIMIT_SECONDS,
+            )
+            response.raise_for_status()
+            data = await asyncio.to_thread(response.json)
+            models = data.get("data", []) if isinstance(data, dict) else []
+            if not _record_sampling_metadata(models):
+                _SAMPLING_METADATA_FAILED_AT = time.time()
+        except Exception as error:  # metadata only picks a temperature
+            _SAMPLING_METADATA_FAILED_AT = time.time()
+            logger.debug("OpenRouter sampling metadata unavailable: %s", type(error).__name__)
+
+    @classmethod
+    def reasoning_config(cls, reasoning_effort: Optional[str]) -> Optional[Dict[str, str]]:
         """
         Build OpenRouter's normalized reasoning config.
 
@@ -734,13 +822,13 @@ class OpenRouterClient:
         if not effort:
             return None
         if effort in {"auto", "max", "maximum", "highest"}:
-            effort = self.HIGHEST_REASONING_EFFORT
+            effort = cls.HIGHEST_REASONING_EFFORT
         elif effort in {"off", "disabled", "disable"}:
             effort = "none"
 
-        if effort not in self.REASONING_EFFORT_LEVELS:
+        if effort not in cls.REASONING_EFFORT_LEVELS:
             logger.warning("Unknown OpenRouter reasoning effort '%s'; defaulting to max", reasoning_effort)
-            effort = self.HIGHEST_REASONING_EFFORT
+            effort = cls.HIGHEST_REASONING_EFFORT
 
         return {"effort": effort}
     
@@ -748,7 +836,7 @@ class OpenRouterClient:
         self,
         model: str,
         messages: List[Dict[str, str]],
-        temperature: float,
+        temperature: Optional[float],
         max_tokens: Optional[int],
         response_format: Optional[Dict[str, str]],
         provider: Optional[str] = None,
@@ -784,12 +872,10 @@ class OpenRouterClient:
             "stream": True,
         }
 
-        # Only add temperature if the model supports it
-        # OpenAI o-series reasoning models (o1, o4-mini, etc.) do not support temperature
-        if not self._is_reasoning_model_without_temperature(model):
+        # No temperature leaves the model's own default in place. A set value is
+        # left out for models whose published parameters exclude temperature.
+        if temperature is not None and openrouter_sampling_metadata(model)[0] is not False:
             payload["temperature"] = temperature
-        else:
-            logger.debug(f"Skipping temperature parameter for reasoning model: {model}")
         
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
@@ -799,7 +885,7 @@ class OpenRouterClient:
         if response_format:
             payload["response_format"] = response_format
 
-        reasoning_config = self._build_reasoning_config(reasoning_effort)
+        reasoning_config = self.reasoning_config(reasoning_effort)
         if reasoning_config:
             payload["reasoning"] = reasoning_config
         

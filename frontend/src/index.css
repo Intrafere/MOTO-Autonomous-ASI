@@ -3003,19 +3003,6 @@ button.danger:hover {
   background: rgba(30, 255, 28, 0.06);
 }
 
-.footer-link-purchase {
-  color: #7dff6f;
-  font-weight: 700;
-  border: 1px solid rgba(30, 255, 28, 0.45);
-  background: rgba(30, 255, 28, 0.03);
-}
-
-.footer-link-purchase:hover {
-  color: #a8ff9a;
-  background: rgba(30, 255, 28, 0.06);
-  border-color: rgba(30, 255, 28, 0.72);
-}
-
 .footer-social-divider {
   width: 1px;
   height: 1.5rem;

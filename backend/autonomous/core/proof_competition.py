@@ -16,9 +16,12 @@ from backend.shared.model_error_utils import is_non_retryable_model_error
 from backend.shared.provider_pause import is_provider_credit_pause_error
 from backend.shared.openrouter_client import FreeModelExhaustedError
 from backend.shared.provider_errors import ProviderContextLengthError, ProviderRepairRequiredError, ProviderRouteError
+from backend.shared.role_temperature import without_blank_temperature
 
 
 def fingerprint(value: Any) -> str:
+    # A blank role temperature is left out, so routes saved before roles had one keep their keys.
+    value = without_blank_temperature(value)
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
 
@@ -89,9 +92,11 @@ class ProofCompetition:
                 # Stable event identity allows durable benchmark upserts on replay.
                 metadata = {name: record[name] for name in (
                     "competitor_index", "route_revision", "theorem_id", "candidate_fingerprint", "status",
-                    "error_type", "message", "attempt_started", "effective_routes") if name in record}
+                    "error_type", "message", "attempt_started", "effective_routes",
+                    "context_revision") if name in record}
                 metadata["attempts_consumed"] = len(record.get("attempts", []))
-                metadata["usage"] = None
+                # Running usage total the executor saved; None when it was not recorded.
+                metadata["usage"] = record.get("usage")
                 await self.observer({"event_id": fingerprint([key, metadata]), "execution_key": key,
                                      **self.identity, **metadata})
 

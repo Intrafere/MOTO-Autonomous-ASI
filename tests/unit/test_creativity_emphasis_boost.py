@@ -1,5 +1,7 @@
 import unittest
 
+import pytest
+
 from backend.aggregator.agents.submitter import SubmitterAgent
 from backend.aggregator.prompts.submitter_prompts import build_submitter_prompt
 from backend.leanoj.prompts import build_brainstorm_prompt, build_topic_candidate_prompt
@@ -40,6 +42,7 @@ class CreativityEmphasisBoostTests(unittest.TestCase):
         self.assertFalse(autonomous.creativity_emphasis_boost_enabled)
         self.assertFalse(leanoj.creativity_emphasis_boost_enabled)
 
+    @pytest.mark.asserts_law("supercharge_creativity.routing_separation")
     def test_aggregator_prompt_adds_creativity_block_only_when_enabled(self) -> None:
         normal_prompt = build_submitter_prompt("user", "context")
         creative_prompt = build_submitter_prompt("user", "context", creativity_emphasized=True)
@@ -70,6 +73,7 @@ class CreativityEmphasisBoostTests(unittest.TestCase):
         expected_leanoj_line = "Generate a novel mathematical insight that advances the user's goal."
         self.assertIn(f"YOUR TASK:\n{expected_leanoj_line}\nGenerate one concrete idea", leanoj_prompt)
 
+    @pytest.mark.asserts_law("supercharge_creativity.routing_separation")
     def test_aggregator_submitter_uses_every_fifth_valid_submission_slot(self) -> None:
         submitter = SubmitterAgent(
             submitter_id=1,

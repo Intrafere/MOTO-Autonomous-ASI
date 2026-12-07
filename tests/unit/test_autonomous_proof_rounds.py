@@ -3,6 +3,8 @@ from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from backend.autonomous.core.autonomous_coordinator import (
     _AUTOMATIC_PROOF_LIST_VALIDATOR_ROLE_IDS,
     _AUTOMATIC_PROOF_NOVELTY_ROLE_IDS,
@@ -612,7 +614,7 @@ class AutonomousProofFramingBoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call["role_id"], "autonomous_proof_framing_gate")
         self.assertEqual(call["model"], "first-submitter-model")
         self.assertEqual(call["max_tokens"], 777)
-        self.assertEqual(call["temperature"], 0.0)
+        self.assertNotIn("temperature", call)
         self.assertIn("Prove a new combinatorial bound.", call["messages"][0]["content"])
 
     async def test_negative_gate_persists_inactive_state(self):
@@ -653,6 +655,7 @@ class AutonomousProofFramingBoundaryTests(unittest.IsolatedAsyncioTestCase):
             captured_prompt,
         )
 
+    @pytest.mark.asserts_law("proof_framing.allowed_outputs_gate")
     async def test_fresh_start_awaits_proof_framing_gate_once_before_research(self):
         coordinator = self._gate_coordinator()
         coordinator._get_resume_point = AsyncMock(return_value=None)
@@ -1415,6 +1418,7 @@ class AutonomousProofRoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "error_preserved")
         self.assertEqual(len(fake_stage.calls), 1)
 
+    @pytest.mark.asserts_law("events.autonomous_mandatory_overflow_checkpoint_preserved")
     async def test_autonomous_context_overflow_marks_durable_terminal_stop(self):
         fake_stage = _FatalContextOverflowProofStage([])
         coordinator = _configured_coordinator(fake_stage)
@@ -1599,6 +1603,7 @@ class AutonomousProofRoundTests(unittest.IsolatedAsyncioTestCase):
             {},
         )
 
+    @pytest.mark.asserts_law("events.autonomous_mandatory_overflow_checkpoint_preserved")
     async def test_unchanged_validator_route_keeps_candidate_list_overflow_stopped(self):
         coordinator = _configured_coordinator(_FakeProofStage([1]))
         fake_metadata = coordinator_module.research_metadata

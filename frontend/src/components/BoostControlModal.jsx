@@ -14,6 +14,8 @@ import {
   OPENROUTER_REASONING_EFFORT_OPTIONS,
 } from '../utils/openRouterSelection';
 import SecretInput from './SecretInput';
+import RoleAdvancedSettings from './RoleAdvancedSettings';
+import { normalizeRoleTemperature } from '../utils/roleTemperature';
 import './BoostControlModal.css';
 
 const BOOST_SETTINGS_STORAGE_KEY = 'boost_modal_settings';
@@ -27,6 +29,7 @@ export default function BoostControlModal({
   const [boostModel, setBoostModel] = useState('');
   const [selectedProvider, setSelectedProvider] = useState('');
   const [reasoningEffort, setReasoningEffort] = useState(DEFAULT_OPENROUTER_REASONING_EFFORT);
+  const [temperature, setTemperature] = useState(null);
   const [contextWindow, setContextWindow] = useState(DEFAULT_CONTEXT_WINDOW);
   const [maxOutputTokens, setMaxOutputTokens] = useState(DEFAULT_MAX_OUTPUT_TOKENS);
   const [models, setModels] = useState([]);
@@ -57,6 +60,7 @@ export default function BoostControlModal({
         if (settings.boostModel) setBoostModel(settings.boostModel);
         if (settings.selectedProvider) setSelectedProvider(settings.selectedProvider);
         if (settings.reasoningEffort) setReasoningEffort(normalizeOpenRouterReasoningEffort(settings.reasoningEffort));
+        setTemperature(normalizeRoleTemperature(settings.temperature));
         if (settings.contextWindow) setContextWindow(settings.contextWindow);
         if (settings.maxOutputTokens) setMaxOutputTokens(settings.maxOutputTokens);
         if (settings.freeOnly !== undefined) setFreeOnly(settings.freeOnly);
@@ -69,12 +73,13 @@ export default function BoostControlModal({
   // Save settings to localStorage whenever they change
   useEffect(() => {
     // Only save if we have meaningful values (not initial empty state)
-    if (boostModel || selectedProvider || reasoningEffort !== DEFAULT_OPENROUTER_REASONING_EFFORT || contextWindow !== DEFAULT_CONTEXT_WINDOW || maxOutputTokens !== DEFAULT_MAX_OUTPUT_TOKENS || freeOnly) {
+    if (boostModel || selectedProvider || reasoningEffort !== DEFAULT_OPENROUTER_REASONING_EFFORT || temperature !== null || contextWindow !== DEFAULT_CONTEXT_WINDOW || maxOutputTokens !== DEFAULT_MAX_OUTPUT_TOKENS || freeOnly) {
       try {
         const settings = {
           boostModel,
           selectedProvider,
           reasoningEffort,
+          temperature,
           contextWindow,
           maxOutputTokens,
           freeOnly
@@ -84,7 +89,7 @@ export default function BoostControlModal({
         console.error('Failed to save boost settings to localStorage:', e);
       }
     }
-  }, [boostModel, selectedProvider, reasoningEffort, contextWindow, maxOutputTokens, freeOnly]);
+  }, [boostModel, selectedProvider, reasoningEffort, temperature, contextWindow, maxOutputTokens, freeOnly]);
 
   const fetchProviders = async (modelId, keyOverride = undefined) => {
     if (!modelId) {
@@ -146,6 +151,7 @@ export default function BoostControlModal({
           setBoostModel(response.status.model_id);
           setSelectedProvider(response.status.provider || '');
           setReasoningEffort(normalizeOpenRouterReasoningEffort(response.status.reasoning_effort));
+          setTemperature(normalizeRoleTemperature(response.status.temperature));
           setContextWindow(response.status.context_window);
           setMaxOutputTokens(response.status.max_output_tokens);
           if (response.status.model_id) {
@@ -158,6 +164,7 @@ export default function BoostControlModal({
               boostModel: response.status.model_id,
               selectedProvider: response.status.provider || '',
               reasoningEffort: normalizeOpenRouterReasoningEffort(response.status.reasoning_effort),
+              temperature: normalizeRoleTemperature(response.status.temperature),
               contextWindow: response.status.context_window,
               maxOutputTokens: response.status.max_output_tokens,
               freeOnly
@@ -324,6 +331,7 @@ export default function BoostControlModal({
         boost_model_id: boostModel,
         boost_provider: selectedProvider || null,
         boost_reasoning_effort: reasoningEffort,
+        boost_temperature: normalizeRoleTemperature(temperature),
         boost_context_window: contextWindow,
         boost_max_output_tokens: maxOutputTokens
       };
@@ -540,25 +548,6 @@ export default function BoostControlModal({
             </div>
           )}
 
-          {boostModel && (
-            <div className="boost-form-group">
-              <label>Reasoning Effort</label>
-              <select
-                value={normalizeOpenRouterReasoningEffort(reasoningEffort)}
-                onChange={(e) => setReasoningEffort(e.target.value)}
-                disabled={loading}
-              >
-                {OPENROUTER_REASONING_EFFORT_OPTIONS.map(option => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </select>
-              <small>
-                {reasoningInfo.hasEndpointMetadata && !reasoningInfo.supportsReasoning
-                  ? 'This selected provider does not advertise reasoning support; OpenRouter may ignore the setting.'
-                  : 'Auto sends OpenRouter max reasoning effort by default.'}
-              </small>
-            </div>
-          )}
 
           <div className="form-row">
             <div className="boost-form-group">
@@ -597,6 +586,37 @@ export default function BoostControlModal({
               />
             </div>
           </div>
+
+          {boostModel && (
+            <RoleAdvancedSettings
+              roleName="Boost"
+              temperature={temperature}
+              onTemperatureChange={setTemperature}
+              provider="openrouter"
+              modelId={boostModel}
+              openRouterModel={findOpenRouterModel(models, boostModel)}
+              disabled={loading}
+              localFallbackAvailable={false}
+            >
+              <div className="boost-form-group">
+                <label>Reasoning Effort</label>
+                <select
+                  value={normalizeOpenRouterReasoningEffort(reasoningEffort)}
+                  onChange={(e) => setReasoningEffort(e.target.value)}
+                  disabled={loading}
+                >
+                  {OPENROUTER_REASONING_EFFORT_OPTIONS.map(option => (
+                    <option key={option.value} value={option.value}>{option.label}</option>
+                  ))}
+                </select>
+                <small>
+                  {reasoningInfo.hasEndpointMetadata && !reasoningInfo.supportsReasoning
+                    ? 'This selected provider does not advertise reasoning support; OpenRouter may ignore the setting.'
+                    : 'Auto sends OpenRouter max reasoning effort by default.'}
+                </small>
+              </div>
+            </RoleAdvancedSettings>
+          )}
 
           {error && (
             <div className="message error">

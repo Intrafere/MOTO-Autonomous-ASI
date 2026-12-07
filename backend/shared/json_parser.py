@@ -14,6 +14,7 @@ import hashlib
 from typing import Any, Optional
 
 from backend.shared.model_output_contract import OutputRepair
+from backend.shared.response_extraction import ReasoningFieldText
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,22 @@ def _content_diagnostics(value: str) -> str:
     text = value or ""
     return f"length={len(text)}, sha256={hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest() if text else ''}"
 
-_PRIVATE_REASONING_OPEN_TAG_PATTERN = re.compile(r"^\s*<(?:think|thought)\b[^>]*>", re.IGNORECASE)
+# Private reasoning block delimiters used by reasoning models: (opener, closer).
+# Some chat templates emit the opener themselves, so the reply may hold only
+# the reasoning and the closer before the answer.
+_REASONING_BLOCK_DELIMITERS = tuple(
+    (re.compile(opener, re.IGNORECASE), re.compile(closer, re.IGNORECASE))
+    for opener, closer in (
+        (r"<think\b[^>]*>", r"</think\s*>"),
+        (r"<thought\b[^>]*>", r"</thought\s*>"),
+        (r"<thinking\b[^>]*>", r"</thinking\s*>"),
+        (r"<reasoning\b[^>]*>", r"</reasoning\s*>"),
+        (r"<seed:think\b[^>]*>", r"</seed:think\s*>"),
+        (r"◁think▷", r"◁/think▷"),
+        (r"\[THINK\]", r"\[/THINK\]"),
+    )
+)
+_VISIBLE_ANSWER_START_PATTERN = re.compile(r"\s*(?:\{|\[(?!/?THINK\])|```)", re.IGNORECASE)
 _FINAL_CHANNEL_PATTERN = re.compile(r"<\|channel\|?>\s*final\b", re.IGNORECASE)
 _PRIVATE_CHANNEL_PATTERN = re.compile(r"<\|channel\|?>\s*(?:analysis|thought|commentary)\b", re.IGNORECASE)
 _LEGACY_CHANNEL_BOUNDARY_PATTERN = re.compile(r"<channel\|>", re.IGNORECASE)
@@ -191,38 +207,86 @@ def _strip_leading_private_channel_for_json(content: str) -> str:
     return content
 
 
-def _strip_leading_private_reasoning_blocks(content: str) -> str:
-    """
-    Remove leading private reasoning transcript blocks without touching visible content.
+def _lone_reasoning_close_end(content: str) -> int:
+    """Return the end of a reasoning closer that has no opener before it, or -1.
 
-    Some providers expose private reasoning as a leading `<think>` or `<thought>`
-    block before the actual answer. Treat only leading blocks as transcript
-    scaffolding; preserve literal tags that appear inside visible JSON, code, or
-    prose because those may be the user's/model's actual content.
+    Chat templates for Qwen3, DeepSeek-R1, QwQ and similar models emit the
+    opening ``<think>`` themselves, so the reply is ``reasoning...</think>answer``.
+    A closer counts when it sits outside JSON strings, or when the answer
+    visibly starts right after it (reasoning prose can hold stray quotes that
+    confuse the string scan). A closer inside a visible JSON string is kept.
     """
+    best_end = -1
+    best_start = len(content) + 1
+    # Reasoning prose does not open like an answer; a reply that already starts
+    # with JSON or a fence relies on the string scan alone.
+    answer_first = content.lstrip().startswith(("{", "[", "```"))
+    for opener, closer in _REASONING_BLOCK_DELIMITERS:
+        for close_match in closer.finditer(content):
+            if close_match.start() >= best_start:
+                break
+            if opener.search(content, 0, close_match.start()):
+                break
+            outside = any(
+                match.start() == close_match.start()
+                for match in _find_matches_outside_json_strings(closer, content[:close_match.end()])
+            )
+            if outside or (
+                not answer_first and _VISIBLE_ANSWER_START_PATTERN.match(content, close_match.end())
+            ):
+                best_start = close_match.start()
+                best_end = close_match.end()
+                break
+    return best_end
+
+
+def strip_private_reasoning_prefix(content: str, *, unclosed_placeholder: bool = True) -> str:
+    """
+    Remove private reasoning that precedes the visible answer.
+
+    Handles leading reasoning blocks in the common open-weight formats
+    (``<think>``, ``<thought>``, ``<thinking>``, ``<reasoning>``,
+    ``<seed:think>``, Kimi ``◁think▷``, Mistral ``[THINK]``) and a lone closer
+    whose opener the chat template already sent. Literal tags inside visible
+    JSON, code, or prose after the answer starts are kept.
+
+    For an unclosed leading opener the later likely answer text is kept; with
+    no such text the result is ``RETRY_CONTEXT_EMPTY_PLACEHOLDER`` when
+    ``unclosed_placeholder`` is True, otherwise the content after the opener.
+    """
+    content = (content or "").strip()
     while True:
-        match = _PRIVATE_REASONING_OPEN_TAG_PATTERN.match(content)
-        if not match:
-            return content.strip()
+        for opener, closer in _REASONING_BLOCK_DELIMITERS:
+            open_match = opener.match(content)
+            if open_match:
+                break
+        else:
+            close_end = _lone_reasoning_close_end(content)
+            if close_end < 0:
+                return content
+            rest = content[close_end:].strip()
+            if not rest:
+                # A trailing stray closer after a JSON answer is not reasoning;
+                # prose that only ends in a closer is reasoning with no answer.
+                if content.startswith(("{", "[", "```")):
+                    return content
+                return RETRY_CONTEXT_EMPTY_PLACEHOLDER if unclosed_placeholder else rest
+            content = rest
+            continue
 
-        tag_match = re.match(r"\s*<(?P<tag>think|thought)\b", content, re.IGNORECASE)
-        if not tag_match:
-            return content.strip()
-
-        tag_name = tag_match.group("tag")
-        close_match = re.search(rf"</{tag_name}\s*>", content[match.end():], re.IGNORECASE)
+        close_match = closer.search(content, open_match.end())
         if close_match:
-            content = content[match.end() + close_match.end():].strip()
+            content = content[close_match.end():].strip()
             continue
 
         # Unclosed private block: keep later likely answer text if it exists.
-        after_open_tag = content[match.end():]
+        after_open_tag = content[open_match.end():]
         boundary = _first_likely_visible_boundary(after_open_tag)
         if boundary >= 0:
             content = after_open_tag[boundary:].strip()
             continue
 
-        return RETRY_CONTEXT_EMPTY_PLACEHOLDER
+        return RETRY_CONTEXT_EMPTY_PLACEHOLDER if unclosed_placeholder else after_open_tag.strip()
 
 
 def sanitize_model_output_for_retry_context(raw: str, max_chars: int = 2000) -> str:
@@ -233,7 +297,9 @@ def sanitize_model_output_for_retry_context(raw: str, max_chars: int = 2000) -> 
     while stripping private reasoning/channel/control tokens that provider chat
     templates may reject or that should not enter MOTO memory/context surfaces.
     """
-    if raw is None:
+    if raw is None or isinstance(raw, ReasoningFieldText):
+        # Text from a provider reasoning field is private reasoning even when it
+        # served as the current reply's answer; it has no tags to strip.
         return RETRY_CONTEXT_EMPTY_PLACEHOLDER
 
     content = str(raw).replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -266,7 +332,7 @@ def sanitize_model_output_for_retry_context(raw: str, max_chars: int = 2000) -> 
             else:
                 return RETRY_CONTEXT_EMPTY_PLACEHOLDER
 
-    content = _strip_leading_private_reasoning_blocks(content)
+    content = strip_private_reasoning_prefix(content)
     if content == RETRY_CONTEXT_EMPTY_PLACEHOLDER:
         return content
 
@@ -593,8 +659,12 @@ def sanitize_json_response(
     if not raw_content or not raw_content.strip():
         return raw_content
     
-    content = raw_content.strip()
-    
+    # STEP 0: Drop private reasoning before the answer (leading blocks in the
+    # common open-weight formats, or a lone closer whose opener the chat
+    # template sent), so a JSON draft written while thinking is never taken as
+    # the answer.
+    content = strip_private_reasoning_prefix(raw_content, unclosed_placeholder=False)
+
     # STEP 1: Strip reasoning/thinking tokens (<think>...</think>)
     # Used by DeepSeek R1 and similar reasoning models
     # Do this FIRST since thinking tokens often appear before markdown blocks

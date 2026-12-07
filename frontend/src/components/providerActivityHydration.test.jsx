@@ -40,6 +40,56 @@ describe('provider activity recovery hydration', () => {
     expect(scoped.event.activityIdentity).toContain('provider_retry_cooldown:corr-1:1');
   });
 
+  test('shows each Auto effort step-down of one call as its own row in the owning feed', () => {
+    const route = '[Manual proof check · Proof discovery · claude-haiku-5-5 · Claude API]';
+    const stepDown = (attempt, from, to) => ({
+      event_id: `provider_retry_cooldown:auto-effort-step-down:call-1:${attempt}`,
+      correlation_id: 'auto-effort-step-down:call-1',
+      event_type: 'provider_retry_cooldown',
+      provider: 'claude_api',
+      role_id: 'autonomous_proof_identification_manual_brainstorm_run',
+      model: 'claude-haiku-5-5',
+      reason: 'reasoning_output_exhausted',
+      retry_attempt: attempt,
+      retry_after_seconds: 0,
+      workflow_mode: 'manual_proof_check',
+      source_type: 'brainstorm',
+      source_id: 'topic_003',
+      route_identity: route,
+      message: `${route} claude-haiku-5-5 reached its output limit (128,000 tokens) while still thinking `
+        + `at reasoning effort ${from} and wrote no answer. Auto reasoning effort is stepping down from `
+        + `${from} to ${to} and sending the request again.`,
+    });
+
+    const first = buildScopedProviderActivity(stepDown(1, 'max', 'xhigh'));
+    const second = buildScopedProviderActivity(stepDown(2, 'xhigh', 'high'));
+
+    expect(first.feed).toBe('autonomous');
+    expect(first.event.message).toBe(stepDown(1, 'max', 'xhigh').message);
+    expect(first.event.message.split(route)).toHaveLength(2);
+    expect(second.event.message).toContain('stepping down from xhigh to high');
+    expect(appendUniqueActivityEvents([], [first.event, second.event], 10)).toHaveLength(2);
+  });
+
+  test('shows a reply cut off at a chosen effort as an output-limit row in the owning feed', () => {
+    const message = 'claude-haiku-5-5 reached its output limit (128,000 tokens) while still thinking at '
+      + "reasoning effort max and wrote no answer. This role's reasoning effort is set to a fixed level, "
+      + 'so MOTO did not lower it. Choose a lower effort or Auto, or raise Max Output Tokens.';
+    const scoped = buildScopedProviderActivity({
+      event_id: 'model_output_contract_failed:abc',
+      event_type: 'model_output_contract_failed',
+      contract_stage: 'output_limit',
+      role_id: 'autonomous_proof_identification_manual_brainstorm_run',
+      workflow_mode: 'manual_proof_check',
+      source_type: 'brainstorm',
+      source_id: 'topic_003',
+      message,
+    });
+
+    expect(scoped.feed).toBe('autonomous');
+    expect(scoped.event.message).toBe(message);
+  });
+
   test('a replayed row older than the recent window is not appended again', () => {
     const { event: original } = buildScopedProviderActivity(retryNotification(1));
     // The original row was persisted, then thousands of newer rows followed.

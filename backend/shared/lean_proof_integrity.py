@@ -213,7 +213,6 @@ async def validate_lean_statement_alignment(
             model=validator_model,
             messages=[{"role": "user", "content": prompt}],
             max_tokens=validator_max_tokens,
-            temperature=0.0,
         )
         if not response or not response.get("choices"):
             return LeanProofIntegrityResult(

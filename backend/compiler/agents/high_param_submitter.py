@@ -512,7 +512,6 @@ class HighParamSubmitter:
                         role_id=self.role_id,
                         model=self.model_name,
                         messages=[{"role": "user", "content": prompt}],
-                        temperature=0.0,
                         max_tokens=self.max_output_tokens,
                         _moto_context_shed_pending=len(visible_rejections) > 1,
                     )
@@ -656,7 +655,6 @@ class HighParamSubmitter:
             role_id=self.role_id,
             model=self.model_name,
             messages=messages,
-            temperature=0.0,
             max_tokens=self.max_output_tokens,
         )
         return await self._parse_critique_reply(_response_text(response), task_id=retry_task_id)
@@ -880,6 +878,7 @@ class HighParamSubmitter:
             formal_sketch=stored_formal_sketch,
             attempts=attempts,
             verification_notes=verification_notes,
+            alignment_category=integrity.category,
         )
         if novelty_result is None:
             return None
@@ -1092,7 +1091,7 @@ class HighParamSubmitter:
 
     # --------------------------------------------------------- stage 2
 
-    async def _competition_registration(self, **kwargs):
+    async def _competition_registration(self, *, alignment_category=None, **kwargs):
         saved = self._competition_state.data.get("registration") if self._competition_state else None
         if self._competition_state and not saved:
             # Registration may have committed immediately before cancellation.
@@ -1121,6 +1120,7 @@ class HighParamSubmitter:
         if result and self._competition_reporter and self._competition_winner_event:
             await self._competition_reporter.registered(
                 winner=self._competition_winner_event, proof_id=result[2].proof_id,
+                alignment_category=alignment_category, novelty_tier=result[2].novelty_tier,
             )
         return result
 
@@ -1288,6 +1288,7 @@ class HighParamSubmitter:
                     "status": status, "attempts_consumed": competitor_attempts, "error_type": error_type,
                     "attempt_started": attempt_started,
                     "effective_routes": active_state.get("effective_routes", []),
+                    "usage": active_state.get("usage"),
                 })
 
         def _lean_response_summary(feedback: ProofAttemptFeedback) -> str:
@@ -1303,15 +1304,33 @@ class HighParamSubmitter:
             return "Lean 4 response: proof not verified."
 
         async def _on_completion_route(metadata):
-            from backend.autonomous.core.proof_competition_reporting import observed_route
+            from backend.autonomous.core.proof_competition_reporting import add_usage, observed_route
             observed = observed_route(metadata)
             routes = active_state.setdefault("effective_routes", [])
-            if observed and observed not in routes and len(routes) < 100:
+            changed = bool(observed and observed not in routes and len(routes) < 100)
+            if changed:
                 routes.append(observed)
+            # Usage of a competitor resumed from before usage was recorded stays unknown.
+            if "usage" not in active_state:
+                active_state["usage"] = None if active_state.get("attempts") else {}
+            if active_state["usage"] is not None and isinstance(metadata.get("usage"), dict):
+                active_state["usage"] = add_usage(active_state["usage"], metadata["usage"])
+                changed = True
+            if changed:
                 await report_competitor("running")
 
         async def _on_model_attempt_started(attempt_number: int, strategy: str) -> None:
             await report_competitor("running", attempt_started=True)
+
+        def _competitor_fields() -> dict:
+            """Name the proof model that made an attempt, for Live Activity."""
+            if not self.proof_competition.enabled:
+                return {}
+            model = (self.proof_competition.secondaries[competitor_index - 1].model_id
+                     if competitor_index else self.model_name)
+            return {"competitor_index": competitor_index,
+                    "competitor_id": f"competitor_{competitor_index}",
+                    "competitor_model": model}
 
         async def _on_attempt_started(attempt_number: int, strategy: str) -> None:
             await self._broadcast(
@@ -1324,9 +1343,7 @@ class HighParamSubmitter:
                     "proof_label": proof_label,
                     "attempt": attempt_number,
                     "strategy": strategy,
-                    **({"competitor_index": competitor_index,
-                        "competitor_id": f"competitor_{competitor_index}"}
-                       if self.proof_competition.enabled else {}),
+                    **_competitor_fields(),
                 },
             )
 
@@ -1352,9 +1369,7 @@ class HighParamSubmitter:
                     "error_output": feedback.error_output[:500] if feedback.error_output else "",
                     "lean_response": _lean_response_summary(feedback),
                     "proof_verified": feedback.success,
-                    **({"competitor_index": competitor_index,
-                        "competitor_id": f"competitor_{competitor_index}"}
-                       if self.proof_competition.enabled else {}),
+                    **_competitor_fields(),
                 },
             )
 
@@ -1411,6 +1426,7 @@ class HighParamSubmitter:
                         context_window=route.context_window,
                         max_output_tokens=route.max_output_tokens,
                         supercharge_enabled=route.supercharge_enabled,
+                        temperature=route.temperature,
                     ))
                     secondary = ProofFormalizationAgent(
                         model_id=route.model_id,
@@ -1532,6 +1548,11 @@ class HighParamSubmitter:
                 )
             except Exception as exc:
                 logger.debug("record_failed_candidate failed after integrity rejection: %s", exc)
+            # Lean accepted it, but it is not a proof: never a benchmark win.
+            if competition_reporter:
+                await competition_reporter.integrity_rejected(
+                    winner=self._competition_winner_event, category=integrity.category,
+                )
             await self._broadcast(
                 "proof_integrity_rejected",
                 {
@@ -1841,7 +1862,6 @@ class HighParamSubmitter:
                     role_id=self.role_id,
                     model=self.model_name,
                     messages=[{"role": "user", "content": prompt}],
-                    temperature=0.0,
                     max_tokens=self.max_output_tokens,
                     _moto_context_shed_pending=provider_overflow_rebuild is not None,
                 )
@@ -1857,7 +1877,6 @@ class HighParamSubmitter:
                     role_id=self.role_id,
                     model=self.model_name,
                     messages=[{"role": "user", "content": prompt}],
-                    temperature=0.0,
                     max_tokens=self.max_output_tokens,
                     _moto_context_shed_pending=False,
                 )
@@ -1929,7 +1948,6 @@ class HighParamSubmitter:
                 role_id=self.role_id,
                 model=self.model_name,
                 messages=retry_messages,
-                temperature=0.0,
                 max_tokens=self.max_output_tokens,
             )
             parsed = self._parse_rigor_reply(

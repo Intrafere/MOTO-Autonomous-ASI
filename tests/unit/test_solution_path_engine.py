@@ -16,6 +16,7 @@ def route(title: str, ordering: StepOrdering = StepOrdering.ORDERED) -> Solution
     return SolutionRoute(ordering=ordering, steps=[RouteStep(title=title)])
 
 
+@pytest.mark.asserts_law("solution_path.activation_review_fenced")
 @pytest.mark.asyncio
 async def test_inactive_until_five_then_persists_one_plan(tmp_path):
     calls = []
@@ -101,6 +102,7 @@ async def test_serial_followup_and_unordered_route(tmp_path):
     assert [p.status.value for p in engine.state.proposals] == ["approved", "approved"]
 
 
+@pytest.mark.asserts_law("solution_path.activation_review_fenced")
 @pytest.mark.asyncio
 async def test_stale_revision_is_re_reviewed(tmp_path):
     entered = asyncio.Event()
@@ -646,6 +648,7 @@ async def test_repair_event_prefers_the_typed_error_route(tmp_path, monkeypatch)
     )
 
 
+@pytest.mark.asserts_law("solution_path.activation_review_fenced")
 @pytest.mark.asyncio
 async def test_stale_detached_proposal_cannot_resurrect_cleared_state(tmp_path):
     async def reviewer(proposal, plan):

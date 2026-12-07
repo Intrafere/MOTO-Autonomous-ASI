@@ -7,6 +7,7 @@ import {
 } from '../services/api';
 import { websocket } from '../services/websocket';
 import {
+  enabledCompetitionSecondaries,
   getStoredAutonomousSettings,
   settingsToAutonomousConfig,
 } from '../utils/autonomousProfiles';
@@ -15,6 +16,7 @@ import {
   MANUAL_COMPILER_CURRENT_PROOF_SOURCE_ID,
 } from '../utils/manualProofSources';
 import { isCloudAccessProvider } from '../utils/oauthProviders';
+import { normalizeRoleTemperature } from '../utils/roleTemperature';
 import { isReplayedProofRunActivity } from '../utils/proofRunActivityRecovery';
 
 export {
@@ -150,8 +152,14 @@ function readStoredJson(key) {
   }
 }
 
+// Sends the saved temperature (null is Default). The backend leaves it out on
+// routes that take none and still uses it if the role falls back to a local model.
+function withRequestTemperature(role) {
+  return { ...role, temperature: normalizeRoleTemperature(role.temperature) };
+}
+
 function roleFromSubmitterConfig(config = {}) {
-  return {
+  return withRequestTemperature({
     provider: normalizeProvider(config.provider),
     model_id: config.modelId || config.model_id || '',
     openrouter_provider: config.openrouterProvider ?? config.openrouter_provider ?? null,
@@ -160,11 +168,12 @@ function roleFromSubmitterConfig(config = {}) {
     context_window: toPositiveInteger(config.contextWindow ?? config.context_window),
     max_output_tokens: toPositiveInteger(config.maxOutputTokens ?? config.max_output_tokens),
     supercharge_enabled: Boolean(config.superchargeEnabled ?? config.supercharge_enabled),
-  };
+    temperature: config.temperature ?? null,
+  });
 }
 
 function roleFromAggregatorValidatorSettings(settings = {}) {
-  return {
+  return withRequestTemperature({
     provider: normalizeProvider(settings.validatorProvider),
     model_id: settings.validatorModel || settings.validator_model || '',
     openrouter_provider: settings.validatorOpenrouterProvider ?? settings.validator_openrouter_provider ?? null,
@@ -173,11 +182,12 @@ function roleFromAggregatorValidatorSettings(settings = {}) {
     context_window: toPositiveInteger(settings.validatorContextSize ?? settings.validator_context_size),
     max_output_tokens: toPositiveInteger(settings.validatorMaxOutput ?? settings.validator_max_output_tokens),
     supercharge_enabled: Boolean(settings.validatorSuperchargeEnabled ?? settings.validator_supercharge_enabled),
-  };
+    temperature: settings.validatorTemperature ?? settings.validator_temperature ?? null,
+  });
 }
 
 function roleFromCompilerSettings(settings = {}, prefix) {
-  return {
+  return withRequestTemperature({
     provider: normalizeProvider(settings[`${prefix}Provider`]),
     model_id: settings[`${prefix}Model`] || '',
     openrouter_provider: settings[`${prefix}OpenrouterProvider`] ?? null,
@@ -186,11 +196,12 @@ function roleFromCompilerSettings(settings = {}, prefix) {
     context_window: toPositiveInteger(settings[`${prefix}ContextSize`]),
     max_output_tokens: toPositiveInteger(settings[`${prefix}MaxOutput`]),
     supercharge_enabled: Boolean(settings[`${prefix}SuperchargeEnabled`]),
-  };
+    temperature: settings[`${prefix}Temperature`] ?? null,
+  });
 }
 
 function roleFromAutonomousConfig(config, rolePrefix, fallbackModelId = '') {
-  return {
+  return withRequestTemperature({
     provider: normalizeProvider(config[`${rolePrefix}_provider`]),
     model_id: config[`${rolePrefix}_model`] || fallbackModelId || '',
     openrouter_provider: config[`${rolePrefix}_openrouter_provider`] ?? null,
@@ -199,7 +210,8 @@ function roleFromAutonomousConfig(config, rolePrefix, fallbackModelId = '') {
     context_window: toPositiveInteger(config[`${rolePrefix}_context_window`]),
     max_output_tokens: toPositiveInteger(config[`${rolePrefix}_max_tokens`]),
     supercharge_enabled: Boolean(config[`${rolePrefix}_supercharge_enabled`]),
-  };
+    temperature: config[`${rolePrefix}_temperature`] ?? null,
+  });
 }
 
 function roleWithDefaults(role = {}, defaults = {}) {
@@ -219,6 +231,9 @@ function roleWithDefaults(role = {}, defaults = {}) {
     supercharge_enabled: hasExplicitModel
       ? Boolean(role.supercharge_enabled)
       : Boolean(defaults.supercharge_enabled),
+    // The role card always has its own temperature control, also while its model
+    // falls back to the default role's, and Start requests send that value.
+    temperature: role.temperature ?? null,
   };
 }
 
@@ -232,7 +247,39 @@ function roleFromAggregatorAssistantSettings(settings = {}, defaults = {}) {
     context_window: toPositiveInteger(settings.assistantContextSize),
     max_output_tokens: toPositiveInteger(settings.assistantMaxOutput),
     supercharge_enabled: Boolean(settings.assistantSuperchargeEnabled),
+    temperature: normalizeRoleTemperature(settings.assistantTemperature),
   }, defaults);
+}
+
+function competitionFromAutonomousConfig(config) {
+  // Same shape Autonomous Start sends: backup proof models only while the switch is on.
+  return {
+    enabled: config.proof_competition?.enabled === true,
+    secondaries: enabledCompetitionSecondaries(config.proof_competition).map((route) => withRequestTemperature({
+      provider: normalizeProvider(route.provider),
+      model_id: route.model_id || '',
+      openrouter_provider: route.openrouter_provider ?? null,
+      openrouter_reasoning_effort: route.openrouter_reasoning_effort ?? 'auto',
+      lm_studio_fallback_id: route.lm_studio_fallback_id ?? null,
+      context_window: toPositiveInteger(route.context_window),
+      max_output_tokens: toPositiveInteger(route.max_output_tokens ?? route.max_tokens),
+      supercharge_enabled: Boolean(route.supercharge_enabled),
+      temperature: route.temperature ?? null,
+    })),
+  };
+}
+
+export function proofCompetitionConfigProblem(config) {
+  const secondaries = config?.proof_competition?.secondaries || [];
+  const index = secondaries.findIndex((route) => (
+    !route.model_id.trim()
+    || !route.context_window
+    || !route.max_output_tokens
+    || route.max_output_tokens >= route.context_window
+  ));
+  if (index < 0) return '';
+  return `Secondary proof model ${index + 1} is incomplete. In Autonomous Settings, select its model and set `
+    + 'positive context and output limits with output smaller than context, or remove it.';
 }
 
 export function buildCurrentProofRuntimeConfig() {
@@ -249,6 +296,7 @@ export function buildCurrentProofRuntimeConfig() {
       paper: rigor,
       validator,
       assistant,
+      proof_competition: competitionFromAutonomousConfig(config),
     };
   } catch (error) {
     console.warn('Failed to build current proof runtime config:', error);
@@ -616,6 +664,8 @@ export function useProofCheckRuntime() {
 
     try {
       const proofRuntimeConfig = buildProofRuntimeConfigForSource(sourceType, sourceId);
+      const competitionProblem = proofCompetitionConfigProblem(proofRuntimeConfig);
+      if (competitionProblem) throw new Error(competitionProblem);
       const run = await autonomousAPI.runProofCheck({
         sourceType,
         sourceId,

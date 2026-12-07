@@ -88,6 +88,7 @@ def test_syntax_wrapper_never_includes_raw_output():
     assert "line 1" in str(error)
 
 
+@pytest.mark.asserts_law("model_output.contract_failure_not_semantic")
 @pytest.mark.parametrize(
     "token",
     [
@@ -157,6 +158,7 @@ def test_output_repair_payload_and_description():
         OutputRepair(kind="value_fix")
 
 
+@pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 def test_report_helper_broadcasts_route_identified_activity(monkeypatch):
     role = "autonomous_proof_identification_brainstorm"
     monkeypatch.setitem(

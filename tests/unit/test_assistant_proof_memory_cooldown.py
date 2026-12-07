@@ -3,6 +3,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from backend.shared.config import system_config
 from backend.shared.proof_search.assistant_cache import (
     AssistantCooldownState,
@@ -231,6 +233,7 @@ class AssistantCooldownStateMachineTests(unittest.TestCase):
         self.assertIsNone(payload)
         self.assertEqual(state.stagnant_same_count, 1)
 
+    @pytest.mark.asserts_law("assistant.stagnant_pack_backoff_not_shutdown")
     def test_stagnant_cooldown_reaches_max_stage_without_shutdown(self) -> None:
         snapshot = _snapshot()
         state = AssistantCooldownState.empty("autonomous:brainstorm:topic_001")

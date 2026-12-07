@@ -113,6 +113,7 @@ async def _proof_loop_environment(monkeypatch, tmp_path):
     return manager, events, sleep_acquires, sleep_releases
 
 
+@pytest.mark.asserts_law("proof_loop.continuous_explicit_ownership")
 @pytest.mark.asyncio
 async def test_real_continuous_route_completes_after_ten_empty_rounds_and_cleans_up(
     monkeypatch,
@@ -335,6 +336,7 @@ async def test_rejected_list_empty_regeneration_counts_ten_completed_rounds(
     assert complete_events[-1]["next_round_automatic"] is False
 
 
+@pytest.mark.asserts_law("proof_run.identity_generation_fenced")
 @pytest.mark.asyncio
 async def test_real_continuous_stop_route_is_generation_fenced_and_cleans_up(
     monkeypatch,
@@ -402,6 +404,7 @@ async def test_real_continuous_stop_route_is_generation_fenced_and_cleans_up(
     assert len([event for event, _ in events if event == "proof_run_terminal"]) == 1
 
 
+@pytest.mark.asserts_law("proof_loop.automatic_round_policy_preserved")
 @pytest.mark.asyncio
 async def test_real_autonomous_automatic_round_policy_matrix():
     previous = system_config.lean4_enabled

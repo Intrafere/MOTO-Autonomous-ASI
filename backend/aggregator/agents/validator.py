@@ -383,7 +383,6 @@ class ValidatorAgent:
                         role_id=self.role_id,
                         model=self.model_name,
                         messages=[{"role": "user", "content": prompt}],
-                        temperature=0.0,  # Deterministic validation - evolving context provides diversity
                         max_tokens=rag_config.validator_max_output_tokens  # User-configurable max output tokens
                     )
                     call_metadata = api_client_manager.extract_call_metadata(response)
@@ -802,7 +801,6 @@ class ValidatorAgent:
                 role_id=self.role_id,
                 model=self.model_name,
                 messages=[{"role": "user", "content": prompt}],
-                temperature=0.0,
                 max_tokens=rag_config.validator_max_output_tokens
             )
             call_metadata = api_client_manager.extract_call_metadata(response)
@@ -1090,7 +1088,6 @@ class ValidatorAgent:
                 role_id=self.role_id,
                 model=self.model_name,
                 messages=messages,
-                temperature=0.0,  # Deterministic JSON formatting
                 max_tokens=rag_config.validator_max_output_tokens,
             )
         except ProviderContextLengthError as e:
@@ -1150,7 +1147,6 @@ class ValidatorAgent:
             role_id=self.role_id,
             model=self.model_name,
             messages=messages,
-            temperature=0.0,
             max_tokens=rag_config.validator_max_output_tokens,
         )
         if not response.get("choices"):
@@ -1287,14 +1283,13 @@ class ValidatorAgent:
                 self.task_tracking_callback("started", task_id)
             
             # Generate cleanup review using api_client_manager for boost support
-            logger.info(f"CLEANUP DEBUG: Calling LLM with max_tokens={rag_config.validator_max_output_tokens}, temperature=0.0, task_id={task_id}")
+            logger.info(f"CLEANUP DEBUG: Calling LLM with max_tokens={rag_config.validator_max_output_tokens}, task_id={task_id}")
             try:
                 response = await api_client_manager.generate_completion(
                     task_id=task_id,
                     role_id=self.role_id,
                     model=self.model_name,
                     messages=[{"role": "user", "content": prompt}],
-                    temperature=0.0,  # Deterministic cleanup decisions
                     max_tokens=rag_config.validator_max_output_tokens
                 )
             except ProviderContextLengthError as api_error:
@@ -1511,14 +1506,13 @@ class ValidatorAgent:
                 self.task_tracking_callback("started", task_id)
             
             # Generate validation using api_client_manager for boost support
-            logger.info(f"CLEANUP DEBUG: Calling LLM with max_tokens={rag_config.validator_max_output_tokens}, temperature=0.0, task_id={task_id}")
+            logger.info(f"CLEANUP DEBUG: Calling LLM with max_tokens={rag_config.validator_max_output_tokens}, task_id={task_id}")
             try:
                 response = await api_client_manager.generate_completion(
                     task_id=task_id,
                     role_id=self.role_id,
                     model=self.model_name,
                     messages=[{"role": "user", "content": prompt}],
-                    temperature=0.0,  # Deterministic removal validation
                     max_tokens=rag_config.validator_max_output_tokens
                 )
             except ProviderContextLengthError as api_error:

@@ -8,15 +8,20 @@ from typing import Iterable, Literal
 from tests.workflow_cross_field.target_risks import TARGET_RISKS
 from tests.workflow_harness.coverage_metadata import InteractionCoverage
 from tests.workflow_harness.invariant_catalog import INVARIANTS_BY_ID
+from tests.workflow_harness.law_evidence import binding_selectors, record_evidence_binding
 
 
-SUPPORT_GRAPH_SCHEMA_VERSION = 2
+SUPPORT_GRAPH_SCHEMA_VERSION = 3
 SUPPORT_GRAPH_JSON_PATH = Path(__file__).parent / "support_graph.json"
 SUPPORT_GRAPH_MARKDOWN_PATH = Path(__file__).parent / "SUPPORT_GRAPH.md"
 
 SupportStatus = Literal["passed", "failed", "skipped", "blocked", "uncovered"]
 ADAPTERS = ("model", "focused_production", "real_route", "real_coordinator", "browser_smoke")
 STATUS_ORDER = {"failed": 0, "blocked": 1, "skipped": 2, "passed": 3, "uncovered": 4}
+# How a passed claim is tied to its test: through the catalog checker on a production
+# observation, by a law marker on a directly asserting test, by an existing frontend
+# selector only, or by the executable model (which runs no production code).
+EVIDENCE_BINDINGS = ("checker", "direct", "selector_only", "model")
 STRUCTURAL_GAP_EXEMPTIONS = {
     ("risk.assistant_memory_crosses_boundary", "real_coordinator"): (
         "The risk intentionally requests a future real-coordinator observation; its current "
@@ -53,6 +58,8 @@ class SupportEdge:
     faked_dependencies: tuple[str, ...] = ()
     blocked_dependencies: tuple[str, ...] = ()
     observed_transition: str | None = None
+    evidence_binding: str | None = None
+    binding_selectors: tuple[str, ...] = ()
 
 
 def build_support_graph(records: Iterable[InteractionCoverage]) -> dict[str, object]:
@@ -93,6 +100,8 @@ def build_support_graph(records: Iterable[InteractionCoverage]) -> dict[str, obj
                                 faked_dependencies=record.faked_dependencies,
                                 blocked_dependencies=record.blocked_dependencies,
                                 observed_transition=record.observed_transition,
+                                evidence_binding=record_evidence_binding(record, invariant_id),
+                                binding_selectors=binding_selectors(record, invariant_id),
                             )
                         )
                 else:
@@ -170,6 +179,7 @@ def build_support_graph(records: Iterable[InteractionCoverage]) -> dict[str, obj
             "adapters": list(ADAPTERS),
         },
         "edges": edge_payloads,
+        "evidence_binding_summary": _binding_summary(edges),
         "gaps": sorted(gaps, key=lambda item: item["gap_id"]),
         "orphan_invariants": sorted(
             set(INVARIANTS_BY_ID)
@@ -209,6 +219,12 @@ def validate_support_graph(graph: dict[str, object]) -> None:
             raise AssertionError("Observed support edge must identify its scenario.")
         if not edge["observed"] and edge["status"] != "uncovered":
             raise AssertionError("Unobserved support edge must be uncovered.")
+        expected_bindings = EVIDENCE_BINDINGS if edge["status"] == "passed" else (None,)
+        if edge.get("evidence_binding") not in expected_bindings:
+            raise AssertionError(
+                f"Support edge {edge.get('scenario_id')!r} has evidence binding "
+                f"{edge.get('evidence_binding')!r} for status {edge['status']!r}."
+            )
         key = tuple(edge.get(name) for name in ("risk_id", "invariant_id", "adapter", "scenario_id"))
         if key in edge_keys:
             raise AssertionError(f"Duplicate support edge {key!r}.")
@@ -247,6 +263,8 @@ def render_support_graph_markdown(records: Iterable[InteractionCoverage]) -> byt
     ]
     for edge in graph["edges"]:
         basis = f"declared={'yes' if edge['declared'] else 'no'}, observed={'yes' if edge['observed'] else 'no'}"
+        if edge.get("evidence_binding"):
+            basis += f", binding={edge['evidence_binding']}"
         detail = edge.get("scenario_id") or edge.get("reason") or "no observed scenario"
         lines.append(
             f"| `{edge['risk_id']}` | `{edge['invariant_id']}` | `{edge['field']}` | "
@@ -268,7 +286,38 @@ def render_support_graph_markdown(records: Iterable[InteractionCoverage]) -> byt
         )
     if not graph["gaps"]:
         lines.append("| none | passed | n/a | All required bases are observed. |")
+    lines.extend(
+        [
+            "",
+            "## Evidence Binding",
+            "",
+            "How each passed (scenario, law) claim is tied to its test. `checker`: a production "
+            "observation passed the catalog checker. `direct`: the marked test asserts the law on "
+            "production behaviour itself. `selector_only`: a frontend selector that is checked for "
+            "existence, not bound to a run. `model`: the executable model, which runs no production code.",
+            "",
+            "| Binding | Passed law claims | Distinct laws |",
+            "|---|---:|---:|",
+        ]
+    )
+    for binding in EVIDENCE_BINDINGS:
+        summary = graph["evidence_binding_summary"][binding]
+        lines.append(f"| {binding} | {summary['claims']} | {len(summary['invariants'])} |")
     return ("\n".join(lines) + "\n").encode()
+
+
+def _binding_summary(edges: Iterable[SupportEdge]) -> dict[str, dict[str, object]]:
+    claims: dict[str, set[tuple[str, str]]] = {binding: set() for binding in EVIDENCE_BINDINGS}
+    for edge in edges:
+        if edge.evidence_binding and edge.scenario_id:
+            claims[edge.evidence_binding].add((edge.scenario_id, edge.invariant_id))
+    return {
+        binding: {
+            "claims": len(pairs),
+            "invariants": sorted({invariant_id for _, invariant_id in pairs}),
+        }
+        for binding, pairs in claims.items()
+    }
 
 
 def _reason(record: InteractionCoverage) -> str | None:
@@ -344,6 +393,8 @@ def _edge_payload(edge: SupportEdge) -> dict[str, object]:
         "faked_dependencies": edge.faked_dependencies,
         "blocked_dependencies": edge.blocked_dependencies,
         "observed_transition": edge.observed_transition,
+        "evidence_binding": edge.evidence_binding,
+        "binding_selectors": edge.binding_selectors,
     }
     if edge.reason:
         payload["reason"] = edge.reason

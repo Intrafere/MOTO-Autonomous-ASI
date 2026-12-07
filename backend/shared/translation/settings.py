@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from backend.shared import runtime_settings
 from backend.shared.config import system_config
 from backend.shared.log_redaction import redact_log_text
-from backend.shared.models import ModelConfig, ModelProvider, RoleReasoningEffort
+from backend.shared.models import ModelConfig, ModelProvider, RoleReasoningEffort, RoleTemperature
 from backend.shared.subscription_providers.metadata import MAX_EFFORT_PROVIDER_IDS
 from backend.shared.translation.languages import (
     CUSTOM_LANGUAGE_KEY_PREFIX,
@@ -47,6 +47,7 @@ class TranslationRoleConfig(BaseModel):
     model_id: str = Field(min_length=1, max_length=300)
     openrouter_provider: Optional[str] = Field(default=None, max_length=200)
     openrouter_reasoning_effort: RoleReasoningEffort = "auto"
+    temperature: RoleTemperature = None
     lm_studio_fallback_id: Optional[str] = Field(default=None, max_length=300)
     context_window: int = Field(gt=0)
     max_output_tokens: int = Field(gt=0)
@@ -80,6 +81,7 @@ class TranslationRoleConfig(BaseModel):
             context_window=self.context_window,
             max_output_tokens=self.max_output_tokens,
             supercharge_enabled=False,
+            temperature=self.temperature,
         )
 
 

@@ -2,10 +2,15 @@
  * Recovers proof-run Live Activity this tab never processed.
  *
  * The backend numbers every activity event a proof run publishes and keeps a
- * bounded process-local journal. A frozen, discarded, or reloaded tab can miss
- * live WebSocket messages, so this module tracks which sequence numbers this
- * tab has processed (per tab, surviving reloads) and replays the rest through
- * the normal WebSocket listeners after reconnect or resume.
+ * bounded process-local journal. A frozen, discarded, reloaded, or newly opened
+ * tab can miss live WebSocket messages, so this module tracks which sequence
+ * numbers were processed and replays the rest through the normal WebSocket
+ * listeners after reconnect or resume.
+ *
+ * The saved position lives in localStorage beside the Live Activity feeds it
+ * describes, so every tab of this browser that restores those feeds also
+ * restores how far they got. Each tab reads it once, when this module loads
+ * (before the feeds are read), and then gates live events on its own copy.
  */
 import { getNamespacedStorageKey } from './runtimeConfig';
 
@@ -20,7 +25,7 @@ const memoryStore = { value: null };
 
 function defaultReadState() {
   try {
-    const raw = window.sessionStorage.getItem(getNamespacedStorageKey(CURSOR_STORAGE_KEY));
+    const raw = window.localStorage.getItem(getNamespacedStorageKey(CURSOR_STORAGE_KEY));
     return raw ? JSON.parse(raw) : {};
   } catch {
     return memoryStore.value || {};
@@ -30,12 +35,12 @@ function defaultReadState() {
 function defaultWriteState(state) {
   memoryStore.value = state;
   try {
-    window.sessionStorage.setItem(
+    window.localStorage.setItem(
       getNamespacedStorageKey(CURSOR_STORAGE_KEY),
       JSON.stringify(state),
     );
   } catch {
-    // Session storage may be unavailable; the in-memory copy still dedupes.
+    // Storage may be unavailable; the in-memory copy still dedupes.
   }
 }
 
@@ -53,8 +58,8 @@ function sanitizeEntry(entry) {
 /**
  * Tracks processed sequences per run. A run has a known watermark (every
  * sequence at or below it was processed or is unrecoverable) plus the processed
- * sequences above it. An unknown watermark means the tab first observed the run
- * mid-stream.
+ * sequences above it. An unknown watermark means the run was first observed
+ * mid-stream. Stored state is read when the tracker is created.
  */
 export function createProofRunActivityTracker({
   readState = defaultReadState,
@@ -85,6 +90,8 @@ export function createProofRunActivityTracker({
     writeState(Object.fromEntries(state));
   };
 
+  load();
+
   const compact = (entry) => {
     if (entry.watermark === null) return;
     const seen = new Set(entry.seen.filter((value) => value > entry.watermark));
@@ -114,10 +121,7 @@ export function createProofRunActivityTracker({
       return true;
     },
 
-    /**
-     * Sequence to replay after, or null when the run was never observed here
-     * and only needs a baseline.
-     */
+    /** Sequence to replay after, or null when nothing of the run was processed. */
     resumeFrom(runId) {
       const entry = load().get(runId);
       if (!entry) return null;
@@ -147,9 +151,11 @@ export function createProofRunActivityTracker({
     },
 
     markSettled(runId) {
-      const entry = load().get(runId);
-      if (!entry || entry.settled) return;
+      const runs = load();
+      const entry = runs.get(runId) || { watermark: 0, seen: [], settled: false };
+      if (entry.settled) return;
       entry.settled = true;
+      runs.set(runId, entry);
       save();
     },
 
@@ -203,13 +209,9 @@ export async function recoverProofRunActivity({
     const finished = TERMINAL_RUN_STATUSES.has(String(run.status || ''));
     if (finished && tracker.isSettled(runId)) continue;
     try {
-      let after = tracker.resumeFrom(runId);
-      if (after === null) {
-        const baseline = await getActivity(runId, { afterSequence: 0, limit: 0 });
-        tracker.advanceTo(runId, Number(baseline?.latest_sequence || 0));
-        if (finished) tracker.markSettled(runId);
-        continue;
-      }
+      // No saved position means no tab of this browser has shown the run, so
+      // its saved feed holds none of it: replay everything still retained.
+      let after = tracker.resumeFrom(runId) ?? 0;
       let caughtUp = false;
       for (let page = 0; page < MAX_PAGES_PER_RUN; page += 1) {
         const activity = await getActivity(runId, { afterSequence: after });
@@ -250,8 +252,9 @@ export async function recoverProofRunActivity({
 }
 
 /**
- * Run recovery after every WebSocket (re)connect and whenever the page becomes
- * visible or resumes from a browser freeze. Returns an uninstall function.
+ * Run recovery after every WebSocket (re)connect, which includes a new or
+ * reloaded tab, and whenever the page becomes visible or resumes from a
+ * browser freeze. Returns an uninstall function.
  */
 export function installProofRunActivityRecovery({ websocket, api }) {
   let running = false;

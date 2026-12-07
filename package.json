@@ -1,6 +1,6 @@
 {
   "name": "moto-math-variant",
-  "version": "1.1.12",
+  "version": "1.1.13",
   "description": "MOTO Autonomous ASI - multi-agent autonomous research and rigorous solution generation with optional Lean 4 proof verification",
   "scripts": {
     "dev:backend": "python -c \"import os, uvicorn; uvicorn.run('backend.api.main:app', host=os.getenv('MOTO_BACKEND_HOST', os.getenv('HOST', '0.0.0.0')), port=int(os.getenv('MOTO_BACKEND_PORT', os.getenv('PORT', '8000'))), reload=True, access_log=False)\"",
@@ -13,6 +13,8 @@
     "test:browser": "npm --prefix frontend run test:browser",
     "test:workflows": "python -m pytest tests/workflow_scenarios tests/workflow_recombinatory tests/workflow_real_adapters tests/workflow_cross_field",
     "test:workflow-artifacts": "python -m tests.workflow_cross_field.artifacts --check",
+    "test:evidence": "python -m tests.workflow_cross_field.evidence",
+    "test:impact": "python -m tests.workflow_cross_field.impact",
     "test:syntheticlib-trade-contract": "python -m scripts.check_syntheticlib_trade_contract --check",
     "test:syntheticlib-trade-release-local": "python -m scripts.run_local_syntheticlib_compatibility_ci",
     "test:codeql": "python -m scripts.run_codeql",

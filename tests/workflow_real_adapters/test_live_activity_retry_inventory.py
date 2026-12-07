@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from tests.workflow_harness.retry_wait_inventory import (
     WaitClassification,
     build_retry_wait_inventory,
@@ -27,6 +29,7 @@ def test_production_retry_wait_inventory_classifies_every_wait() -> None:
     ), "The inventory must explicitly distinguish non-retry waits."
 
 
+@pytest.mark.asserts_law("live_activity.all_retry_wait_sources_accounted")
 def test_all_retry_wait_sources_accounted_are_assured() -> None:
     inventory = build_retry_wait_inventory(REPO_ROOT)
     assert inventory.complete_and_assured, "\n".join(
