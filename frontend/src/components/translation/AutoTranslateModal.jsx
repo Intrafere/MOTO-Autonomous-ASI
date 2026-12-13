@@ -175,7 +175,10 @@ export function translateAllStatusText(translateAll, { paused = false } = {}) {
 }
 
 // How many documents translate at once, shown while Batch translation is on.
-export function batchCapacityText(maxParallelJobs) {
+export function batchCapacityText(maxParallelJobs, unlimited = false) {
+  if (unlimited) {
+    return 'Every waiting document translates at once; your vLLM server queues the work.';
+  }
   const count = Number(maxParallelJobs);
   if (!Number.isFinite(count) || count < 1) {
     return '';
@@ -632,7 +635,7 @@ function AutoTranslateDialog({
   const rolesSignature = savedRolesSignature(savedSettings);
   const batchChecked = batch.pending ?? Boolean(savedSettings?.batch_translation);
   const batchCapacity = batchChecked && batch.pending === null && status?.batch_translation === true
-    ? batchCapacityText(status?.max_parallel_jobs)
+    ? batchCapacityText(status?.max_parallel_jobs, status?.parallel_jobs_unlimited === true)
     : '';
   const modesUnavailable = Boolean(savedSettings) && !Array.isArray(savedSettings.modes);
   const checkedModes = modes.pending ?? (savedSettings ? savedSettings.modes : DEFAULT_TRANSLATION_MODES);
@@ -674,7 +677,7 @@ function AutoTranslateDialog({
         aria-describedby="auto-translate-summary"
       >
         <header className="auto-translate-header">
-          <span className="auto-translate-eyebrow">Skills and enhancements</span>
+          <span className="auto-translate-eyebrow">Agent tools</span>
           <h2 id="auto-translate-title">{AUTO_TRANSLATE_NAME}</h2>
           <button
             ref={closeRef}

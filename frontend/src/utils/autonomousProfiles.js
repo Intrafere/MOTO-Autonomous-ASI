@@ -1,6 +1,11 @@
 import { loadModelCache, getModelApiId } from './modelCache';
 import { CLOUD_ACCESS_PROVIDERS } from './oauthProviders';
 import { normalizeRoleTemperature } from './roleTemperature';
+import { normalizeRoleMaxCallSeconds } from './roleMaxCallTime';
+import {
+  DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+  normalizeSuperchargeAcceptanceDepth,
+} from './superchargeDepth';
 import {
   computeCodexAutoSettings,
   computeCloudAccessAutoSettings,
@@ -30,7 +35,9 @@ export function normalizeProofCompetition(value = {}) {
         openrouter_reasoning_effort: normalizeOpenRouterReasoningEffort(role.openrouter_reasoning_effort, role.provider),
         lm_studio_fallback_id: role.lm_studio_fallback_id || null,
         supercharge_enabled: role.supercharge_enabled === true,
+        supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(role.supercharge_acceptance_depth),
         temperature: normalizeRoleTemperature(role.temperature),
+        max_call_seconds: normalizeRoleMaxCallSeconds(role.max_call_seconds),
       })),
   };
 }
@@ -113,7 +120,9 @@ const DEFAULT_SUBMITTER_CONFIG = {
   contextWindow: DEFAULT_CONTEXT_WINDOW,
   maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
   superchargeEnabled: false,
+  superchargeAcceptanceDepth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
   temperature: null,
+  maxCallSeconds: null,
 };
 
 // NOTE: DEFAULT_OPENROUTER_SUBMITTER_CONFIGS and DEFAULT_LOCAL_CONFIG are derived
@@ -148,7 +157,9 @@ const DEFAULT_LM_LOCAL_CONFIG = {
   validator_context_window: DEFAULT_CONTEXT_WINDOW,
   validator_max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
   validator_supercharge_enabled: false,
+  validator_supercharge_acceptance_depth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
   validator_temperature: null,
+  validator_max_call_seconds: null,
   assistant_provider: 'lm_studio',
   assistant_model: '',
   assistant_openrouter_provider: null,
@@ -157,7 +168,9 @@ const DEFAULT_LM_LOCAL_CONFIG = {
   assistant_context_window: DEFAULT_CONTEXT_WINDOW,
   assistant_max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
   assistant_supercharge_enabled: false,
+  assistant_supercharge_acceptance_depth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
   assistant_temperature: null,
+  assistant_max_call_seconds: null,
   writer_provider: 'lm_studio',
   writer_model: '',
   writer_openrouter_provider: null,
@@ -166,7 +179,9 @@ const DEFAULT_LM_LOCAL_CONFIG = {
   writer_context_window: DEFAULT_CONTEXT_WINDOW,
   writer_max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
   writer_supercharge_enabled: false,
+  writer_supercharge_acceptance_depth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
   writer_temperature: null,
+  writer_max_call_seconds: null,
   high_param_provider: 'lm_studio',
   high_param_model: '',
   high_param_openrouter_provider: null,
@@ -175,7 +190,9 @@ const DEFAULT_LM_LOCAL_CONFIG = {
   high_param_context_window: DEFAULT_CONTEXT_WINDOW,
   high_param_max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
   high_param_supercharge_enabled: false,
+  high_param_supercharge_acceptance_depth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
   high_param_temperature: null,
+  high_param_max_call_seconds: null,
 };
 
 const DEFAULT_CODEX_STARTUP_MODEL = Object.freeze({
@@ -420,7 +437,9 @@ const DEFAULT_LOCAL_CONFIG = {
   validator_context_window: DEFAULT_RECOMMENDED_PROFILE.validator.contextWindow,
   validator_max_tokens: DEFAULT_RECOMMENDED_PROFILE.validator.maxOutputTokens,
   validator_supercharge_enabled: Boolean(DEFAULT_RECOMMENDED_PROFILE.validator.superchargeEnabled),
+  validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(DEFAULT_RECOMMENDED_PROFILE.validator.superchargeAcceptanceDepth),
   validator_temperature: normalizeRoleTemperature(DEFAULT_RECOMMENDED_PROFILE.validator.temperature),
+  validator_max_call_seconds: normalizeRoleMaxCallSeconds(DEFAULT_RECOMMENDED_PROFILE.validator.maxCallSeconds),
   assistant_provider: DEFAULT_RECOMMENDED_PROFILE.validator.provider || 'openrouter',
   assistant_model: DEFAULT_RECOMMENDED_PROFILE.validator.modelId || '',
   assistant_openrouter_provider: DEFAULT_RECOMMENDED_PROFILE.validator.openrouterProvider || null,
@@ -429,7 +448,9 @@ const DEFAULT_LOCAL_CONFIG = {
   assistant_context_window: DEFAULT_RECOMMENDED_PROFILE.validator.contextWindow,
   assistant_max_tokens: DEFAULT_RECOMMENDED_PROFILE.validator.maxOutputTokens,
   assistant_supercharge_enabled: Boolean(DEFAULT_RECOMMENDED_PROFILE.validator.superchargeEnabled),
+  assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(DEFAULT_RECOMMENDED_PROFILE.validator.superchargeAcceptanceDepth),
   assistant_temperature: normalizeRoleTemperature(DEFAULT_RECOMMENDED_PROFILE.validator.temperature),
+  assistant_max_call_seconds: normalizeRoleMaxCallSeconds(DEFAULT_RECOMMENDED_PROFILE.validator.maxCallSeconds),
   writer_provider: DEFAULT_RECOMMENDED_PROFILE.writer.provider || 'openrouter',
   writer_model: DEFAULT_RECOMMENDED_PROFILE.writer.modelId || '',
   writer_openrouter_provider: DEFAULT_RECOMMENDED_PROFILE.writer.openrouterProvider || null,
@@ -438,7 +459,9 @@ const DEFAULT_LOCAL_CONFIG = {
   writer_context_window: DEFAULT_RECOMMENDED_PROFILE.writer.contextWindow,
   writer_max_tokens: DEFAULT_RECOMMENDED_PROFILE.writer.maxOutputTokens,
   writer_supercharge_enabled: Boolean(DEFAULT_RECOMMENDED_PROFILE.writer.superchargeEnabled),
+  writer_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(DEFAULT_RECOMMENDED_PROFILE.writer.superchargeAcceptanceDepth),
   writer_temperature: normalizeRoleTemperature(DEFAULT_RECOMMENDED_PROFILE.writer.temperature),
+  writer_max_call_seconds: normalizeRoleMaxCallSeconds(DEFAULT_RECOMMENDED_PROFILE.writer.maxCallSeconds),
   high_param_provider: DEFAULT_RECOMMENDED_PROFILE.highParam.provider || 'openrouter',
   high_param_model: DEFAULT_RECOMMENDED_PROFILE.highParam.modelId || '',
   high_param_openrouter_provider: DEFAULT_RECOMMENDED_PROFILE.highParam.openrouterProvider || null,
@@ -447,7 +470,9 @@ const DEFAULT_LOCAL_CONFIG = {
   high_param_context_window: DEFAULT_RECOMMENDED_PROFILE.highParam.contextWindow,
   high_param_max_tokens: DEFAULT_RECOMMENDED_PROFILE.highParam.maxOutputTokens,
   high_param_supercharge_enabled: Boolean(DEFAULT_RECOMMENDED_PROFILE.highParam.superchargeEnabled),
+  high_param_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(DEFAULT_RECOMMENDED_PROFILE.highParam.superchargeAcceptanceDepth),
   high_param_temperature: normalizeRoleTemperature(DEFAULT_RECOMMENDED_PROFILE.highParam.temperature),
+  high_param_max_call_seconds: normalizeRoleMaxCallSeconds(DEFAULT_RECOMMENDED_PROFILE.highParam.maxCallSeconds),
   critique_submitter_provider: DEFAULT_RECOMMENDED_PROFILE.highParam.provider || 'openrouter',
   critique_submitter_model: DEFAULT_RECOMMENDED_PROFILE.highParam.modelId || '',
   critique_submitter_openrouter_provider: DEFAULT_RECOMMENDED_PROFILE.highParam.openrouterProvider || null,
@@ -456,7 +481,9 @@ const DEFAULT_LOCAL_CONFIG = {
   critique_submitter_context_window: DEFAULT_RECOMMENDED_PROFILE.highParam.contextWindow,
   critique_submitter_max_tokens: DEFAULT_RECOMMENDED_PROFILE.highParam.maxOutputTokens,
   critique_submitter_supercharge_enabled: Boolean(DEFAULT_RECOMMENDED_PROFILE.highParam.superchargeEnabled),
+  critique_submitter_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(DEFAULT_RECOMMENDED_PROFILE.highParam.superchargeAcceptanceDepth),
   critique_submitter_temperature: normalizeRoleTemperature(DEFAULT_RECOMMENDED_PROFILE.highParam.temperature),
+  critique_submitter_max_call_seconds: normalizeRoleMaxCallSeconds(DEFAULT_RECOMMENDED_PROFILE.highParam.maxCallSeconds),
 };
 
 const DEFAULT_AUTONOMOUS_SETTINGS = {
@@ -471,11 +498,46 @@ const DEFAULT_AUTONOMOUS_SETTINGS = {
   allowResearchPapers: true,
   tier3Enabled: false,
   creativityEmphasisBoostEnabled: false,
+  directorEnabled: false,
+  directorNoProgressHours: 3,
+  // Off for users: a backend restart leaves a Director run stopped until Start.
+  directorResumeOnRestart: false,
   modelProviders: {},
   selectedProfile: RECOMMENDED_PROFILE_KEY,
 };
 
 const LEGACY_ALLOW_MATHEMATICAL_PROOFS = true;
+
+export const DIRECTOR_MIN_HOURS = 0.5;
+export const DIRECTOR_MAX_HOURS = 168;
+
+// Director no-progress times are kept in hours between 0.5 and 168.
+export function normalizeDirectorHours(value, fallback) {
+  const parsed = Number(value);
+  if (value === null || value === undefined || value === '' || !Number.isFinite(parsed)) return fallback;
+  return Math.min(DIRECTOR_MAX_HOURS, Math.max(DIRECTOR_MIN_HOURS, parsed));
+}
+
+// Seconds for a Director start request: whole seconds from 1800 to 604800.
+export function directorHoursToSeconds(hours, fallbackHours) {
+  return Math.round(normalizeDirectorHours(hours, fallbackHours) * 3600);
+}
+
+export const DIRECTOR_DEFAULT_NO_PROGRESS_HOURS = 3;
+
+// Director fields of an Autonomous start request. The Director is desktop only,
+// so hosted mode and builds without it always send it off.
+export function buildDirectorStartFields(config = {}, { genericMode = false, directorAvailable = true } = {}) {
+  return {
+    autonomous_director_enabled: !genericMode
+      && directorAvailable !== false
+      && Boolean(config?.autonomous_director_enabled),
+    director_no_progress_seconds: directorHoursToSeconds(
+      config?.director_no_progress_hours, DIRECTOR_DEFAULT_NO_PROGRESS_HOURS,
+    ),
+    director_resume_on_restart: Boolean(config?.director_resume_on_restart),
+  };
+}
 
 const PUBLIC_ROLE_STORAGE_KEYS = [
   'provider',
@@ -486,7 +548,9 @@ const PUBLIC_ROLE_STORAGE_KEYS = [
   'contextWindow',
   'maxOutputTokens',
   'superchargeEnabled',
+  'superchargeAcceptanceDepth',
   'temperature',
+  'maxCallSeconds',
 ];
 
 const PUBLIC_LOCAL_CONFIG_STORAGE_KEYS = [
@@ -498,7 +562,9 @@ const PUBLIC_LOCAL_CONFIG_STORAGE_KEYS = [
   'validator_context_window',
   'validator_max_tokens',
   'validator_supercharge_enabled',
+  'validator_supercharge_acceptance_depth',
   'validator_temperature',
+  'validator_max_call_seconds',
   'assistant_provider',
   'assistant_model',
   'assistant_openrouter_provider',
@@ -507,7 +573,9 @@ const PUBLIC_LOCAL_CONFIG_STORAGE_KEYS = [
   'assistant_context_window',
   'assistant_max_tokens',
   'assistant_supercharge_enabled',
+  'assistant_supercharge_acceptance_depth',
   'assistant_temperature',
+  'assistant_max_call_seconds',
   'writer_provider',
   'writer_model',
   'writer_openrouter_provider',
@@ -516,7 +584,9 @@ const PUBLIC_LOCAL_CONFIG_STORAGE_KEYS = [
   'writer_context_window',
   'writer_max_tokens',
   'writer_supercharge_enabled',
+  'writer_supercharge_acceptance_depth',
   'writer_temperature',
+  'writer_max_call_seconds',
   'high_param_provider',
   'high_param_model',
   'high_param_openrouter_provider',
@@ -525,7 +595,9 @@ const PUBLIC_LOCAL_CONFIG_STORAGE_KEYS = [
   'high_param_context_window',
   'high_param_max_tokens',
   'high_param_supercharge_enabled',
+  'high_param_supercharge_acceptance_depth',
   'high_param_temperature',
+  'high_param_max_call_seconds',
   'critique_submitter_provider',
   'critique_submitter_model',
   'critique_submitter_openrouter_provider',
@@ -534,7 +606,9 @@ const PUBLIC_LOCAL_CONFIG_STORAGE_KEYS = [
   'critique_submitter_context_window',
   'critique_submitter_max_tokens',
   'critique_submitter_supercharge_enabled',
+  'critique_submitter_supercharge_acceptance_depth',
   'critique_submitter_temperature',
+  'critique_submitter_max_call_seconds',
 ];
 
 const SECRET_STORAGE_KEY_PATTERN = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|authorization|bearer|password|secret|credential|session|cookie)/i;
@@ -592,7 +666,9 @@ function publicSubmitterConfigForStorage(config = {}, index = 0) {
     submitterId: config.submitterId || index + 1,
     openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(config.openrouterReasoningEffort, config.provider),
     superchargeEnabled: Boolean(config.superchargeEnabled),
+    superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.superchargeAcceptanceDepth),
     temperature: normalizeRoleTemperature(config.temperature),
+    maxCallSeconds: normalizeRoleMaxCallSeconds(config.maxCallSeconds),
   };
 }
 
@@ -601,7 +677,9 @@ function publicRoleProfileForStorage(profile = {}) {
     ...pickPublicFields(profile, PUBLIC_ROLE_STORAGE_KEYS),
     openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(profile.openrouterReasoningEffort, profile.provider),
     superchargeEnabled: Boolean(profile.superchargeEnabled),
+    superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(profile.superchargeAcceptanceDepth),
     temperature: normalizeRoleTemperature(profile.temperature),
+    maxCallSeconds: normalizeRoleMaxCallSeconds(profile.maxCallSeconds),
   };
 }
 
@@ -615,15 +693,25 @@ function publicLocalConfigForStorage(localConfig = {}) {
     high_param_openrouter_reasoning_effort: normalizeOpenRouterReasoningEffort(localConfig.high_param_openrouter_reasoning_effort, localConfig.high_param_provider),
     critique_submitter_openrouter_reasoning_effort: normalizeOpenRouterReasoningEffort(localConfig.critique_submitter_openrouter_reasoning_effort, localConfig.critique_submitter_provider),
     validator_supercharge_enabled: Boolean(localConfig.validator_supercharge_enabled),
+    validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.validator_supercharge_acceptance_depth),
     validator_temperature: normalizeRoleTemperature(localConfig.validator_temperature),
+    validator_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.validator_max_call_seconds),
     assistant_supercharge_enabled: Boolean(localConfig.assistant_supercharge_enabled),
+    assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.assistant_supercharge_acceptance_depth),
     assistant_temperature: normalizeRoleTemperature(localConfig.assistant_temperature),
+    assistant_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.assistant_max_call_seconds),
     writer_supercharge_enabled: Boolean(localConfig.writer_supercharge_enabled),
+    writer_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.writer_supercharge_acceptance_depth),
     writer_temperature: normalizeRoleTemperature(localConfig.writer_temperature),
+    writer_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.writer_max_call_seconds),
     high_param_supercharge_enabled: Boolean(localConfig.high_param_supercharge_enabled),
+    high_param_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.high_param_supercharge_acceptance_depth),
     high_param_temperature: normalizeRoleTemperature(localConfig.high_param_temperature),
+    high_param_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.high_param_max_call_seconds),
     critique_submitter_supercharge_enabled: Boolean(localConfig.critique_submitter_supercharge_enabled),
+    critique_submitter_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.critique_submitter_supercharge_acceptance_depth),
     critique_submitter_temperature: normalizeRoleTemperature(localConfig.critique_submitter_temperature),
+    critique_submitter_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.critique_submitter_max_call_seconds),
   };
 }
 
@@ -640,6 +728,9 @@ export function publicAutonomousSettingsForStorage(settings = {}) {
     allowResearchPapers: Boolean(normalized.allowResearchPapers),
     tier3Enabled: Boolean(normalized.tier3Enabled),
     creativityEmphasisBoostEnabled: Boolean(normalized.creativityEmphasisBoostEnabled),
+    directorEnabled: Boolean(normalized.directorEnabled),
+    directorNoProgressHours: normalized.directorNoProgressHours,
+    directorResumeOnRestart: Boolean(normalized.directorResumeOnRestart),
     selectedProfile: normalizeSelectedProfile(normalized.selectedProfile),
   };
 }
@@ -693,7 +784,9 @@ function mirrorCritiqueFromRigor(localConfig = {}) {
     critique_submitter_context_window: localConfig.high_param_context_window,
     critique_submitter_max_tokens: localConfig.high_param_max_tokens,
     critique_submitter_supercharge_enabled: Boolean(localConfig.high_param_supercharge_enabled),
+    critique_submitter_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.high_param_supercharge_acceptance_depth),
     critique_submitter_temperature: normalizeRoleTemperature(localConfig.high_param_temperature),
+    critique_submitter_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.high_param_max_call_seconds),
   };
 }
 
@@ -710,6 +803,7 @@ function normalizeStoredSettings(settings = {}) {
         submitterId: index + 1,
         openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(cfg.openrouterReasoningEffort, cfg.provider),
         temperature: normalizeRoleTemperature(cfg.temperature),
+        maxCallSeconds: normalizeRoleMaxCallSeconds(cfg.maxCallSeconds),
       });
     })
     : [];
@@ -731,7 +825,9 @@ function normalizeStoredSettings(settings = {}) {
     writer_context_window: readWriterLocal(inputLocalConfig, 'context_window'),
     writer_max_tokens: readWriterLocal(inputLocalConfig, 'max_tokens'),
     writer_supercharge_enabled: readWriterLocal(inputLocalConfig, 'supercharge_enabled'),
+    writer_supercharge_acceptance_depth: readWriterLocal(inputLocalConfig, 'supercharge_acceptance_depth'),
     writer_temperature: readWriterLocal(inputLocalConfig, 'temperature'),
+    writer_max_call_seconds: readWriterLocal(inputLocalConfig, 'max_call_seconds'),
   };
   const baseLocalConfig = {
     ...emptyLocalConfig,
@@ -750,7 +846,11 @@ function normalizeStoredSettings(settings = {}) {
     assistant_context_window: inputLocalConfig.assistant_context_window,
     assistant_max_tokens: inputLocalConfig.assistant_max_tokens,
     assistant_supercharge_enabled: Boolean(inputLocalConfig.assistant_supercharge_enabled),
+    assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(
+      inputLocalConfig.assistant_supercharge_acceptance_depth ?? inputLocalConfig.validator_supercharge_acceptance_depth
+    ),
     assistant_temperature: normalizeRoleTemperature(inputLocalConfig.assistant_temperature),
+    assistant_max_call_seconds: normalizeRoleMaxCallSeconds(inputLocalConfig.assistant_max_call_seconds),
     writer_openrouter_reasoning_effort: normalizeOpenRouterReasoningEffort(
       migratedWriterLocalConfig.writer_openrouter_reasoning_effort, migratedWriterLocalConfig.writer_provider
     ),
@@ -776,6 +876,13 @@ function normalizeStoredSettings(settings = {}) {
     allowResearchPapers: settings.allowResearchPapers ?? DEFAULT_AUTONOMOUS_SETTINGS.allowResearchPapers,
     tier3Enabled: settings.tier3Enabled ?? DEFAULT_AUTONOMOUS_SETTINGS.tier3Enabled,
     creativityEmphasisBoostEnabled: settings.creativityEmphasisBoostEnabled ?? DEFAULT_AUTONOMOUS_SETTINGS.creativityEmphasisBoostEnabled,
+    directorEnabled: Boolean(settings.directorEnabled ?? DEFAULT_AUTONOMOUS_SETTINGS.directorEnabled),
+    directorNoProgressHours: normalizeDirectorHours(
+      settings.directorNoProgressHours, DEFAULT_AUTONOMOUS_SETTINGS.directorNoProgressHours,
+    ),
+    directorResumeOnRestart: Boolean(
+      settings.directorResumeOnRestart ?? DEFAULT_AUTONOMOUS_SETTINGS.directorResumeOnRestart,
+    ),
     // Provider endpoint metadata can be very large and is refetchable.
     // Never hydrate it from persisted settings into the active settings object.
     modelProviders: DEFAULT_AUTONOMOUS_SETTINGS.modelProviders,
@@ -816,6 +923,10 @@ export function persistAutonomousSettings(settings) {
     creativityEmphasisBoostEnabled: hasOwnSetting(inputSettings, 'creativityEmphasisBoostEnabled')
       ? inputSettings.creativityEmphasisBoostEnabled
       : existingSettings.creativityEmphasisBoostEnabled,
+    ...Object.fromEntries(['directorEnabled', 'directorNoProgressHours', 'directorResumeOnRestart'].map(key => [
+      key,
+      hasOwnSetting(inputSettings, key) ? inputSettings[key] : existingSettings[key],
+    ])),
   });
   const serialized = JSON.stringify(publicAutonomousSettingsForStorage(normalized));
   try {
@@ -876,8 +987,14 @@ export function validateAutonomousConfig(config, { assistantEnabled = true } = {
   submitters.forEach((role, index) => checkRole(
     `Submitter ${index + 1}`, role?.provider, role?.modelId, role?.contextWindow, role?.maxOutputTokens,
   ));
+  const roleLabels = {
+    validator: 'Validator',
+    writer: 'Writing Submitter',
+    high_param: 'Rigor & Proofs Submitter',
+    assistant: 'Assistant',
+  };
   const roles = ['validator', 'writer', 'high_param', ...(assistantEnabled ? ['assistant'] : [])];
-  roles.forEach(role => checkRole(role, config[`${role}_provider`], config[`${role}_model`],
+  roles.forEach(role => checkRole(roleLabels[role], config[`${role}_provider`], config[`${role}_model`],
     config[`${role}_context_window`], config[`${role}_max_tokens`]));
   if (errors.length) {
     throw new Error(`Invalid Autonomous settings. Correct your roles or explicitly load a profile in Settings. ${errors.join('; ')}. Built-in defaults were not substituted.`);
@@ -894,7 +1011,9 @@ export function settingsToAutonomousConfig(settings) {
       ...cfg,
       openrouter_reasoning_effort: normalizeOpenRouterReasoningEffort(cfg.openrouterReasoningEffort, cfg.provider),
       supercharge_enabled: Boolean(cfg.superchargeEnabled),
+      supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(cfg.superchargeAcceptanceDepth),
       temperature: normalizeRoleTemperature(cfg.temperature),
+      max_call_seconds: normalizeRoleMaxCallSeconds(cfg.maxCallSeconds),
     })),
     proof_competition: normalizeProofCompetition(localConfig.proof_competition),
     creativity_emphasis_boost_enabled: Boolean(normalized.creativityEmphasisBoostEnabled),
@@ -906,7 +1025,9 @@ export function settingsToAutonomousConfig(settings) {
     validator_context_window: localConfig.validator_context_window,
     validator_max_tokens: localConfig.validator_max_tokens,
     validator_supercharge_enabled: Boolean(localConfig.validator_supercharge_enabled),
+    validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.validator_supercharge_acceptance_depth),
     validator_temperature: normalizeRoleTemperature(localConfig.validator_temperature),
+    validator_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.validator_max_call_seconds),
     assistant_provider: localConfig.assistant_provider,
     assistant_model: localConfig.assistant_model,
     assistant_openrouter_provider: localConfig.assistant_openrouter_provider ?? null,
@@ -915,7 +1036,9 @@ export function settingsToAutonomousConfig(settings) {
     assistant_context_window: localConfig.assistant_context_window,
     assistant_max_tokens: localConfig.assistant_max_tokens,
     assistant_supercharge_enabled: Boolean(localConfig.assistant_supercharge_enabled),
+    assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.assistant_supercharge_acceptance_depth),
     assistant_temperature: normalizeRoleTemperature(localConfig.assistant_temperature),
+    assistant_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.assistant_max_call_seconds),
     writer_provider: localConfig.writer_provider,
     writer_model: localConfig.writer_model,
     writer_openrouter_provider: localConfig.writer_openrouter_provider,
@@ -924,7 +1047,9 @@ export function settingsToAutonomousConfig(settings) {
     writer_context_window: localConfig.writer_context_window,
     writer_max_tokens: localConfig.writer_max_tokens,
     writer_supercharge_enabled: Boolean(localConfig.writer_supercharge_enabled),
+    writer_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.writer_supercharge_acceptance_depth),
     writer_temperature: normalizeRoleTemperature(localConfig.writer_temperature),
+    writer_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.writer_max_call_seconds),
     high_param_provider: localConfig.high_param_provider,
     high_param_model: localConfig.high_param_model,
     high_param_openrouter_provider: localConfig.high_param_openrouter_provider,
@@ -933,7 +1058,9 @@ export function settingsToAutonomousConfig(settings) {
     high_param_context_window: localConfig.high_param_context_window,
     high_param_max_tokens: localConfig.high_param_max_tokens,
     high_param_supercharge_enabled: Boolean(localConfig.high_param_supercharge_enabled),
+    high_param_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.high_param_supercharge_acceptance_depth),
     high_param_temperature: normalizeRoleTemperature(localConfig.high_param_temperature),
+    high_param_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.high_param_max_call_seconds),
     critique_submitter_provider: localConfig.high_param_provider,
     critique_submitter_model: localConfig.high_param_model,
     critique_submitter_openrouter_provider: localConfig.high_param_openrouter_provider,
@@ -942,10 +1069,15 @@ export function settingsToAutonomousConfig(settings) {
     critique_submitter_context_window: localConfig.high_param_context_window,
     critique_submitter_max_tokens: localConfig.high_param_max_tokens,
     critique_submitter_supercharge_enabled: Boolean(localConfig.high_param_supercharge_enabled),
+    critique_submitter_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.high_param_supercharge_acceptance_depth),
     critique_submitter_temperature: normalizeRoleTemperature(localConfig.high_param_temperature),
+    critique_submitter_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.high_param_max_call_seconds),
     allow_mathematical_proofs: Boolean(normalized.allowMathematicalProofs),
     allow_research_papers: Boolean(normalized.allowResearchPapers),
     tier3_enabled: normalized.tier3Enabled ?? false,
+    autonomous_director_enabled: Boolean(normalized.directorEnabled),
+    director_no_progress_hours: normalized.directorNoProgressHours,
+    director_resume_on_restart: Boolean(normalized.directorResumeOnRestart),
   };
 }
 
@@ -993,7 +1125,9 @@ function buildStartupRoleDefaults(providerId = OPENAI_CODEX_STARTUP_CHOICE, mode
     contextWindow: autoSettings.contextWindowKnown ? autoSettings.contextWindow : DEFAULT_CONTEXT_WINDOW,
     maxOutputTokens: autoSettings.outputCapKnown ? autoSettings.maxOutputTokens : DEFAULT_MAX_OUTPUT_TOKENS,
     superchargeEnabled: false,
+    superchargeAcceptanceDepth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     temperature: null,
+    maxCallSeconds: null,
   };
 }
 
@@ -1007,7 +1141,9 @@ function buildStartupLocalConfig(roleDefaults = buildStartupRoleDefaults()) {
     validator_context_window: roleDefaults.contextWindow,
     validator_max_tokens: roleDefaults.maxOutputTokens,
     validator_supercharge_enabled: false,
+    validator_supercharge_acceptance_depth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     validator_temperature: null,
+    validator_max_call_seconds: null,
     assistant_provider: roleDefaults.provider,
     assistant_model: roleDefaults.modelId,
     assistant_openrouter_provider: null,
@@ -1016,7 +1152,9 @@ function buildStartupLocalConfig(roleDefaults = buildStartupRoleDefaults()) {
     assistant_context_window: roleDefaults.contextWindow,
     assistant_max_tokens: roleDefaults.maxOutputTokens,
     assistant_supercharge_enabled: false,
+    assistant_supercharge_acceptance_depth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     assistant_temperature: null,
+    assistant_max_call_seconds: null,
     writer_provider: roleDefaults.provider,
     writer_model: roleDefaults.modelId,
     writer_openrouter_provider: null,
@@ -1025,7 +1163,9 @@ function buildStartupLocalConfig(roleDefaults = buildStartupRoleDefaults()) {
     writer_context_window: roleDefaults.contextWindow,
     writer_max_tokens: roleDefaults.maxOutputTokens,
     writer_supercharge_enabled: false,
+    writer_supercharge_acceptance_depth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     writer_temperature: null,
+    writer_max_call_seconds: null,
     high_param_provider: roleDefaults.provider,
     high_param_model: roleDefaults.modelId,
     high_param_openrouter_provider: null,
@@ -1034,7 +1174,9 @@ function buildStartupLocalConfig(roleDefaults = buildStartupRoleDefaults()) {
     high_param_context_window: roleDefaults.contextWindow,
     high_param_max_tokens: roleDefaults.maxOutputTokens,
     high_param_supercharge_enabled: false,
+    high_param_supercharge_acceptance_depth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     high_param_temperature: null,
+    high_param_max_call_seconds: null,
   };
 }
 
@@ -1103,7 +1245,9 @@ export function applyVllmStartupDefaults(model = {}) {
     contextWindow: autoSettings.contextWindowKnown ? autoSettings.contextWindow : DEFAULT_CONTEXT_WINDOW,
     maxOutputTokens: autoSettings.outputCapKnown ? autoSettings.maxOutputTokens : DEFAULT_MAX_OUTPUT_TOKENS,
     superchargeEnabled: false,
+    superchargeAcceptanceDepth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     temperature: null,
+    maxCallSeconds: null,
   };
   const nextSettings = persistAutonomousSettings({
     ...currentSettings,
@@ -1211,7 +1355,9 @@ export async function applyAutonomousProfileSelection(profileKey, userProfiles =
     contextWindow: submitterProfile.contextWindow,
     maxOutputTokens: submitterProfile.maxOutputTokens,
     superchargeEnabled: Boolean(submitterProfile.superchargeEnabled),
+    superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(submitterProfile.superchargeAcceptanceDepth),
     temperature: normalizeRoleTemperature(submitterProfile.temperature),
+    maxCallSeconds: normalizeRoleMaxCallSeconds(submitterProfile.maxCallSeconds),
   }));
 
   const getModelId = (roleProfile = {}) => (
@@ -1241,7 +1387,9 @@ export async function applyAutonomousProfileSelection(profileKey, userProfiles =
       validator_context_window: profile.validator.contextWindow,
       validator_max_tokens: profile.validator.maxOutputTokens,
       validator_supercharge_enabled: Boolean(profile.validator.superchargeEnabled),
+      validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(profile.validator.superchargeAcceptanceDepth),
       validator_temperature: normalizeRoleTemperature(profile.validator.temperature),
+      validator_max_call_seconds: normalizeRoleMaxCallSeconds(profile.validator.maxCallSeconds),
       assistant_provider: isRecommended ? 'openrouter' : (profile.assistant?.provider || profile.validator.provider || 'openrouter'),
       assistant_model: getModelId(profile.assistant || profile.validator),
       assistant_openrouter_provider: getOpenRouterProvider(profile.assistant || profile.validator),
@@ -1250,7 +1398,9 @@ export async function applyAutonomousProfileSelection(profileKey, userProfiles =
       assistant_context_window: (profile.assistant || profile.validator).contextWindow,
       assistant_max_tokens: (profile.assistant || profile.validator).maxOutputTokens,
       assistant_supercharge_enabled: Boolean((profile.assistant || profile.validator).superchargeEnabled),
+      assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth((profile.assistant || profile.validator).superchargeAcceptanceDepth),
       assistant_temperature: normalizeRoleTemperature((profile.assistant || profile.validator).temperature),
+      assistant_max_call_seconds: normalizeRoleMaxCallSeconds((profile.assistant || profile.validator).maxCallSeconds),
       writer_provider: isRecommended ? 'openrouter' : (writerProfile.provider || 'openrouter'),
       writer_model: getModelId(writerProfile),
       writer_openrouter_provider: getOpenRouterProvider(writerProfile),
@@ -1259,7 +1409,9 @@ export async function applyAutonomousProfileSelection(profileKey, userProfiles =
       writer_context_window: writerProfile.contextWindow,
       writer_max_tokens: writerProfile.maxOutputTokens,
       writer_supercharge_enabled: Boolean(writerProfile.superchargeEnabled),
+      writer_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(writerProfile.superchargeAcceptanceDepth),
       writer_temperature: normalizeRoleTemperature(writerProfile.temperature),
+      writer_max_call_seconds: normalizeRoleMaxCallSeconds(writerProfile.maxCallSeconds),
       high_param_provider: isRecommended ? 'openrouter' : (rigorProfile.provider || 'openrouter'),
       high_param_model: getModelId(rigorProfile),
       high_param_openrouter_provider: getOpenRouterProvider(rigorProfile),
@@ -1268,7 +1420,9 @@ export async function applyAutonomousProfileSelection(profileKey, userProfiles =
       high_param_context_window: rigorProfile.contextWindow,
       high_param_max_tokens: rigorProfile.maxOutputTokens,
       high_param_supercharge_enabled: Boolean(rigorProfile.superchargeEnabled),
+      high_param_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(rigorProfile.superchargeAcceptanceDepth),
       high_param_temperature: normalizeRoleTemperature(rigorProfile.temperature),
+      high_param_max_call_seconds: normalizeRoleMaxCallSeconds(rigorProfile.maxCallSeconds),
       critique_submitter_provider: isRecommended ? 'openrouter' : (rigorProfile.provider || 'openrouter'),
       critique_submitter_model: getModelId(rigorProfile),
       critique_submitter_openrouter_provider: getOpenRouterProvider(rigorProfile),
@@ -1277,7 +1431,9 @@ export async function applyAutonomousProfileSelection(profileKey, userProfiles =
       critique_submitter_context_window: rigorProfile.contextWindow,
       critique_submitter_max_tokens: rigorProfile.maxOutputTokens,
       critique_submitter_supercharge_enabled: Boolean(rigorProfile.superchargeEnabled),
+      critique_submitter_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(rigorProfile.superchargeAcceptanceDepth),
       critique_submitter_temperature: normalizeRoleTemperature(rigorProfile.temperature),
+      critique_submitter_max_call_seconds: normalizeRoleMaxCallSeconds(rigorProfile.maxCallSeconds),
     },
     selectedProfile: profileKey,
   });

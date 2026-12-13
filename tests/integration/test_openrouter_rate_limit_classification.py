@@ -143,7 +143,6 @@ class OpenRouterRateLimitClassificationTests(IsolatedAsyncioTestCase):
         enter(mock.patch.object(system_config, "generic_mode", False))
         enter(mock.patch.object(system_config, "agent_conversation_memory_enabled", False))
         enter(mock.patch.dict(OpenRouterClient._rate_limited_models, clear=True))
-        enter(mock.patch.dict(OpenRouterClient._model_semaphores, clear=True))
         enter(mock.patch.object(OpenRouterClient, "_free_tier_resets_at", None))
         enter(mock.patch.object(
             free_model_manager_module.free_model_manager, "_account_credits_exhausted", False

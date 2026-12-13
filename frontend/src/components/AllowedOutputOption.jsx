@@ -3,13 +3,16 @@ import UsageLevelBadge from './UsageLevelBadge';
 
 // One Allowed Outputs checkbox with its relative usage-level badge. The
 // checkbox keeps its plain output name as its accessible name and announces
-// the usage level as its description.
+// the usage level as its description. An optional `badgeSuffix` is shown inside
+// the badge, after its level, in the badge's color; it stays out of the
+// accessible name.
 export default function AllowedOutputOption({
   usageFeatureId,
   title,
   checked,
   onChange,
   disabled,
+  badgeSuffix,
   children,
 }) {
   const baseId = useId();
@@ -26,7 +29,9 @@ export default function AllowedOutputOption({
         aria-describedby={usageFeatureId ? usageId : undefined}
       />
       <span id={textId} className="allowed-output-text">{children}</span>
-      {usageFeatureId && <UsageLevelBadge id={usageId} featureId={usageFeatureId} />}
+      {usageFeatureId && (
+        <UsageLevelBadge id={usageId} featureId={usageFeatureId} labelSuffix={badgeSuffix} />
+      )}
     </label>
   );
 }

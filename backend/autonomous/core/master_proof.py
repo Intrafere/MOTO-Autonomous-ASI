@@ -487,6 +487,12 @@ class MasterProofSolver:
             self.state.scaffold_code, node.name, node.signature, submission.lean_code
         )
         problem = plan.problem
+        if plan.copied_blocks_removed:
+            logger.info(
+                "Master proof obligation %s: left out %d unchanged scaffold block(s) the reply repeated",
+                node.name,
+                plan.copied_blocks_removed,
+            )
         if not problem:
             problem = scaffold_structure_problem(
                 plan.code, self.state.root_name, required_root_signature=self.state.root_signature

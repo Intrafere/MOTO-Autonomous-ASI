@@ -170,7 +170,7 @@ export default function Stage2PaperHistory({ onCurrentSessionDataChanged, capabi
     setProofCheckTarget(paper);
   };
 
-  const startProofCheck = async (runMode) => {
+  const startProofCheck = async (runMode, runOptions = {}) => {
     const paper = proofCheckTarget;
     if (!paper) return;
     try {
@@ -180,6 +180,7 @@ export default function Stage2PaperHistory({ onCurrentSessionDataChanged, capabi
         sourceId: paper.history_id,
         scope: 'autonomous',
         runMode,
+        ...runOptions,
       });
       setProofActionMessage(`Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for paper ${paper.paper_id}.`);
       setProofCheckTarget(null);
@@ -498,6 +499,8 @@ export default function Stage2PaperHistory({ onCurrentSessionDataChanged, capabi
       {proofCheckTarget && (
         <ProofCheckModeModal
           sourceTitle={proofCheckTarget.title || proofCheckTarget.paper_id}
+          sourceType="paper"
+          sourceId={proofCheckTarget.history_id}
           busy={proofCheckStarting}
           error={proofActionMessage.startsWith('Failed') ? proofActionMessage : ''}
           onClose={() => setProofCheckTarget(null)}

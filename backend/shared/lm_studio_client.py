@@ -2,7 +2,7 @@
 LM Studio HTTP API client for generating completions and embeddings.
 
 TEMPERATURE POLICY: A completion sends a temperature only when the role sets one
-(or a duplicate submitter or Supercharge candidate is spread from it). Otherwise the
+(or a duplicate submitter copy is spread from it). Otherwise the
 field is left out and LM Studio applies the model's own inference settings.
 """
 import httpx
@@ -345,16 +345,16 @@ class LMStudioClient:
                         candidate,
                     ),
                 )
-            elif requested_model in candidates:
-                selected_model = requested_model
             else:
-                # Unsuffixed configs may only have concrete loaded `base:#`
-                # instances. If they are all busy, queue on the least-loaded
-                # concrete instance rather than sending an unloaded base ID.
+                # Every loaded copy is busy: queue on the least-loaded one, so extra
+                # calls spread over all copies instead of piling onto the first.
+                # Unsuffixed configs with only concrete `base:#` instances never
+                # send the unloaded base ID.
                 selected_model = min(
                     candidates,
                     key=lambda candidate: (
                         self._inflight_by_model.get(candidate, 0),
+                        candidate != requested_model,
                         self.split_numeric_instance_suffix(candidate)[1]
                         if self.split_numeric_instance_suffix(candidate)[1] is not None
                         else 0,

@@ -4,6 +4,7 @@
 
 import { getCloudAccessProvider } from '../utils/oauthProviders';
 import { AUTO_TRANSLATE_NAME } from '../hooks/useAutoTranslate';
+import { normalizeSuperchargeAcceptanceDepth } from '../utils/superchargeDepth';
 
 const API_BASE = import.meta.env.VITE_MOTO_API_BASE || '/api';
 const PROOF_STATUS_READY_CACHE_MS = 5000;
@@ -555,7 +556,9 @@ export const compilerAPI = {
       body.validator_openrouter_provider = validatorConfig.validator_openrouter_provider;
       body.validator_openrouter_reasoning_effort = validatorConfig.validator_openrouter_reasoning_effort || 'auto';
       body.validator_supercharge_enabled = Boolean(validatorConfig.validator_supercharge_enabled);
+      body.validator_supercharge_acceptance_depth = normalizeSuperchargeAcceptanceDepth(validatorConfig.validator_supercharge_acceptance_depth);
       body.validator_temperature = validatorConfig.validator_temperature ?? null;
+      body.validator_max_call_seconds = validatorConfig.validator_max_call_seconds ?? null;
     }
 
     const response = await fetch(`${API_BASE}/compiler/critique-paper`, {
@@ -647,6 +650,48 @@ export const autonomousAPI = {
       { cache: 'no-store' },
       'Failed to get autonomous status',
     );
+  },
+
+  // 24/7 Director: state, decision history, and verified solution (if any)
+  async getDirector() {
+    return requestJson(
+      `${API_BASE}/auto-research/director`,
+      { cache: 'no-store' },
+      'Failed to get the Director status',
+    );
+  },
+
+  // Earlier Director episodes and what each one's (retired) session produced
+  async getDirectorEpisodes() {
+    return requestJson(
+      `${API_BASE}/auto-research/director/episodes`,
+      { cache: 'no-store' },
+      'Failed to get the earlier Director episodes',
+    );
+  },
+
+  async getDirectorEpisodeBrainstorm(sessionId, topicId) {
+    return requestJson(
+      `${API_BASE}/auto-research/director/episodes/${encodeURIComponent(sessionId)}/brainstorm/${encodeURIComponent(topicId)}`,
+      { cache: 'no-store' },
+      'Failed to get the earlier episode brainstorm',
+    );
+  },
+
+  async setDirectorOptions(body) {
+    return requestJson(`${API_BASE}/auto-research/director/options`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }, 'Failed to save the Director options');
+  },
+
+  async controlDirector(action) {
+    return requestJson(`${API_BASE}/auto-research/director/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    }, 'Failed to update the Director');
   },
 
   // Get all brainstorms
@@ -780,6 +825,9 @@ export const autonomousAPI = {
     scope = 'autonomous',
     runMode = 'one_round',
     proofRuntimeConfig = null,
+    proofModelOverride = null,
+    validatorModelOverride = null,
+    noDiscoveryRoundLimit = null,
   }) {
     if (!PROOF_RUN_MODES.has(runMode)) {
       throw new MotoApiError(`Unsupported proof run mode: ${runMode}`, {
@@ -793,6 +841,16 @@ export const autonomousAPI = {
     };
     if (proofRuntimeConfig) {
       body.proof_runtime_config = proofRuntimeConfig;
+    }
+    if (proofModelOverride) {
+      body.proof_model_override = proofModelOverride;
+    }
+    if (validatorModelOverride) {
+      body.validator_model_override = validatorModelOverride;
+    }
+    // Continuous runs only; 0 means no limit, null keeps the backend default.
+    if (runMode === 'loop_with_pruning' && Number.isInteger(noDiscoveryRoundLimit) && noDiscoveryRoundLimit >= 0) {
+      body.no_discovery_round_limit = noDiscoveryRoundLimit;
     }
     const data = await requestProofRunJson('/proofs/check', {
       method: 'POST',
@@ -1267,7 +1325,9 @@ export const autonomousAPI = {
       body.validator_openrouter_provider = validatorConfig.validator_openrouter_provider;
       body.validator_openrouter_reasoning_effort = validatorConfig.validator_openrouter_reasoning_effort || 'auto';
       body.validator_supercharge_enabled = Boolean(validatorConfig.validator_supercharge_enabled);
+      body.validator_supercharge_acceptance_depth = normalizeSuperchargeAcceptanceDepth(validatorConfig.validator_supercharge_acceptance_depth);
       body.validator_temperature = validatorConfig.validator_temperature ?? null;
+      body.validator_max_call_seconds = validatorConfig.validator_max_call_seconds ?? null;
     }
     
     const response = await fetch(`${API_BASE}/auto-research/paper/${paperId}/critique`, {
@@ -1313,7 +1373,9 @@ export const autonomousAPI = {
       body.validator_openrouter_provider = validatorConfig.validator_openrouter_provider;
       body.validator_openrouter_reasoning_effort = validatorConfig.validator_openrouter_reasoning_effort || 'auto';
       body.validator_supercharge_enabled = Boolean(validatorConfig.validator_supercharge_enabled);
+      body.validator_supercharge_acceptance_depth = normalizeSuperchargeAcceptanceDepth(validatorConfig.validator_supercharge_acceptance_depth);
       body.validator_temperature = validatorConfig.validator_temperature ?? null;
+      body.validator_max_call_seconds = validatorConfig.validator_max_call_seconds ?? null;
     }
 
     const response = await fetch(
@@ -1358,7 +1420,9 @@ export const autonomousAPI = {
       body.validator_openrouter_provider = validatorConfig.validator_openrouter_provider;
       body.validator_openrouter_reasoning_effort = validatorConfig.validator_openrouter_reasoning_effort || 'auto';
       body.validator_supercharge_enabled = Boolean(validatorConfig.validator_supercharge_enabled);
+      body.validator_supercharge_acceptance_depth = normalizeSuperchargeAcceptanceDepth(validatorConfig.validator_supercharge_acceptance_depth);
       body.validator_temperature = validatorConfig.validator_temperature ?? null;
+      body.validator_max_call_seconds = validatorConfig.validator_max_call_seconds ?? null;
     }
     
     const response = await fetch(`${API_BASE}/auto-research/final-answer-library/${answerId}/critique`, {
@@ -1700,6 +1764,25 @@ export const workflowAPI = {
   },
 };
 
+// Estimated spend at the user's own prices (reporting only, never a limit)
+export const spendAPI = {
+  async getSpend() {
+    return requestJson(`${API_BASE}/spend`, { cache: 'no-store' }, 'Failed to get spend');
+  },
+
+  async setSpendSettings(body) {
+    return requestJson(`${API_BASE}/spend/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }, 'Failed to save spend settings');
+  },
+
+  async resetSpend() {
+    return requestJson(`${API_BASE}/spend/reset`, { method: 'POST' }, 'Failed to reset spend');
+  },
+};
+
 export const connectivityAPI = {
   async getStatus() {
     const response = await fetch(`${API_BASE}/connectivity/status`);
@@ -1715,6 +1798,55 @@ export const connectivityAPI = {
     });
     if (!response.ok) await throwFromResponse(response, 'Failed to update connectivity toggles');
     return response.json();
+  },
+};
+
+// Desktop-only Save chat logs: the setting, saved runs, and submission export.
+export const chatLogsAPI = {
+  async getSettings() {
+    const response = await fetch(`${API_BASE}/chat-logs/settings`);
+    if (!response.ok) await throwFromResponse(response, 'Failed to load the Save chat logs setting');
+    return response.json();
+  },
+
+  async setCaptureEnabled(captureEnabled) {
+    const response = await fetch(`${API_BASE}/chat-logs/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ capture_enabled: Boolean(captureEnabled) }),
+    });
+    if (!response.ok) await throwFromResponse(response, 'Failed to save the Save chat logs setting');
+    return response.json();
+  },
+
+  async listRuns() {
+    const response = await fetch(`${API_BASE}/chat-logs/runs`);
+    if (!response.ok) await throwFromResponse(response, 'Failed to list saved chat logs');
+    return response.json();
+  },
+
+  async exportRuns(request) {
+    const response = await fetch(`${API_BASE}/chat-logs/export`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    if (!response.ok) await throwFromResponse(response, 'Failed to build the chat-log package');
+    return response.json();
+  },
+
+  async downloadExport(fileName) {
+    const response = await fetch(`${API_BASE}/chat-logs/exports/${encodeURIComponent(fileName)}`);
+    if (!response.ok) await throwFromResponse(response, 'Failed to download the chat-log package');
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
   },
 };
 
@@ -2138,10 +2270,15 @@ export const vllmAPI = {
     return postVllm('test', vllmRequestBody(options), 'Failed to check the vLLM servers');
   },
 
-  async saveConfig({ clearApiKey = false, ...options } = {}) {
+  // modelSettings (per-model reasoning) is sent only when given; omitted keeps the saved ones.
+  async saveConfig({ clearApiKey = false, modelSettings, ...options } = {}) {
     return postVllm(
       'config',
-      { ...vllmRequestBody(options), clear_api_key: Boolean(clearApiKey) },
+      {
+        ...vllmRequestBody(options),
+        clear_api_key: Boolean(clearApiKey),
+        ...(Array.isArray(modelSettings) ? { model_settings: modelSettings } : {}),
+      },
       'Failed to save the vLLM setup',
     );
   },
@@ -2149,6 +2286,58 @@ export const vllmAPI = {
   async clear() {
     const response = await fetch(`${API_BASE}/cloud-access/vllm`, { method: 'DELETE' });
     if (!response.ok) await throwFromResponse(response, 'Failed to remove the vLLM setup');
+    return response.json();
+  },
+};
+
+// OpenAI-compatible endpoints (manual setup in OpenRouter & Cloud Subscriptions). Keys travel only in
+// request bodies and are never returned by any of these routes.
+const OPENAI_COMPATIBLE_BASE = `${API_BASE}/cloud-access/openai-compatible`;
+
+export const openAICompatibleAPI = {
+  async getStatus() {
+    const response = await fetch(`${OPENAI_COMPATIBLE_BASE}/status`, { cache: 'no-store' });
+    if (!response.ok) await throwFromResponse(response, 'Failed to get the OpenAI-compatible endpoints');
+    return response.json();
+  },
+
+  async getModels() {
+    const response = await fetch(`${OPENAI_COMPATIBLE_BASE}/models`, { cache: 'no-store' });
+    if (!response.ok) await throwFromResponse(response, 'Failed to get the OpenAI-compatible models');
+    return response.json();
+  },
+
+  // Reads an endpoint's model list; stores nothing. Without apiKey the saved key
+  // of endpointId (if any) is used.
+  async getCatalog({ baseUrl, apiKey = '', endpointId = '' } = {}) {
+    const response = await fetch(`${OPENAI_COMPATIBLE_BASE}/catalog`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        base_url: baseUrl,
+        ...(apiKey ? { api_key: apiKey } : {}),
+        ...(endpointId ? { endpoint_id: endpointId } : {}),
+      }),
+    });
+    if (!response.ok) await throwFromResponse(response, 'Failed to load the endpoint model list');
+    return response.json();
+  },
+
+  async saveConfig({ endpoints = [], keys = {}, clearKeys = [] } = {}) {
+    const response = await fetch(`${OPENAI_COMPATIBLE_BASE}/config`, {
+      method: 'PUT',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoints, keys, clear_keys: clearKeys }),
+    });
+    if (!response.ok) await throwFromResponse(response, 'Failed to save the OpenAI-compatible endpoints');
+    return response.json();
+  },
+
+  async clear() {
+    const response = await fetch(OPENAI_COMPATIBLE_BASE, { method: 'DELETE' });
+    if (!response.ok) await throwFromResponse(response, 'Failed to remove the OpenAI-compatible endpoints');
     return response.json();
   },
 };

@@ -669,6 +669,9 @@ class HighParamSubmitter:
     async def _broadcast(self, event: str, data: Dict[str, Any]) -> None:
         if not self.websocket_broadcaster:
             return
+        # Live Activity names the proof model that made the work.
+        if not data.get("proof_model"):
+            data = {**data, "proof_model": data.get("competitor_model") or self.model_name}
         try:
             await self.websocket_broadcaster(event, data)
         except Exception as exc:
@@ -1426,7 +1429,9 @@ class HighParamSubmitter:
                         context_window=route.context_window,
                         max_output_tokens=route.max_output_tokens,
                         supercharge_enabled=route.supercharge_enabled,
+                        supercharge_acceptance_depth=route.supercharge_acceptance_depth,
                         temperature=route.temperature,
+                        max_call_seconds=route.max_call_seconds,
                     ))
                     secondary = ProofFormalizationAgent(
                         model_id=route.model_id,

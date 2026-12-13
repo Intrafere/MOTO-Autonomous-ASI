@@ -27,6 +27,7 @@ const SNAKE_ROLE = {
   context_window: 131072,
   max_output_tokens: 25000,
   temperature: 0.7,
+  max_call_seconds: 600,
 };
 
 const CAMEL_ROLE = {
@@ -38,6 +39,7 @@ const CAMEL_ROLE = {
   contextWindow: 131072,
   maxOutputTokens: 25000,
   temperature: 0.7,
+  maxCallSeconds: 600,
 };
 
 describe('role conversion', () => {
@@ -64,6 +66,7 @@ describe('role conversion', () => {
       context_window: 32768,
       max_output_tokens: 4096,
       temperature: null,
+      max_call_seconds: null,
     });
   });
 
@@ -95,7 +98,9 @@ describe('role conversion', () => {
   });
 
   test('payload sanitizers keep exactly the backend fields', () => {
-    expect(sanitizeRolePayload({ ...SNAKE_ROLE, supercharge_enabled: true, extra: 1 })).toEqual(SNAKE_ROLE);
+    expect(sanitizeRolePayload({
+      ...SNAKE_ROLE, supercharge_enabled: true, supercharge_acceptance_depth: 4, extra: 1,
+    })).toEqual(SNAKE_ROLE);
     expect(sanitizeRolePayload(null)).toBeNull();
     expect(sanitizeLanguagePayload({ key: 'fr', name: 'French', proficiency: 'uncertain' })).toEqual({
       key: 'fr', name: 'French', custom: false,
@@ -155,6 +160,7 @@ describe('copy from Autonomous Research settings', () => {
         contextWindow: 200000,
         maxOutputTokens: 40000,
         superchargeEnabled: true,
+        superchargeAcceptanceDepth: 4,
       },
       {
         submitterId: 2,
@@ -176,6 +182,7 @@ describe('copy from Autonomous Research settings', () => {
       validator_context_window: 400000,
       validator_max_tokens: 64000,
       validator_supercharge_enabled: true,
+      validator_supercharge_acceptance_depth: 4,
       validator_temperature: 0.4,
       writer_model: 'ignored',
     },
@@ -193,6 +200,7 @@ describe('copy from Autonomous Research settings', () => {
         contextWindow: 200000,
         maxOutputTokens: 40000,
         temperature: null,
+        maxCallSeconds: null,
       },
       validator: {
         provider: 'openrouter',
@@ -203,6 +211,7 @@ describe('copy from Autonomous Research settings', () => {
         contextWindow: 400000,
         maxOutputTokens: 64000,
         temperature: 0.4,
+        maxCallSeconds: null,
       },
     });
   });

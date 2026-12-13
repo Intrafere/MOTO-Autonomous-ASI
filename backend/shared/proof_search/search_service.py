@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,8 @@ from backend.shared.proof_search.syntheticlib4_sources import (
 )
 from backend.shared.syntheticlib4_client import SyntheticLib4Client, syntheticlib4_client
 
+logger = logging.getLogger(__name__)
+
 
 class ProofSearchService:
     """Coordinates source normalization and the local SQLite proof-search index."""
@@ -36,6 +39,9 @@ class ProofSearchService:
         self._explicit_index_path = Path(index_path) if index_path else None
         self._syntheticlib4_source = syntheticlib4_source or syntheticlib4_client
         self._lock = asyncio.Lock()
+        self._corpus_counts: tuple[Path, dict[str, int]] | None = None
+        self._corpus_counts_task: asyncio.Task[None] | None = None
+        self._corpus_counts_failure: tuple[Path, str] | None = None
 
     @property
     def index_path(self) -> Path:
@@ -60,6 +66,44 @@ class ProofSearchService:
             ProofSearchIndexer(self.index_path).overview,
             None if include_disabled else default_proof_search_corpora(),
         )
+
+    def cached_corpus_counts(self) -> dict[str, int] | None:
+        """Return the last counted records per corpus from memory, or None if not yet counted.
+
+        Fast status routes read this instead of ``overview()``, which may walk the
+        proof stores and rebuild the index. Call ``refresh_corpus_counts_in_background()``
+        to bring it up to date off the request path.
+        """
+        cached = self._corpus_counts
+        if cached is None or cached[0] != self.index_path:
+            return None
+        return dict(cached[1])
+
+    def corpus_count_refresh_failure(self) -> str | None:
+        """Return the error type of the latest failed count refresh for the active index, if any."""
+        failure = self._corpus_counts_failure
+        if failure is None or failure[0] != self.index_path:
+            return None
+        return failure[1]
+
+    def refresh_corpus_counts_in_background(self) -> None:
+        """Start one background index-freshness check and recount unless one is running."""
+        if self._corpus_counts_task is not None and not self._corpus_counts_task.done():
+            return
+        self._corpus_counts_task = asyncio.get_running_loop().create_task(self._refresh_corpus_counts())
+
+    async def _refresh_corpus_counts(self) -> None:
+        index_path = self.index_path
+        try:
+            await self._ensure_index()
+            counts = await asyncio.to_thread(ProofSearchIndexer(index_path).corpus_counts)
+        except Exception as exc:
+            # Keep the previous counts; the next status read schedules another refresh.
+            logger.warning("Proof-search corpus count refresh failed: %s", type(exc).__name__)
+            self._corpus_counts_failure = (index_path, type(exc).__name__)
+            return
+        self._corpus_counts = (index_path, counts)
+        self._corpus_counts_failure = None
 
     async def search(
         self,

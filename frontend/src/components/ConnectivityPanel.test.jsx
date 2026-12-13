@@ -85,6 +85,27 @@ describe('ConnectivityPanel', () => {
     expect(screen.queryByRole('button', { name: /vLLM/ })).not.toBeInTheDocument();
   });
 
+  test('has no separate OpenAI-compatible row; a set-up endpoint lights the cloud row', () => {
+    render(
+      <ConnectivityPanel
+        appMode="autonomous"
+        developerModeEnabled={false}
+        connectivityStatus={{
+          ...connectivityStatus,
+          inference: {
+            ...connectivityStatus.inference,
+            openrouter_oauth: { status: 'inactive' },
+            openai_compatible: { status: 'ACTIVE', active: true },
+          },
+        }}
+        capabilities={{ lmStudioEnabled: true, openaiCompatibleAvailable: true }}
+        onModeChange={vi.fn()}
+      />
+    );
+    expect(screen.queryByRole('button', { name: /^OpenAI-Compatible/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /OpenRouter & Cloud Subscriptions/ })).toHaveTextContent('ACTIVE');
+  });
+
   test('titles the skills section without the old Connectivity suffix', () => {
     render(
       <ConnectivityPanel
@@ -96,8 +117,8 @@ describe('ConnectivityPanel', () => {
       />
     );
 
-    expect(screen.getByText('Skills And Enhancements')).toBeInTheDocument();
-    expect(screen.queryByText(/Skills And Enhancements Connectivity/i)).not.toBeInTheDocument();
+    expect(screen.getByText('Agent Tools')).toBeInTheDocument();
+    expect(screen.queryByText(/Agent Tools Connectivity/i)).not.toBeInTheDocument();
     expect(screen.getByText('Inference Connectivity')).toBeInTheDocument();
   });
 

@@ -31,6 +31,7 @@ import {
   formatValidatorDecisionActivity,
   getActivityIdentity,
   normalizeActivityEvent,
+  withProofModel,
 } from '../../utils/activityNormalization';
 import { formatProofLeanResponse } from '../../utils/proofLeanResponse';
 import '../settings-common.css';
@@ -567,7 +568,8 @@ export default function AggregatorLogs({ providerActivity = [] }) {
     return maxRounds > 1 ? `Proof round ${round}/${maxRounds} discovery` : 'Proof discovery';
   };
 
-  const formatProofEvent = (eventName, data = {}) => {
+  const formatProofEvent = (eventName, data = {}) => withProofModel(formatProofEventText(eventName, data), data, eventName);
+  const formatProofEventText = (eventName, data = {}) => {
     switch (eventName) {
       case 'proof_check_started':
         return 'Proof check started for the manual Aggregator database';

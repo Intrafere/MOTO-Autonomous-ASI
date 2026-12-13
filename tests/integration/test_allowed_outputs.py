@@ -321,11 +321,13 @@ class AllowedOutputRouteTests(IsolatedAsyncioTestCase):
             high_param_context_size=3000,
             high_param_max_output_tokens=300,
             high_param_supercharge_enabled=True,
+            high_param_supercharge_acceptance_depth=7,
             validator_provider="openai_codex_oauth",
             validator_openrouter_provider="ValidatorHost",
             validator_openrouter_reasoning_effort="xhigh",
             validator_lm_studio_fallback="validator-fallback",
             validator_supercharge_enabled=True,
+            validator_supercharge_acceptance_depth=2,
         )
         configured_roles = {}
         stage_calls = {}
@@ -359,6 +361,7 @@ class AllowedOutputRouteTests(IsolatedAsyncioTestCase):
         self.assertEqual(proof_role.context_window, 3000)
         self.assertEqual(proof_role.max_output_tokens, 300)
         self.assertTrue(proof_role.supercharge_enabled)
+        self.assertEqual(proof_role.supercharge_acceptance_depth, 7)
         proof_validator_role = configured_roles["autonomous_proof_novelty_compiler_aggregator"]
         self.assertEqual(proof_validator_role.provider, request.validator_provider)
         self.assertEqual(proof_validator_role.model_id, request.validator_model)
@@ -377,6 +380,7 @@ class AllowedOutputRouteTests(IsolatedAsyncioTestCase):
         self.assertEqual(proof_validator_role.context_window, request.validator_context_size)
         self.assertEqual(proof_validator_role.max_output_tokens, request.validator_max_output_tokens)
         self.assertTrue(proof_validator_role.supercharge_enabled)
+        self.assertEqual(proof_validator_role.supercharge_acceptance_depth, 2)
         self.assertNotIn("autonomous_proof_novelty", configured_roles)
         self.assertEqual(stage_calls["role_suffix_override"], "compiler_aggregator")
         self.assertEqual(stage_calls["submitter_model"], "rigor-model")

@@ -1,16 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { api, openRouterAPI } from '../../services/api';
-import useCloudAccessProviders from '../../hooks/useCloudAccessProviders';
-import { refreshOpenRouterCredentialState } from '../../utils/credentialProviderRefresh';
+import useRoleModelChoices, { sameModelRoute, shouldAutoFillRole } from '../../hooks/useRoleModelChoices';
 import { getStoredAutonomousSettings } from '../../utils/autonomousProfiles';
-import { isCloudAccessProvider } from '../../utils/oauthProviders';
-import {
-  computeCloudProviderAutoSettings,
-  computeOpenRouterAutoSettings,
-  findOpenRouterModel,
-  hasEndpointMetadata,
-  normalizeProviderData,
-} from '../../utils/openRouterSelection';
 import CloudProviderModelErrors from '../CloudProviderModelErrors';
 import { RoleModelEditor } from '../RoleModelEditor';
 import {
@@ -44,18 +34,6 @@ const ROLE_SLOTS = [
   { slot: 'validator', title: TRANSLATOR_VALIDATOR_TITLE },
 ];
 
-function sameModelRoute(left = {}, right = {}) {
-  return left.provider === right.provider
-    && left.modelId === right.modelId
-    && (left.openrouterProvider || null) === (right.openrouterProvider || null);
-}
-
-function shouldAutoFill(previous = {}, next = {}) {
-  return (next.provider === 'openrouter' || isCloudAccessProvider(next.provider))
-    && Boolean(next.modelId)
-    && !sameModelRoute(previous, next);
-}
-
 // Translator models tab: a local draft of the translator submitter and validator
 // that is saved explicitly. Model lists load like the other settings panels.
 export default function TranslatorModelsPanel({
@@ -76,28 +54,22 @@ export default function TranslatorModelsPanel({
   const [errors, setErrors] = useState([]);
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(false);
-  const [lmStudioModels, setLmStudioModels] = useState([]);
-  const [openRouterModels, setOpenRouterModels] = useState([]);
-  const [hasOpenRouterKey, setHasOpenRouterKey] = useState(false);
-  const [modelProviders, setModelProviders] = useState({});
   // Slots whose context/max output auto-fill is still loading. Save waits for them, so a
   // saved role never pairs a new model with the previous model's limits.
   const [autoFillPending, setAutoFillPending] = useState({});
   const mountedRef = useRef(false);
   const draftRef = useRef(draft);
-  const openRouterModelsRef = useRef(openRouterModels);
-  const modelProvidersRef = useRef(modelProviders);
   const autoFillTokensRef = useRef({});
   draftRef.current = draft;
-  openRouterModelsRef.current = openRouterModels;
 
-  const cloudProviders = useCloudAccessProviders({
-    capabilities,
-    refreshToken: credentialStatusRefreshToken,
-    logContext: LOG_CONTEXT,
-  });
-  const cloudProvidersRef = useRef(cloudProviders);
-  cloudProvidersRef.current = cloudProviders;
+  const {
+    lmStudioModels,
+    openRouterModels,
+    hasOpenRouterKey,
+    modelProviders,
+    cloudProviders,
+    computeAutoSettings,
+  } = useRoleModelChoices({ capabilities, credentialStatusRefreshToken, logContext: LOG_CONTEXT });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -117,93 +89,6 @@ export default function TranslatorModelsPanel({
     });
     setAutoFillPending({});
   }, [baseline]);
-
-  useEffect(() => {
-    let isCurrent = true;
-    const loadOpenRouter = async () => {
-      try {
-        const status = await openRouterAPI.getApiKeyStatus();
-        if (!isCurrent) return;
-        const hasKey = Boolean(status?.has_key);
-        setHasOpenRouterKey(hasKey);
-        if (hasKey) {
-          const result = await openRouterAPI.getModels(null, false);
-          if (isCurrent) {
-            setOpenRouterModels(result?.models || []);
-          }
-        }
-      } catch (error) {
-        console.error(`Failed to load OpenRouter state for ${LOG_CONTEXT}:`, error);
-      }
-    };
-    const loadLmStudio = async () => {
-      if (!lmStudioEnabled) return;
-      try {
-        const result = await api.getModels();
-        if (isCurrent) {
-          setLmStudioModels(Array.isArray(result?.models) ? result.models : (Array.isArray(result) ? result : []));
-        }
-      } catch (error) {
-        console.error(`Failed to load LM Studio models for ${LOG_CONTEXT}:`, error);
-      }
-    };
-    loadOpenRouter();
-    loadLmStudio();
-    return () => {
-      isCurrent = false;
-    };
-  }, [lmStudioEnabled]);
-
-  useEffect(() => {
-    if (credentialStatusRefreshToken <= 0) {
-      return undefined;
-    }
-    let isCurrent = true;
-    refreshOpenRouterCredentialState({
-      freeOnly: false,
-      setHasOpenRouterKey,
-      setOpenRouterModels,
-      shouldApply: () => isCurrent,
-      logContext: LOG_CONTEXT,
-    });
-    return () => {
-      isCurrent = false;
-    };
-  }, [credentialStatusRefreshToken]);
-
-  // Endpoint metadata is kept in memory only, and reused only when it carries endpoints.
-  const fetchProvidersForModel = async (modelId) => {
-    const cached = modelProvidersRef.current[modelId];
-    if (hasEndpointMetadata(cached)) {
-      return cached;
-    }
-    try {
-      const result = await openRouterAPI.getProviders(modelId);
-      const data = normalizeProviderData(result);
-      if (hasEndpointMetadata(result) && mountedRef.current) {
-        modelProvidersRef.current = { ...modelProvidersRef.current, [modelId]: data };
-        setModelProviders(modelProvidersRef.current);
-      }
-      return data;
-    } catch (error) {
-      console.error(`Failed to fetch OpenRouter hosts for ${LOG_CONTEXT}:`, error);
-      return null;
-    }
-  };
-
-  const computeAutoSettings = async (config) => {
-    if (config.provider === 'openrouter') {
-      const model = findOpenRouterModel(openRouterModelsRef.current, config.modelId);
-      if (!model) return null;
-      const providerData = await fetchProvidersForModel(config.modelId);
-      return computeOpenRouterAutoSettings(model, providerData, config.openrouterProvider || null);
-    }
-    if (isCloudAccessProvider(config.provider)) {
-      const model = cloudProvidersRef.current.modelsFor(config.provider).find((item) => item.id === config.modelId);
-      return model ? computeCloudProviderAutoSettings(config.provider, model) : null;
-    }
-    return null;
-  };
 
   const markAutoFillPending = (slot, pending) => {
     setAutoFillPending((current) => (
@@ -261,7 +146,7 @@ export default function TranslatorModelsPanel({
     const previous = draftRef.current[slot];
     setDraft((current) => ({ ...current, [slot]: nextRole }));
     clearFeedback();
-    if (shouldAutoFill(previous, nextRole)) {
+    if (shouldAutoFillRole(previous, nextRole)) {
       applyAutoFill(slot, nextRole);
     } else if (!sameModelRoute(previous, nextRole)) {
       cancelAutoFill(slot);

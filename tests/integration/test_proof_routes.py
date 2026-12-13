@@ -1282,7 +1282,10 @@ class ProofSourceAdapterTests(IsolatedAsyncioTestCase):
                 mock.patch.object(
                     proofs_route,
                     "proof_database",
-                    mock.Mock(_base_dir=active_proofs),
+                    mock.Mock(
+                        _base_dir=active_proofs,
+                        stores_in=lambda directory: Path(directory) == active_proofs,
+                    ),
                 ),
             ):
                 adapter = await proofs_route._resolve_proof_source_adapter(request)

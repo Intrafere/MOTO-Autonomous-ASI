@@ -32,7 +32,7 @@ export function resolveOpenRouterKeyPresence(status) {
 }
 
 function connectedLabel(provider) {
-  if (provider.authKind === 'local_server') {
+  if (provider.authKind === 'local_server' || provider.authKind === 'custom_endpoint') {
     return `${provider.label} is set up`;
   }
   return provider.authKind === 'api_key'

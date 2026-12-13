@@ -4,6 +4,7 @@
  * Compiler settings expose Writing and Rigor & Proofs roles.
  * Now supports per-role OpenRouter model selection with provider and fallback options.
  */
+import ChatLogSettingsSection from '../ChatLogSettingsSection';
 import React, { useState, useEffect, useRef, useId } from 'react';
 import { openRouterAPI, api, autonomousAPI } from '../../services/api';
 import {
@@ -43,13 +44,20 @@ import CloudProviderModelErrors from '../CloudProviderModelErrors';
 import CloudReasoningControl from '../CloudReasoningControl';
 import TokenCountNote from '../TokenCountNote';
 import RoleAdvancedSettings, { AdvancedLast } from '../RoleAdvancedSettings';
-import { normalizeRoleTemperature } from '../../utils/roleTemperature';
+import { duplicateTemperatureVariants, normalizeRoleTemperature } from '../../utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from '../../utils/roleMaxCallTime';
+import { normalizeSuperchargeAcceptanceDepth } from '../../utils/superchargeDepth';
+import SuperchargeControl from '../SuperchargeControl';
 import HelpTooltip from '../HelpTooltip';
 import HighlightedModelsSidebar from '../HighlightedModelsSidebar';
 import OpenRouterFreeModelsControl from '../OpenRouterFreeModelsControl';
 import ProofStrengthBadge from '../ProofStrengthBadge';
 import UsageLevelBadge from '../UsageLevelBadge';
-import { publishProofSettings, subscribeToProofSettings } from '../../utils/proofRuntimeSettings';
+import {
+  buildProofSettingsPayload,
+  publishProofSettings,
+  subscribeToProofSettings,
+} from '../../utils/proofRuntimeSettings';
 import RawSettingsEditor from '../RawSettingsEditor';
 import { readBooleanStorage } from '../../utils/safeStorage';
 import './AutonomousResearch.css';
@@ -57,7 +65,6 @@ import '../settings-common.css';
 
 const RAW_VIEW_EXIT_WARNING = 'Switching back to the GUI view will restore your last GUI settings/profile and discard raw-only changes. Continue?';
 const formatRawSettings = (value) => JSON.stringify(value, null, 2);
-const SUPERCHARGE_TOOLTIP = 'Supercharge makes this role generate 4 full answer attempts, then run a 5th same-model call to choose or synthesize the best final answer. It uses 5x the API calls, so it is about 5x slower and 5x more costly, but can produce more intelligent answers.';
 const LEGACY_WRITER_PROFILE_KEY = ['high', 'Context'].join('');
 
 // ModelSelector component - extracted outside to prevent recreation on every render
@@ -74,7 +81,10 @@ const ModelSelector = ({
   onFallbackChange,
   temperature = null,
   onTemperatureChange,
+  maxCallSeconds = null,
+  onMaxCallSecondsChange,
   showDuplicateTemperatureNote = false,
+  temperatureVariant = 0,
   section = 'main',
   roleName = '',
   lmStudioModels,
@@ -108,11 +118,14 @@ const ModelSelector = ({
       roleName={roleName}
       temperature={temperature}
       onTemperatureChange={onTemperatureChange}
+      maxCallSeconds={maxCallSeconds}
+      onMaxCallSecondsChange={onMaxCallSecondsChange}
       provider={effectiveProvider}
       modelId={modelId}
-      openRouterModel={effectiveProvider === 'openrouter' ? currentModels.find((m) => m.id === modelId) : null}
+      openRouterModel={effectiveProvider === 'openrouter' || isCloudAccessProvider(effectiveProvider) ? currentModels.find((m) => m.id === modelId) : null}
       disabled={isRunning}
       showDuplicateNote={showDuplicateTemperatureNote}
+      temperatureVariant={temperatureVariant}
       localFallbackAvailable={lmStudioEnabled}
     >
       {effectiveProvider === 'openrouter' && (
@@ -318,7 +331,9 @@ const RoleConfig = ({
   const contextWindow = localConfig[`${rolePrefix}_context_window`] ?? '';
   const maxTokens = localConfig[`${rolePrefix}_max_tokens`] ?? '';
   const superchargeEnabled = Boolean(localConfig[`${rolePrefix}_supercharge_enabled`]);
+  const superchargeAcceptanceDepth = normalizeSuperchargeAcceptanceDepth(localConfig[`${rolePrefix}_supercharge_acceptance_depth`]);
   const temperature = normalizeRoleTemperature(localConfig[`${rolePrefix}_temperature`]);
+  const maxCallSeconds = normalizeRoleMaxCallSeconds(localConfig[`${rolePrefix}_max_call_seconds`]);
 
   return (
     <div
@@ -356,6 +371,8 @@ const RoleConfig = ({
             onFallbackChange={(f) => handleChange(`${rolePrefix}_lm_studio_fallback`, f)}
             temperature={temperature}
             onTemperatureChange={(value) => handleChange(`${rolePrefix}_temperature`, value)}
+            maxCallSeconds={maxCallSeconds}
+            onMaxCallSecondsChange={(value) => handleChange(`${rolePrefix}_max_call_seconds`, value)}
             lmStudioModels={lmStudioModels}
             openRouterModels={openRouterModels}
             cloudProviders={cloudProviders}
@@ -396,26 +413,13 @@ const RoleConfig = ({
           />
         </div>
 
-        <div className="settings-row settings-row--inline-checkbox">
-          <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-            <input
-              type="checkbox"
-              checked={superchargeEnabled}
-              onChange={(e) => handleChange(`${rolePrefix}_supercharge_enabled`, e.target.checked)}
-              disabled={isRunning || disabled}
-            />
-            <HelpTooltip
-              label="Learn about Supercharge"
-              buttonContent="Supercharge"
-              buttonClassName="help-tooltip-btn--text"
-              popupClassName="help-tooltip-popup--fixed"
-              useFixedPosition
-            >
-              {SUPERCHARGE_TOOLTIP}
-            </HelpTooltip>
-          </label>
-          <UsageLevelBadge featureId="roles.supercharge" />
-        </div>
+        <SuperchargeControl
+          enabled={superchargeEnabled}
+          depth={superchargeAcceptanceDepth}
+          disabled={isRunning || disabled}
+          onEnabledChange={(checked) => handleChange(`${rolePrefix}_supercharge_enabled`, checked)}
+          onDepthChange={(value) => handleChange(`${rolePrefix}_supercharge_acceptance_depth`, value)}
+        />
       </AdvancedLast>
     </div>
   );
@@ -426,7 +430,8 @@ const COMPETITION_FIELDS = {
   max_tokens: 'max_tokens', openrouter_provider: 'openrouter_provider',
   openrouter_reasoning_effort: 'openrouter_reasoning_effort',
   lm_studio_fallback: 'lm_studio_fallback_id', supercharge_enabled: 'supercharge_enabled',
-  temperature: 'temperature',
+  supercharge_acceptance_depth: 'supercharge_acceptance_depth',
+  temperature: 'temperature', max_call_seconds: 'max_call_seconds',
 };
 
 // primaryRoleHandlers are the Rigor & Proofs role handlers: the primary card edits that role directly.
@@ -612,6 +617,7 @@ const AutonomousResearchSettings = ({
       submitterId: idx + 1,
       openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(c.openrouterReasoningEffort || c.openrouter_reasoning_effort, c.provider),
       temperature: normalizeRoleTemperature(c.temperature),
+      maxCallSeconds: normalizeRoleMaxCallSeconds(c.maxCallSeconds),
     }));
   };
 
@@ -625,6 +631,7 @@ const AutonomousResearchSettings = ({
   const [localConfig, setLocalConfig] = useState(() => ({ ...config }));
   const numSubmittersRef = useRef(numSubmitters);
   const submitterConfigsRef = useRef(submitterConfigs);
+  const submitterTemperatureVariants = duplicateTemperatureVariants(submitterConfigs.slice(0, numSubmitters));
   const localConfigRef = useRef(localConfig);
 
   useEffect(() => {
@@ -1319,7 +1326,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         contextWindow: template?.contextWindow,
         maxOutputTokens: template?.maxOutputTokens,
         superchargeEnabled: Boolean(template?.superchargeEnabled),
+        superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(template?.superchargeAcceptanceDepth),
         temperature: normalizeRoleTemperature(template?.temperature),
+        maxCallSeconds: normalizeRoleMaxCallSeconds(template?.maxCallSeconds),
       });
     }
     const slicedConfigs = newConfigs.slice(0, count);
@@ -1522,7 +1531,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         contextWindow: main.contextWindow,
         maxOutputTokens: main.maxOutputTokens,
         superchargeEnabled: Boolean(main.superchargeEnabled),
+        superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(main.superchargeAcceptanceDepth),
         temperature: normalizeRoleTemperature(main.temperature),
+        maxCallSeconds: normalizeRoleMaxCallSeconds(main.maxCallSeconds),
       }));
       markProfileAsCustom();
       setSubmitterConfigs(newConfigs);
@@ -1560,15 +1571,23 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
       const leanEnabled = latestProofStatus
         ? Boolean(latestProofStatus.lean4_user_enabled ?? latestProofStatus.lean4_enabled)
         : proofSettingsEnabled;
-      const status = await autonomousAPI.updateProofSettings({
-        enabled: leanEnabled,
-        timeout,
-        lean4_lsp_enabled: proofSettingsLspEnabled,
-        lean4_lsp_idle_timeout: lspIdleTimeout,
-        max_parallel_candidates: maxParallelCandidates,
-        smt_enabled: proofSettingsSmtEnabled,
-        smt_timeout: smtTimeout,
-      });
+      // During a run only Concurrent Proof Attempts may change: every other
+      // field is sent back exactly as the backend currently holds it.
+      const runningStatus = isRunning ? (latestProofStatus || proofStatus) : null;
+      if (isRunning && !runningStatus) {
+        throw new Error('current proof settings could not be loaded');
+      }
+      const status = await autonomousAPI.updateProofSettings(runningStatus
+        ? buildProofSettingsPayload(runningStatus, { max_parallel_candidates: maxParallelCandidates })
+        : {
+          enabled: leanEnabled,
+          timeout,
+          lean4_lsp_enabled: proofSettingsLspEnabled,
+          lean4_lsp_idle_timeout: lspIdleTimeout,
+          max_parallel_candidates: maxParallelCandidates,
+          smt_enabled: proofSettingsSmtEnabled,
+          smt_timeout: smtTimeout,
+        });
       setProofStatus(status);
       publishProofSettings(status);
       setProofSettingsEnabled(Boolean(status.lean4_user_enabled ?? status.lean4_enabled));
@@ -1640,7 +1659,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         contextWindow: cfg.contextWindow,
         maxOutputTokens: cfg.maxOutputTokens,
         superchargeEnabled: Boolean(cfg.superchargeEnabled),
+        superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(cfg.superchargeAcceptanceDepth),
         temperature: normalizeRoleTemperature(cfg.temperature),
+        maxCallSeconds: normalizeRoleMaxCallSeconds(cfg.maxCallSeconds),
       })),
       validator: {
         modelId: localConfig.validator_model,
@@ -1651,7 +1672,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         contextWindow: localConfig.validator_context_window,
         maxOutputTokens: localConfig.validator_max_tokens,
         superchargeEnabled: Boolean(localConfig.validator_supercharge_enabled),
+        superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(localConfig.validator_supercharge_acceptance_depth),
         temperature: normalizeRoleTemperature(localConfig.validator_temperature),
+        maxCallSeconds: normalizeRoleMaxCallSeconds(localConfig.validator_max_call_seconds),
       },
       assistant: {
         modelId: localConfig.assistant_model,
@@ -1662,7 +1685,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         contextWindow: localConfig.assistant_context_window,
         maxOutputTokens: localConfig.assistant_max_tokens,
         superchargeEnabled: Boolean(localConfig.assistant_supercharge_enabled),
+        superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(localConfig.assistant_supercharge_acceptance_depth),
         temperature: normalizeRoleTemperature(localConfig.assistant_temperature),
+        maxCallSeconds: normalizeRoleMaxCallSeconds(localConfig.assistant_max_call_seconds),
       },
       writer: {
         modelId: localConfig.writer_model,
@@ -1673,7 +1698,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         contextWindow: localConfig.writer_context_window,
         maxOutputTokens: localConfig.writer_max_tokens,
         superchargeEnabled: Boolean(localConfig.writer_supercharge_enabled),
+        superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(localConfig.writer_supercharge_acceptance_depth),
         temperature: normalizeRoleTemperature(localConfig.writer_temperature),
+        maxCallSeconds: normalizeRoleMaxCallSeconds(localConfig.writer_max_call_seconds),
       },
       highParam: {
         modelId: localConfig.high_param_model,
@@ -1684,7 +1711,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         contextWindow: localConfig.high_param_context_window,
         maxOutputTokens: localConfig.high_param_max_tokens,
         superchargeEnabled: Boolean(localConfig.high_param_supercharge_enabled),
+        superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(localConfig.high_param_supercharge_acceptance_depth),
         temperature: normalizeRoleTemperature(localConfig.high_param_temperature),
+        maxCallSeconds: normalizeRoleMaxCallSeconds(localConfig.high_param_max_call_seconds),
       }
     };
 
@@ -2080,7 +2109,10 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
                   onFallbackChange={(f) => handleSubmitterConfigChange(idx, 'lmStudioFallbackId', f)}
                   temperature={cfg.temperature}
                   onTemperatureChange={(value) => handleSubmitterConfigChange(idx, 'temperature', value)}
+                  maxCallSeconds={cfg.maxCallSeconds}
+                  onMaxCallSecondsChange={(value) => handleSubmitterConfigChange(idx, 'maxCallSeconds', value)}
                   showDuplicateTemperatureNote={numSubmitters > 1}
+                  temperatureVariant={submitterTemperatureVariants[idx] || 0}
                   lmStudioModels={lmStudioModels}
                   openRouterModels={openRouterModels}
                   cloudProviders={cloudProviders}
@@ -2121,26 +2153,13 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
                 />
               </div>
 
-              <div className="settings-row settings-row--inline-checkbox">
-                <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(cfg.superchargeEnabled)}
-                    onChange={(e) => handleSubmitterConfigChange(idx, 'superchargeEnabled', e.target.checked)}
-                    disabled={isRunning}
-                  />
-                  <HelpTooltip
-                    label="Learn about Supercharge"
-                    buttonContent="Supercharge"
-                    buttonClassName="help-tooltip-btn--text"
-                    popupClassName="help-tooltip-popup--fixed"
-                    useFixedPosition
-                  >
-                    {SUPERCHARGE_TOOLTIP}
-                  </HelpTooltip>
-                </label>
-                <UsageLevelBadge featureId="roles.supercharge" />
-              </div>
+              <SuperchargeControl
+                enabled={Boolean(cfg.superchargeEnabled)}
+                depth={cfg.superchargeAcceptanceDepth}
+                disabled={isRunning}
+                onEnabledChange={(checked) => handleSubmitterConfigChange(idx, 'superchargeEnabled', checked)}
+                onDepthChange={(value) => handleSubmitterConfigChange(idx, 'superchargeAcceptanceDepth', value)}
+              />
             </AdvancedLast>
           </div>
             );
@@ -2292,6 +2311,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
               </div>
             )}
 
+            <ChatLogSettingsSection capabilities={capabilities} />
+
             <div className="settings-subsection">
               <div className="settings-subsection-header">
                 <h5 className="settings-subsection-title">Integrations</h5>
@@ -2405,7 +2426,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
                         aria-describedby={proofParallelUsageId}
                         value={proofSettingsMaxParallelCandidates}
                         onChange={(e) => setProofSettingsMaxParallelCandidates(e.target.value)}
-                        disabled={isRunning || savingProofSettings}
+                        disabled={savingProofSettings}
                         min={0}
                         max={1000}
                         step={1}
@@ -2417,7 +2438,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
                         context={{ count: proofSettingsMaxParallelCandidates }}
                       />
                       <small className="settings-hint" style={{ display: 'block', marginTop: '0.35rem' }}>
-                        Default is 6. Set 0 for unlimited. Positive values run autonomous proof checks in strict batches; rigor mode stays one proof at a time. Setting this number to 0 will make the program faster but more expensive and less efficient. You can also change this under Allowed Outputs.
+                        Default is 6. Set 0 for unlimited. Positive values run autonomous proof checks in strict batches; rigor mode stays one proof at a time. Setting this number to 0 will make the program faster but more expensive and less efficient. You can also change this under Allowed Outputs. It can be changed while a run is active and applies from the next proof round.
                       </small>
                     </div>
                   </div>
@@ -2484,7 +2505,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
                     <button
                       className="btn-success-sm"
                       onClick={handleSaveProofSettings}
-                      disabled={isRunning || savingProofSettings}
+                      disabled={savingProofSettings}
                     >
                       {savingProofSettings ? 'Saving...' : 'Save Proof Settings'}
                     </button>

@@ -24,6 +24,7 @@ from backend.shared.json_parser import parse_json
 from .segmentation import (
     DocumentPlan,
     UnitView,
+    is_ordinal_opening,
     paragraph_markers,
     split_paragraphs,
     to_global,
@@ -477,10 +478,11 @@ def _unit_problems(source: str, expected_tokens: Sequence[str], text: str) -> li
     else:
         mismatches = [
             (index, source_marker, text_marker)
-            for index, (source_marker, text_marker) in enumerate(
-                zip(paragraph_markers(source), paragraph_markers(text)), start=1
+            for index, (source_paragraph, text_paragraph, source_marker, text_marker) in enumerate(
+                zip(source_paragraphs, text_paragraphs, paragraph_markers(source), paragraph_markers(text)),
+                start=1,
             )
-            if source_marker != text_marker
+            if source_marker != text_marker and not is_ordinal_opening(source_paragraph, text_paragraph)
         ]
         if mismatches:
             details = "; ".join(

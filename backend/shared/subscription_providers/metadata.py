@@ -5,7 +5,9 @@ is derived from ``CLOUD_PROVIDERS``. This module has no MOTO imports so models,
 route identity, and error helpers can depend on it without import cycles.
 
 Most entries are cloud subscriptions. A ``local_server`` entry (vLLM) is a
-user-run OpenAI-compatible server that shares the same registry plumbing.
+user-run OpenAI-compatible server that shares the same registry plumbing. The
+``custom_endpoint`` entry is any OpenAI-compatible Chat Completions API the user
+adds by URL (hosted or self-run), with models and limits the user sets.
 
 Adding a provider: append one ``CloudProviderMetadata`` entry here, then (for an
 API-key subscription or a local server) add its profile module and register it
@@ -14,9 +16,9 @@ in ``registry``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Optional, Tuple
+from typing import Callable, Dict, Literal, Optional, Tuple
 
-AuthKind = Literal["oauth_pkce", "api_key", "local_server"]
+AuthKind = Literal["oauth_pkce", "api_key", "local_server", "custom_endpoint"]
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,19 @@ CLOUD_PROVIDERS: Tuple[CloudProviderMetadata, ...] = (
         auth_kind="local_server",
         capability_flag="vllm_available",
         api_slug="vllm",
+        # A model set up with effort levels may list "max"; others map it down.
+        allows_max_effort=True,
+    ),
+    CloudProviderMetadata(
+        provider_id="openai_compatible",
+        label="OpenAI-Compatible",
+        short_label="Custom",
+        auth_kind="custom_endpoint",
+        capability_flag="openai_compatible_available",
+        api_slug="openai-compatible",
+        # A model may list "max" among its effort levels; others map it down.
+        allows_max_effort=True,
+        error_markers=("openai-compatible endpoint",),
     ),
 )
 
@@ -127,8 +142,17 @@ API_KEY_SUBSCRIPTION_PROVIDER_IDS: Tuple[str, ...] = tuple(
 LOCAL_SERVER_PROVIDER_IDS: Tuple[str, ...] = tuple(
     provider.provider_id for provider in CLOUD_PROVIDERS if provider.auth_kind == "local_server"
 )
+CUSTOM_ENDPOINT_PROVIDER_IDS: Tuple[str, ...] = tuple(
+    provider.provider_id for provider in CLOUD_PROVIDERS if provider.auth_kind == "custom_endpoint"
+)
+# Providers a role's fallback may name with ``<provider id>::<model>``.
+TAGGED_FALLBACK_PROVIDER_IDS: Tuple[str, ...] = (*LOCAL_SERVER_PROVIDER_IDS, *CUSTOM_ENDPOINT_PROVIDER_IDS)
 # Providers served by one registered client (see ``registry``).
-REGISTRY_CLIENT_PROVIDER_IDS: Tuple[str, ...] = (*API_KEY_SUBSCRIPTION_PROVIDER_IDS, *LOCAL_SERVER_PROVIDER_IDS)
+REGISTRY_CLIENT_PROVIDER_IDS: Tuple[str, ...] = (
+    *API_KEY_SUBSCRIPTION_PROVIDER_IDS,
+    *LOCAL_SERVER_PROVIDER_IDS,
+    *CUSTOM_ENDPOINT_PROVIDER_IDS,
+)
 MODEL_PROVIDER_IDS: Tuple[str, ...] = ("lm_studio", "openrouter", *CLOUD_PROVIDER_IDS)
 MAX_EFFORT_PROVIDER_IDS = frozenset(
     provider.provider_id for provider in CLOUD_PROVIDERS if provider.allows_max_effort
@@ -139,6 +163,15 @@ _BY_ID = {provider.provider_id: provider for provider in CLOUD_PROVIDERS}
 BEDROCK_CLAUDE_TEMPERATURE_REASON = (
     "MOTO runs Claude with thinking on, and Claude only allows its default temperature with thinking."
 )
+
+
+# provider id -> callable(model id) giving a per-model reason, for providers whose
+# models are configured at runtime (registered by the provider module).
+_TEMPERATURE_REASON_RESOLVERS: Dict[str, Callable[[str], Optional[str]]] = {}
+
+
+def register_temperature_reason_resolver(provider_id: str, resolver: Callable[[str], Optional[str]]) -> None:
+    _TEMPERATURE_REASON_RESOLVERS[provider_id] = resolver
 
 
 def temperature_unsupported_reason(provider_id: str, model_id: str = "") -> Optional[str]:
@@ -152,6 +185,12 @@ def temperature_unsupported_reason(provider_id: str, model_id: str = "") -> Opti
         return None
     if provider.temperature_unsupported_reason:
         return provider.temperature_unsupported_reason
+    resolver = _TEMPERATURE_REASON_RESOLVERS.get(provider.provider_id)
+    if resolver is not None:
+        try:
+            return resolver(str(model_id or ""))
+        except Exception:
+            return None
     model = str(model_id or "").lower()
     if provider.provider_id == "amazon_bedrock" and ("anthropic" in model or "claude" in model):
         return BEDROCK_CLAUDE_TEMPERATURE_REASON
@@ -176,6 +215,11 @@ def is_local_server_provider(provider_id: str) -> bool:
     return provider is not None and provider.auth_kind == "local_server"
 
 
+def is_custom_endpoint_provider(provider_id: str) -> bool:
+    provider = get_cloud_provider(provider_id)
+    return provider is not None and provider.auth_kind == "custom_endpoint"
+
+
 LOCAL_FALLBACK_SEPARATOR = "::"
 
 
@@ -190,10 +234,11 @@ def split_local_fallback(fallback_id: object) -> Tuple[str, str]:
     """Return ``(provider_id, model_id)`` for a role's local fallback value.
 
     A plain value is an LM Studio model. ``<local server id>::<model>`` (for
-    example ``vllm::Qwen/Qwen2.5``) names a model on that local server.
+    example ``vllm::Qwen/Qwen2.5``) names a model on that local server, and
+    ``openai_compatible::<endpoint>::<model>`` a model on a user-added endpoint.
     """
     text = str(fallback_id or "").strip()
-    for provider_id in LOCAL_SERVER_PROVIDER_IDS:
+    for provider_id in TAGGED_FALLBACK_PROVIDER_IDS:
         prefix = f"{provider_id}{LOCAL_FALLBACK_SEPARATOR}"
         if text.startswith(prefix) and len(text) > len(prefix):
             return provider_id, text[len(prefix):]

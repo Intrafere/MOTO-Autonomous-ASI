@@ -1,4 +1,4 @@
-"""A reply cut off mid-thinking must never reach retries or Supercharge as the model's answer."""
+"""A reply cut off mid-thinking must never reach retries, Supercharge steps, or validators as an answer."""
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -54,18 +54,38 @@ async def test_cut_off_reply_reaches_callers_and_retry_context_without_thinking(
     assert sanitize_model_output_for_retry_context(llm_output) == RETRY_CONTEXT_EMPTY_PLACEHOLDER
 
 
+def _answer(content):
+    return {"model": "test-model", "choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+
+
 @pytest.mark.asyncio
-async def test_supercharge_synthesis_never_sees_unfinished_thinking():
+async def test_supercharge_steps_and_validator_never_see_unfinished_thinking():
     role_id = "aggregator_submitter_1"
     manager = _manager(role_id, supercharge_enabled=True)
-    synthesis = {"model": "test-model", "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
-    routed = AsyncMock(side_effect=[_cut_off_response() for _ in range(4)] + [synthesis])
+    manager.configure_role("aggregator_validator", ModelConfig(
+        provider="openrouter", model_id="validator-model",
+        context_window=4096, max_output_tokens=512,
+    ))
+    role_config = manager._role_model_configs[role_id].model_copy(update={"supercharge_acceptance_depth": 2})
+    manager.configure_role(role_id, role_config)
+    accept = _answer('{"decision": "accept", "reasoning": "sound"}')
+    # One accepted answer, then a reply cut off mid-thinking, then a usable answer.
+    routed = AsyncMock(side_effect=[
+        _answer("first answer"), accept,
+        _cut_off_response(),
+        _answer("second answer"), accept,
+    ])
     with patch.object(manager, "_maybe_add_assistant_memory_context", new=_no_assistant_memory), \
             patch.object(manager, "_generate_completion_once_routed", new=routed):
-        await manager.generate_completion(
+        response = await manager.generate_completion(
             task_id="supercharge_cut_off_test", role_id=role_id, model="test-model",
             messages=[{"role": "user", "content": "hello"}],
         )
 
-    synthesis_messages = routed.await_args_list[-1].kwargs["messages"]
-    assert all(UNFINISHED_THOUGHT not in str(message.get("content")) for message in synthesis_messages)
+    assert manager._response_text(response) == "second answer"
+    assert routed.await_count == 5
+    later_calls = [call.kwargs["messages"] for call in routed.await_args_list[3:]]
+    for messages in later_calls:
+        assert all(UNFINISHED_THOUGHT not in str(message.get("content")) for message in messages)
+    # The cut-off reply came back to the role as an unusable attempt, never as its text.
+    assert "could not be reviewed" in str(later_calls[0][-1]["content"])

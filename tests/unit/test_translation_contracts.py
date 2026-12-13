@@ -12,6 +12,7 @@ from backend.shared.translation.contracts import (
     TranslationContractError,
     TranslatorAttempt,
     TranslatorEdit,
+    _unit_problems,
     attempt_from_record,
     attempt_record,
     occurrence_texts,
@@ -503,6 +504,37 @@ def test_marker_mismatch():
     problems = _precheck(_translate((4, "Una viñeta con [[M5]].")))
     assert len(problems) == 1
     assert 'paragraph 1 should start with a bullet marker such as "-" but starts with no Markdown marker' in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("source", "text"),
+    [
+        ("The 2027 euro area recommendation presents advice.", "2027. gada eirozonas ieteikumā sniegti padomi."),
+        ("On 3 October the Commission met.", "3. Oktober: Die Kommission tagte."),
+        ("Intro.\n\nOn 3 October the Commission met.", "Ievads.\n\n3. oktobrī Komisija tikās."),
+    ],
+)
+def test_ordinal_opening_is_not_a_list_marker(source, text):
+    assert _unit_problems(source, [], text) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "text"),
+    [
+        ("The Commission met.", "1. Die Kommission tagte."),  # invented list numbering
+        ("Prices rose 2,027 euros.", "2027. Die Preise stiegen."),  # grouped number
+        ("Pi is 3.14 here.", "3. Pi ist hier 3.14."),  # decimal
+        ("Formula [[M3]] holds.", "3. Formel [[M3]] gilt."),  # placeholder token
+        ("1. First item", "Erster Punkt"),  # dropped source list marker
+        ("2 items arrived.", "2) Zwei Dinge kamen."),  # ")" is never an ordinal
+        ("The 2027 plan.", "- 2027. Plan."),  # bullet added
+        ("The 2027 plan.", "# 2027. Plan."),  # heading added
+        ("Intro.\n\nOn 3 October we met.", "3. Ievads.\n\nOktobrī tikāmies."),  # number from another paragraph
+    ],
+)
+def test_marker_changes_still_fail(source, text):
+    problems = _unit_problems(source, ["[[M3]]"] if "[[M3]]" in source else [], text)
+    assert any(problem.startswith("Paragraph-start Markdown markers differ") for problem in problems)
 
 
 @pytest.mark.parametrize("delimiter", ["<<<SOURCE", "SOURCE>>>", "<<<TRANSLATION", "TRANSLATION>>>"])

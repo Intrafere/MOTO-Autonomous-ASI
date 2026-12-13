@@ -15,6 +15,12 @@
   cursor: help;
 }
 
+/* Extra note inside the badge after the level (for example "(24/7 Autonomous)"),
+   in the badge's color. */
+.usage-level-suffix {
+  font-weight: 600;
+}
+
 .usage-level-badge--inline-after {
   margin-left: 0.5rem;
   vertical-align: middle;

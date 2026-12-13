@@ -40,6 +40,7 @@ def _leanoj_role(model_id: str, provider: str = "openrouter") -> LeanOJRoleConfi
         context_window=4096,
         max_output_tokens=512,
         supercharge_enabled=True,
+        supercharge_acceptance_depth=4,
     )
 
 
@@ -199,6 +200,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
             validator_context_size=7777,
             validator_max_output_tokens=777,
             validator_supercharge_enabled=True,
+            validator_supercharge_acceptance_depth=6,
         )
 
         with (
@@ -229,6 +231,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config.context_window, 7777)
         self.assertEqual(config.max_output_tokens, 777)
         self.assertTrue(config.supercharge_enabled)
+        self.assertEqual(config.supercharge_acceptance_depth, 6)
 
     async def test_compiler_route_defaults_omitted_assistant_to_validator_config(self) -> None:
         request = CompilerStartRequest(
@@ -242,6 +245,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
             validator_context_size=7777,
             validator_max_output_tokens=777,
             validator_supercharge_enabled=True,
+            validator_supercharge_acceptance_depth=6,
             writer_provider="openrouter",
             writer_model="writer-model",
             writer_context_size=4096,
@@ -286,6 +290,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config.context_window, 7777)
         self.assertEqual(config.max_output_tokens, 777)
         self.assertTrue(config.supercharge_enabled)
+        self.assertEqual(config.supercharge_acceptance_depth, 6)
 
     async def test_compiler_route_mirrors_deprecated_critique_fields_from_rigor_config(self) -> None:
         request = CompilerStartRequest(
@@ -307,6 +312,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
             high_param_context_size=8192,
             high_param_max_output_tokens=1024,
             high_param_supercharge_enabled=True,
+            high_param_supercharge_acceptance_depth=5,
         )
 
         with (
@@ -336,6 +342,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["critique_submitter_openrouter_reasoning_effort"], "high")
         self.assertEqual(kwargs["critique_submitter_lm_studio_fallback"], "rigor-fallback")
         self.assertTrue(kwargs["critique_submitter_supercharge_enabled"])
+        self.assertEqual(kwargs["critique_submitter_supercharge_acceptance_depth"], 5)
         self.assertEqual(compiler_route.system_config.compiler_critique_submitter_model, "rigor-model")
         self.assertEqual(compiler_route.system_config.compiler_critique_submitter_context_window, 8192)
         self.assertEqual(compiler_route.system_config.compiler_critique_submitter_max_tokens, 1024)
@@ -353,6 +360,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
             validator_context_window=7777,
             validator_max_tokens=777,
             validator_supercharge_enabled=True,
+            validator_supercharge_acceptance_depth=6,
         )
 
         with (
@@ -372,6 +380,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["assistant_context_window"], 7777)
         self.assertEqual(kwargs["assistant_max_tokens"], 777)
         self.assertTrue(kwargs["assistant_supercharge_enabled"])
+        self.assertEqual(kwargs["assistant_supercharge_acceptance_depth"], 6)
 
     def test_leanoj_role_config_defaults_omitted_assistant_to_topic_validator(self) -> None:
         request = LeanOJStartRequest(
@@ -400,6 +409,7 @@ class AssistantRoleDefaultingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(assistant_config.openrouter_provider, "topic-validator-host")
         self.assertEqual(assistant_config.openrouter_reasoning_effort, "high")
         self.assertTrue(assistant_config.supercharge_enabled)
+        self.assertEqual(assistant_config.supercharge_acceptance_depth, 4)
 
 
 class ManualProofAssistantSnapshotTests(unittest.TestCase):

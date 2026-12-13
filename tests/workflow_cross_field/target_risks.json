@@ -1188,7 +1188,7 @@
       "title": "Product law is violated: state.runtime_roots_are_active_roots"
     },
     {
-      "description": "Supercharge or creativity steering changes concurrency, routing, or validator behavior.",
+      "description": "Supercharge or creativity steering changes workflow concurrency, scheduling, routing, or the workflow validator's own decisions.",
       "existing_scenarios": [
         "model_current_product_law_families"
       ],

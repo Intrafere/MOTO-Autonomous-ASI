@@ -8,6 +8,7 @@ CRITICAL: This manager follows the "DIRECT INJECTION FIRST, RAG SECOND" principl
 - NO truncation is used as fallback
 """
 import asyncio
+import hashlib
 import logging
 from typing import Optional, List, Dict, Any, Tuple
 
@@ -35,8 +36,9 @@ class AutonomousRAGManager:
     def __init__(self):
         self._initialized = False
         self._current_topic_id: Optional[str] = None
-        # Track which brainstorms have been indexed for RAG
-        self._brainstorms_indexed: set = set()
+        # Brainstorms indexed for RAG, with a digest of the indexed text so a
+        # brainstorm that changed since is indexed again instead of going stale.
+        self._brainstorms_indexed: Dict[str, str] = {}
         # Track which papers have been indexed for RAG
         self._papers_indexed: set = set()
         self._lifecycle_lock = asyncio.Lock()
@@ -78,7 +80,9 @@ class AutonomousRAGManager:
         topic_id: str,
         max_tokens: int,
         query: str = "",
-        exclude_sources: Optional[List[str]] = None
+        exclude_sources: Optional[List[str]] = None,
+        include_sources: Optional[List[str]] = None,
+        requesting_run_id: str = "",
     ) -> Tuple[str, bool]:
         """
         Get brainstorm database content for context.
@@ -92,11 +96,20 @@ class AutonomousRAGManager:
             max_tokens: Maximum tokens available for this content
             query: Query for RAG retrieval if needed (e.g., user research prompt)
             exclude_sources: Source names to skip during RAG packing
+            include_sources: When given, RAG recall is limited to these source names
+            requesting_run_id: When given, inline proofs pruned for this run are left out
         
         Returns:
             Tuple of (content string, used_rag boolean)
         """
-        content = await brainstorm_memory.get_model_context_content(topic_id)
+        if requesting_run_id:
+            from backend.autonomous.memory.proof_database import proof_database
+
+            content = await brainstorm_memory.get_model_context_content(
+                topic_id, proof_database=proof_database, requesting_run_id=requesting_run_id
+            )
+        else:
+            content = await brainstorm_memory.get_model_context_content(topic_id)
         
         if not content:
             return "", False
@@ -125,7 +138,8 @@ class AutonomousRAGManager:
                 query=query,
                 chunk_size=rag_config.validator_chunk_size,  # 512 for consistency
                 max_tokens=max_tokens,
-                exclude_sources=exclude_sources
+                exclude_sources=exclude_sources,
+                include_sources=include_sources
             )
             
             if context_pack and context_pack.text:
@@ -138,13 +152,96 @@ class AutonomousRAGManager:
                 summary = await self.get_brainstorm_summary(topic_id, max_chars=int(max_tokens * 4))
                 return summary, True
     
+    async def search_brainstorms(
+        self,
+        topic_ids: List[str],
+        queries: List[str],
+        max_tokens: int,
+        requesting_run_id: str = "",
+    ) -> Dict[str, str]:
+        """Search every listed brainstorm's current text and return the best excerpts per query.
+
+        Pruned inline proofs are left out for the requesting run (see ``search_texts``).
+        """
+        queries = [query for query in queries if query and query.strip()]
+        if not topic_ids or not queries or int(max_tokens or 0) <= 0:
+            return {}
+        from backend.autonomous.memory.proof_database import proof_database
+
+        texts: Dict[str, str] = {}
+        for topic_id in topic_ids:
+            content = await brainstorm_memory.get_model_context_content(
+                topic_id, proof_database=proof_database, requesting_run_id=requesting_run_id
+            )
+            if content:
+                texts[f"brainstorm_{topic_id}"] = content
+        return await self.search_texts(texts, queries, max_tokens)
+
+    async def search_texts(
+        self,
+        texts: Dict[str, str],
+        queries: List[str],
+        max_tokens: int,
+    ) -> Dict[str, str]:
+        """Search the given texts together and return the best excerpts per query.
+
+        The texts are indexed once under temporary ``director_search_<name>`` sources,
+        searched together for each query, and removed again afterwards, so the search
+        never leaves extra sources behind for other retrievals to find.
+        """
+        queries = [query for query in queries if query and query.strip()]
+        if not texts or not queries or int(max_tokens or 0) <= 0:
+            return {}
+        sources: List[str] = []
+        searchable: List[str] = []
+        try:
+            for name, content in texts.items():
+                if not content:
+                    continue
+                source_name = f"director_search_{name}"
+                sources.append(source_name)
+                try:
+                    await rag_manager.add_text(
+                        content,
+                        source_name,
+                        chunk_sizes=[rag_config.validator_chunk_size],
+                        is_permanent=False,
+                    )
+                except Exception as e:
+                    logger.error(f"Could not index {name} for a search: {redact_log_text(e, 200)}")
+                    continue
+                searchable.append(source_name)
+            results: Dict[str, str] = {}
+            if not searchable:
+                return results
+            for query in queries:
+                context_pack = await rag_manager.retrieve(
+                    query=query,
+                    chunk_size=rag_config.validator_chunk_size,
+                    max_tokens=max_tokens,
+                    include_sources=searchable,
+                )
+                results[query] = context_pack.text if context_pack and context_pack.text else ""
+            return results
+        finally:
+            for source_name in sources:
+                try:
+                    await rag_manager.remove_document(source_name)
+                except Exception as e:
+                    logger.error(f"Failed to remove temporary search source {source_name}: {redact_log_text(e, 200)}")
+
     async def _ensure_brainstorm_indexed(self, topic_id: str, content: str) -> None:
-        """Ensure brainstorm content is indexed in RAG for retrieval."""
-        if topic_id in self._brainstorms_indexed:
+        """Ensure the brainstorm's current content is indexed in RAG for retrieval."""
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        if self._brainstorms_indexed.get(topic_id) == digest:
             return
         
         try:
             source_name = f"brainstorm_{topic_id}"
+            if topic_id in self._brainstorms_indexed:
+                # The brainstorm changed since it was indexed: replace the old chunks.
+                await rag_manager.remove_document(source_name)
+                self._brainstorms_indexed.pop(topic_id, None)
             
             # Add to RAG with all 4 chunk sizes for flexibility
             await rag_manager.add_text(
@@ -154,7 +251,7 @@ class AutonomousRAGManager:
                 is_permanent=False
             )
             
-            self._brainstorms_indexed.add(topic_id)
+            self._brainstorms_indexed[topic_id] = digest
             logger.info(f"Indexed brainstorm {topic_id} in RAG")
             
         except Exception as e:
@@ -207,7 +304,8 @@ class AutonomousRAGManager:
         max_total_tokens: int,
         query: str = "",
         include_outlines: bool = True,
-        exclude_sources: Optional[List[str]] = None
+        exclude_sources: Optional[List[str]] = None,
+        include_sources: Optional[List[str]] = None
     ) -> Tuple[str, bool]:
         """
         Get reference papers content for context.
@@ -221,6 +319,7 @@ class AutonomousRAGManager:
             max_total_tokens: Maximum tokens for all reference papers combined
             query: Query for RAG retrieval if needed
             exclude_sources: Source names to skip during RAG packing
+            include_sources: When given, RAG recall is limited to these source names
         
         Returns:
             Tuple of (content string, used_rag boolean)
@@ -301,7 +400,8 @@ class AutonomousRAGManager:
             query=enhanced_query,
             chunk_size=rag_config.validator_chunk_size,
             max_tokens=max_total_tokens,
-            exclude_sources=exclude_sources
+            exclude_sources=exclude_sources,
+            include_sources=include_sources
         )
         
         if context_pack and context_pack.text:
@@ -540,7 +640,7 @@ class AutonomousRAGManager:
             try:
                 source_name = f"brainstorm_{topic_id}"
                 await rag_manager.remove_document(source_name)
-                self._brainstorms_indexed.discard(topic_id)
+                self._brainstorms_indexed.pop(topic_id, None)
                 logger.info(f"Removed brainstorm {topic_id} from RAG")
             except Exception as e:
                 logger.error(f"Failed to remove brainstorm {topic_id} from RAG: {e}")

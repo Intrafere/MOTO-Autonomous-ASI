@@ -468,3 +468,43 @@ test('applies a recommended profile even when OpenRouter model list is empty', a
     })
   );
 });
+
+test('Concurrent Proof Attempts stays editable during a run and saves only that change', async () => {
+  const runningStatus = {
+    lean4_enabled: true,
+    lean4_user_enabled: true,
+    lean4_path: 'lean',
+    lean4_proof_timeout: 1500,
+    lean4_lsp_enabled: true,
+    lean4_lsp_idle_timeout: 630,
+    proof_max_parallel_candidates: 2,
+    smt_enabled: true,
+    smt_timeout: 300,
+  };
+  autonomousAPI.getProofStatus.mockResolvedValue(runningStatus);
+  autonomousAPI.updateProofSettings = vi.fn(async payload => ({
+    ...runningStatus,
+    proof_max_parallel_candidates: payload.max_parallel_candidates,
+  }));
+  renderSettings({ isRunning: true });
+
+  fireEvent.click(screen.getByRole('button', { name: /Advanced Settings/ }));
+  const input = await screen.findByLabelText('Concurrent Proof Attempts');
+  await waitFor(() => expect(input).toHaveValue(2));
+  expect(input).toBeEnabled();
+  expect(screen.getByDisplayValue('1500')).toBeDisabled();
+
+  fireEvent.change(input, { target: { value: '8' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save Proof Settings' }));
+
+  await waitFor(() => expect(autonomousAPI.updateProofSettings).toHaveBeenCalledTimes(1));
+  expect(autonomousAPI.updateProofSettings).toHaveBeenCalledWith({
+    enabled: true,
+    timeout: 1500,
+    lean4_lsp_enabled: true,
+    lean4_lsp_idle_timeout: 630,
+    max_parallel_candidates: 8,
+    smt_enabled: true,
+    smt_timeout: 300,
+  });
+});

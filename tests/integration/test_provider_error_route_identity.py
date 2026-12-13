@@ -167,7 +167,6 @@ class ProviderErrorRouteIdentityTests(IsolatedAsyncioTestCase):
         enter(mock.patch.object(system_config, "generic_mode", False))
         enter(mock.patch.object(system_config, "agent_conversation_memory_enabled", False))
         enter(mock.patch.dict(OpenRouterClient._rate_limited_models, clear=True))
-        enter(mock.patch.dict(OpenRouterClient._model_semaphores, clear=True))
         # openrouter/free is a free-tier route, so its 402 marks the real
         # account-exhaustion flag; keep that and the daily window per test.
         enter(mock.patch.object(OpenRouterClient, "_free_tier_resets_at", None))
@@ -577,6 +576,50 @@ class ProviderErrorRouteIdentityTests(IsolatedAsyncioTestCase):
                 effective_host_provider="TestHost",
                 route_identity=identity,
             )
+
+    async def test_boost_next_step_down_stays_on_boost_and_uses_one_count(self) -> None:
+        """The real router keeps a Boost Next decision through an Auto step-down.
+
+        The first Boost reply spends its whole allowance thinking; with one count
+        left the resend must stay on the Boost route and the count is used once.
+        """
+        self._configure_role()
+        cut_off = _response(200, json={
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+        })
+        self.transport.script(BOOST_MODEL, cut_off, _success("boosted answer"))
+        self.transport.script(MODEL, _success("primary answer"))
+        boost = SimpleNamespace(
+            boost_config=BoostConfig(
+                enabled=True,
+                openrouter_api_key="test-boost-key",
+                boost_model_id=BOOST_MODEL,
+                boost_context_window=32000,
+                boost_max_output_tokens=4000,
+            ),
+            boost_always_prefer=False,
+            boost_next_count=1,
+            boosted_categories=set(),
+            boosted_task_ids=set(),
+            _extract_role_prefix=lambda task_id: task_id.rsplit("_", 1)[0],
+        )
+
+        async def consume_boost_count() -> None:
+            if boost.boost_next_count > 0:
+                boost.boost_next_count -= 1
+
+        boost.consume_boost_count = consume_boost_count
+
+        with (
+            mock.patch.object(api_manager_module, "boost_manager", boost),
+            mock.patch.object(api_manager_module, "boost_logger", mock.AsyncMock()),
+            mock.patch.object(api_manager_module, "OpenRouterClient", side_effect=self._openrouter_client),
+        ):
+            result = await self._generate()
+
+        self.assertEqual(result["choices"][0]["message"]["content"], "boosted answer")
+        self.assertEqual(self.transport.models, [BOOST_MODEL, BOOST_MODEL])
+        self.assertEqual(boost.boost_next_count, 0)
 
     async def test_free_rotation_no_choices_retries_name_rotation_route(self) -> None:
         self._configure_role()

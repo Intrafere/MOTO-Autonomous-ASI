@@ -86,11 +86,12 @@ ROUTE_KIND_LABELS = {
     "boost": "boost",
     "fallback": "LM Studio fallback",
     "lm_studio_fallback": "LM Studio fallback",
-    # A role's fallback model on a local server: "vllm_fallback" -> "vLLM fallback".
+    # A role's fallback model on a local server or a user-added endpoint:
+    # "vllm_fallback" -> "vLLM fallback".
     **{
         f"{provider.provider_id}_fallback": f"{provider.label} fallback"
         for provider in CLOUD_PROVIDERS
-        if provider.auth_kind == "local_server"
+        if provider.auth_kind in ("local_server", "custom_endpoint")
     },
     "free_rotation": "free rotation",
     "auto_selector": "auto-selector",

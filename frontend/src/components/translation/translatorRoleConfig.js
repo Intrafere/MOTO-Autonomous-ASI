@@ -3,6 +3,7 @@ import {
   normalizeOpenRouterReasoningEffort,
 } from '../../utils/openRouterSelection';
 import { normalizeRoleTemperature } from '../../utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from '../../utils/roleMaxCallTime';
 
 // Translator role helpers for the Auto Top-p Translate modal. The backend
 // settings contract is snake_case (`model_id`, `context_window`, ...); the
@@ -48,6 +49,7 @@ export function createEmptyTranslatorRole({ lmStudioEnabled = true } = {}) {
     contextWindow: '',
     maxOutputTokens: '',
     temperature: null,
+    maxCallSeconds: null,
   };
 }
 
@@ -86,6 +88,7 @@ export function roleFromSettings(role, options = {}) {
     contextWindow: positiveIntegerOrBlank(role.context_window),
     maxOutputTokens: positiveIntegerOrBlank(role.max_output_tokens),
     temperature: normalizeRoleTemperature(role.temperature),
+    maxCallSeconds: normalizeRoleMaxCallSeconds(role.max_call_seconds),
   }, options);
 }
 
@@ -102,6 +105,7 @@ export function roleToSettings(role, options = {}) {
     context_window: positiveIntegerOrBlank(normalized.contextWindow) || 0,
     max_output_tokens: positiveIntegerOrBlank(normalized.maxOutputTokens) || 0,
     temperature: normalizeRoleTemperature(normalized.temperature),
+    max_call_seconds: normalizeRoleMaxCallSeconds(normalized.maxCallSeconds),
   };
 }
 
@@ -119,6 +123,7 @@ export function sanitizeRolePayload(role) {
     context_window: role.context_window,
     max_output_tokens: role.max_output_tokens,
     temperature: normalizeRoleTemperature(role.temperature),
+    max_call_seconds: normalizeRoleMaxCallSeconds(role.max_call_seconds),
   };
 }
 
@@ -182,6 +187,7 @@ export function rolesFromAutonomousSettings(stored, options = {}) {
     context_window: submitterOne?.contextWindow,
     max_output_tokens: submitterOne?.maxOutputTokens,
     temperature: submitterOne?.temperature,
+    max_call_seconds: submitterOne?.maxCallSeconds,
   }, options);
   const local = stored?.localConfig || {};
   const validator = roleFromSettings({
@@ -193,6 +199,7 @@ export function rolesFromAutonomousSettings(stored, options = {}) {
     context_window: local.validator_context_window,
     max_output_tokens: local.validator_max_tokens,
     temperature: local.validator_temperature,
+    max_call_seconds: local.validator_max_call_seconds,
   }, options);
   if (!translator.modelId && !validator.modelId) {
     return null;

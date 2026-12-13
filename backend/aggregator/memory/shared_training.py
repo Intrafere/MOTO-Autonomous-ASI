@@ -567,8 +567,18 @@ class SharedTrainingMemory:
 shared_training_memory = SharedTrainingMemory()
 
 
+# Serializes manual-database proof appends: two proof checks may append at once,
+# and the scoped path below builds a fresh memory object per call.
+_manual_proof_append_lock = asyncio.Lock()
+
+
 async def append_proof_to_manual_shared_training(proof_record) -> bool:
     """Append a proof to the manual Aggregator DB regardless of the singleton's current path."""
+    async with _manual_proof_append_lock:
+        return await _append_proof_to_manual_shared_training_locked(proof_record)
+
+
+async def _append_proof_to_manual_shared_training_locked(proof_record) -> bool:
     manual_path = Path(system_config.shared_training_file)
     current_path = Path(shared_training_memory.file_path)
     try:

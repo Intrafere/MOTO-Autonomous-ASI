@@ -22,6 +22,8 @@ import {
   useTokenCalibration,
 } from '../hooks/useTokenCalibration';
 import { describeTokenCalibration } from './TokenCountNote';
+import DirectorCard from './DirectorCard';
+import SpendMeter from './SpendMeter';
 import './WorkflowPanel.css';
 
 const AUTO_OPEN_DELAY_SECONDS = 600;
@@ -201,6 +203,8 @@ export default function WorkflowPanel({
   onOpenAssistantProof,
   onOpenSolutionPath,
   onSolutionPathSnapshotChange,
+  directorStatus = null,
+  onOpenDirectorSolution,
   collapsed: controlledCollapsed,
   onCollapseChange,
 }) {
@@ -874,6 +878,10 @@ export default function WorkflowPanel({
                 )}
               </div>
             )}
+
+            <SpendMeter summary={tokenStats.spend} />
+
+            <DirectorCard director={directorStatus} onOpenSolution={onOpenDirectorSolution} />
 
             {(solutionPath?.enabled || solutionPath?.acceptance_count >= 5) && (
               <button

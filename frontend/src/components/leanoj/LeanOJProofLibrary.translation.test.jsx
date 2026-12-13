@@ -133,7 +133,7 @@ test('a Proof Solver library entry waiting for its translation points to Transla
   expect(await screen.findByText(/^Spanish translation pending/, {}, { timeout: 3000 })).toHaveTextContent(
     'Spanish translation pending — 50% translated. Showing the original until it is ready. To translate '
       + 'your whole library in the background, use Translate all older items in the Foreign Language '
-      + 'Translation w/ Top-p window (Skills And Enhancements).',
+      + 'Translation w/ Top-p window (Agent Tools).',
   );
 });
 
@@ -147,7 +147,7 @@ test('while LeanOJ is unchecked the hint says to check it in Current runs first'
   );
   expect(await screen.findByText(/^Spanish translation pending/, {}, { timeout: 3000 })).toHaveTextContent(
     'To translate your whole library in the background, check LeanOJ Proof Solver in Current runs, then use '
-      + 'Translate all older items in the Foreign Language Translation w/ Top-p window (Skills And Enhancements).',
+      + 'Translate all older items in the Foreign Language Translation w/ Top-p window (Agent Tools).',
   );
 });
 

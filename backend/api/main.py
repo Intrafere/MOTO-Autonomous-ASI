@@ -13,6 +13,7 @@ import logging
 from backend.api.middleware import setup_middleware
 from backend.api.routes import (
     aggregator,
+    chat_logs,
     websocket,
     compiler,
     autonomous,
@@ -322,6 +323,12 @@ async def _application_lifespan(app: FastAPI):
     # Set API client manager broadcaster (token tracking, rate limits, fallbacks)
     api_client_manager.set_broadcast_callback(websocket.broadcast_event)
 
+    # Prices the user entered for OpenAI-compatible endpoint models feed the spend meter.
+    from backend.shared.spend_meter import spend_meter as _spend_meter
+    from backend.shared.subscription_providers.registry import openai_compatible_client
+
+    _spend_meter.register_price_source(openai_compatible_client.price_per_million)
+
     # Auto Top-p Translate is a background service beside every workflow; it
     # never takes a workflow lease, and a startup failure leaves the app running.
     from backend.shared.translation.service import translation_service
@@ -331,6 +338,12 @@ async def _application_lifespan(app: FastAPI):
         logger.warning("Auto Top-p Translate failed to start: %s", type(exc).__name__)
 
     await _restore_leanoj_session()
+
+    # Opt-in: resume an Autonomous run the last backend left running or due.
+    from backend.api.autonomous_auto_resume import autonomous_auto_resume
+    autonomous_auto_resume.resume_at_boot()
+    from backend.autonomous.core.autonomous_director import autonomous_director
+    autonomous_director.resume_at_boot()
 
     logger.info("ASI Aggregator System ready")
 
@@ -343,6 +356,19 @@ async def _application_lifespan(app: FastAPI):
     # Shutdown
     remove_control_file()
     logger.info("Shutting down ASI Aggregator System...")
+    autonomous_auto_resume.note_backend_shutdown(autonomous_coordinator.is_active)
+    from backend.autonomous.core.autonomous_director import autonomous_director
+    await autonomous_director.shutdown()
+    try:
+        await autonomous_auto_resume.shutdown()
+    except Exception:
+        logger.exception("Autonomous auto-resume shutdown cleanup failed")
+    try:
+        from backend.shared.spend_meter import spend_meter
+
+        await spend_meter.flush()
+    except Exception:
+        logger.exception("Spend meter shutdown flush failed")
     try:
         await translation_service.shutdown()
     except Exception:
@@ -425,6 +451,7 @@ app.include_router(download.router)
 app.include_router(update.router)
 app.include_router(leanoj.router)
 app.include_router(translation.router)
+app.include_router(chat_logs.router)
 app.include_router(websocket.router)
 
 

@@ -165,6 +165,7 @@ test('hydrates omitted Assistant settings from Validator and preserves explicit 
       validatorContextSize: 7777,
       validatorMaxOutput: 777,
       validatorSuperchargeEnabled: true,
+      validatorSuperchargeAcceptanceDepth: 4,
       writerProvider: 'openrouter',
       writerModel: 'openrouter/writer',
       writerContextSize: 8192,
@@ -191,6 +192,8 @@ test('hydrates omitted Assistant settings from Validator and preserves explicit 
     expect(saved.assistantContextSize).toBe(7777);
     expect(saved.assistantMaxOutput).toBe(777);
     expect(saved.assistantSuperchargeEnabled).toBe(true);
+    expect(saved.assistantSuperchargeAcceptanceDepth).toBe(4);
+    expect(saved.validatorSuperchargeAcceptanceDepth).toBe(4);
   });
 
   unmount();

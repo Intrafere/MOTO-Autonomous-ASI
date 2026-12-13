@@ -176,11 +176,51 @@ class LeanScaffoldStructureTests(unittest.TestCase):
         self.assertIn("exactly once", problem("lemma other : True := by\n  trivial"))
         self.assertIn("was changed", problem("lemma step_one (n : Nat) : n = n := by\n  rfl"))
         self.assertIn("still contains", problem("lemma step_one (n : Nat) : n + 0 = n := by\n  sorry"))
-        self.assertIn("import", problem("import Mathlib\n\n" + STEP_ONE_PROOF))
+        self.assertIn("import", problem("import Mathlib.Logic.Basic\n\n" + STEP_ONE_PROOF))
         self.assertIn(
             "must not repeat",
             problem("lemma step_two : True := by\n  trivial\n\n" + STEP_ONE_PROOF),
         )
+
+    def test_whole_file_reply_keeps_only_the_proved_obligation(self):
+        # Models such as Leanstral answer with the whole file: imports, the other
+        # scaffold declarations and the master theorem, which uses later names.
+        whole = SCAFFOLD.replace("lemma step_one (n : Nat) : n + 0 = n := by\n  sorry", STEP_ONE_PROOF)
+        plan = plan_obligation_replacement(SCAFFOLD, "step_one", STEP_ONE_SIG, whole)
+        self.assertEqual(plan.problem, "")
+        self.assertEqual(plan.copied_blocks_removed, 4)
+        self.assertEqual(plan.new_obligations, ())
+        self.assertEqual([block.name for block in open_obligations(plan.code)], ["step_two"])
+        self.assertEqual(scaffold_structure_problem(plan.code, "master"), "")
+        self.assertEqual(plan.code.count("import Mathlib"), 1)
+        self.assertEqual(plan.code.count("def helper"), 1)
+        self.assertEqual(plan.code.count("theorem master"), 1)
+        # Comments are ignored when matching copies, and a new helper is kept.
+        whole = whole.replace("/-- First step. -/\n", "").replace(
+            STEP_ONE_PROOF, "lemma aux (n : Nat) : n = n := by\n  sorry\n\n" + STEP_ONE_PROOF
+        )
+        whole = whole.replace("def helper", "-- unchanged\ndef helper")
+        plan = plan_obligation_replacement(SCAFFOLD, "step_one", STEP_ONE_SIG, whole)
+        self.assertEqual(plan.problem, "")
+        self.assertEqual([block.name for block in plan.new_obligations], ["aux"])
+        self.assertEqual([block.name for block in open_obligations(plan.code)], ["aux", "step_two"])
+
+    def test_whole_file_reply_must_not_change_other_declarations(self):
+        def problem(whole: str) -> str:
+            return plan_obligation_replacement(SCAFFOLD, "step_one", STEP_ONE_SIG, whole).problem
+
+        proved = SCAFFOLD.replace("lemma step_one (n : Nat) : n + 0 = n := by\n  sorry", STEP_ONE_PROOF)
+        changed_def = problem(proved.replace("def helper (n : Nat := 0) : Nat := n", "def helper : Nat := 1"))
+        self.assertIn("changes `helper`, already in the scaffold", changed_def)
+        self.assertIn("change_scaffold", changed_def)
+        also_proved = proved.replace(
+            "lemma step_two (n : Nat) :\n    0 + n = n := by\n  sorry", STEP_TWO_PROOF
+        )
+        self.assertIn("changes `step_two`", problem(also_proved))
+        # An import the scaffold does not have is still refused.
+        self.assertIn("import", problem("import Mathlib.Logic.Basic\n" + proved))
+        # The obligation itself is never treated as a copy.
+        self.assertIn("still contains", problem(SCAFFOLD))
 
     def test_replacement_may_use_only_declarations_above_its_obligation(self):
         def problem(replacement: str) -> str:

@@ -523,7 +523,14 @@ class SessionManager:
                         paper_phase = _detect_session_paper_phase(await f.read())
                 else:
                     paper_phase = "body"
-            acceptance_count = int((topic_metadata or {}).get("submission_count") or 0)
+            # Accepted brainstorm events, not the post-cleanup retained size: the
+            # 30-acceptance cap and the completion-review cadence count events.
+            acceptance_count = max(
+                int((topic_metadata or {}).get("total_acceptances") or 0),
+                int((topic_metadata or {}).get("submission_count") or 0),
+            )
+            review_interval = max(1, int(system_config.autonomous_completion_review_interval))
+            last_completion_review_at = (acceptance_count // review_interval) * review_interval
             if (
                 topic_metadata
                 and topic_metadata.get("status") == "complete"
@@ -549,7 +556,7 @@ class SessionManager:
                 "exhaustion_signals": 0,
                 "papers_completed_count": stats.get("total_papers_completed", 0),
                 "last_redundancy_check_at": 0,
-                "last_completion_review_at": 0,
+                "last_completion_review_at": last_completion_review_at,
                 "last_tier3_check_at": 0,
                 "brainstorm_paper_count": 0,
                 "current_brainstorm_paper_ids": [],

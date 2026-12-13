@@ -373,6 +373,21 @@
   margin-right: 0;
 }
 
+.supercharge-acceptance-depth {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.supercharge-acceptance-depth label {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.supercharge-acceptance-depth input[type="number"] {
+  width: 5.5rem;
+}
+
 .settings-checkbox-label--stacked {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -885,6 +900,8 @@
   font-weight: bold;
   color: #000;
   letter-spacing: 0.03em;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .ranking-badge--stacked {

@@ -200,6 +200,8 @@ VIEWED_SAVE_INTERVAL_SECONDS = 60.0
 # earliest viewing window ends, so the expiry is certain to have passed.
 VIEWING_EXPIRY_MARGIN_SECONDS = 0.5
 QUEUE_EVENT_MIN_INTERVAL_SECONDS = 1.0
+# Capacity of a connection MOTO does not cap: every waiting job may run at once.
+UNLIMITED_PARALLEL_JOBS = 1_000_000
 
 # The part stop rule.
 ACCEPTED_ATTEMPTS_TO_FINALIZE = 3
@@ -2162,24 +2164,28 @@ class TranslationService:
     def _counts_loaded_copies(role: TranslationRoleConfig) -> bool:
         return role.provider == "lm_studio" and not system_config.generic_mode
 
+    def _role_capacity(self, role: TranslationRoleConfig) -> int:
+        if self._counts_loaded_copies(role):
+            return self._lm_studio_copies.get(role.model_id, 1)
+        if role.provider == "vllm":
+            # The user's vLLM server batches and queues requests itself.
+            return UNLIMITED_PARALLEL_JOBS
+        return max(1, int(system_config.max_model_concurrency_per_model or 1))
+
     def _connection_capacity(self) -> int:
         """How many jobs the translator connection can run at once, without waiting for an LM Studio lookup.
 
-        The smaller capacity of the translator and validator models: the
-        per-model concurrency limit for OpenRouter and cloud providers, and for
-        LM Studio the loaded same-base copies of the model as last counted (one
-        until ``_refresh_lm_studio_capacity`` has counted them).
+        The smaller capacity of the translator and validator models: for LM
+        Studio the loaded same-base copies of the model as last counted (one
+        until ``_refresh_lm_studio_capacity`` has counted them), for vLLM no
+        MOTO limit, and for OpenRouter and other cloud providers the per-model
+        batch limit (``max_model_concurrency_per_model``).
         """
         settings = self._settings
         roles = [role for role in (settings.translator, settings.validator) if role is not None]
         if not roles:
             return 1
-        return min(
-            self._lm_studio_copies.get(role.model_id, 1)
-            if self._counts_loaded_copies(role)
-            else max(1, int(system_config.max_model_concurrency_per_model or 1))
-            for role in roles
-        )
+        return min(self._role_capacity(role) for role in roles)
 
     def _known_slot_limit(self) -> int:
         """How many jobs may run at once: one without batch translation, else the connection's capacity."""
@@ -4703,6 +4709,7 @@ class TranslationService:
             "batch_translation": self._settings.batch_translation,
             "modes": list(self._settings.modes),
             "max_parallel_jobs": self._slot_limit,
+            "parallel_jobs_unlimited": self._slot_limit >= UNLIMITED_PARALLEL_JOBS,
             "state": core["state"],
             "status_label": core["status_label"],
             "message": core["message"],

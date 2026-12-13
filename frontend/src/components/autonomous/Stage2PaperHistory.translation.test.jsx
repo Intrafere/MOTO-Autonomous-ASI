@@ -109,7 +109,7 @@ test('choosing a language in an expanded history paper keeps the paper open', as
   // A history paper waiting for its translation points to Translate all.
   expect(await screen.findByText(/Spanish translation pending/, {}, { timeout: 3000 })).toHaveTextContent(
     'To translate your whole library in the background, use Translate all older items in the Foreign '
-      + 'Language Translation w/ Top-p window (Skills And Enhancements).',
+      + 'Language Translation w/ Top-p window (Agent Tools).',
   );
   expect(register).toHaveBeenCalledWith(expect.objectContaining({
     documents: [expect.objectContaining({ docKey: 'paper:s1:p1', parts: { content: ORIGINAL } })],
@@ -139,7 +139,7 @@ test('while Autonomous Research is unchecked the hint says to check it in Curren
   await renderHistory({ enabled: true, state: 'translating', modes: ['aggregator', 'compiler'] });
   expect(await screen.findByText(/Spanish translation pending/, {}, { timeout: 3000 })).toHaveTextContent(
     'To translate your whole library in the background, check Autonomous Research in Current runs, then use '
-      + 'Translate all older items in the Foreign Language Translation w/ Top-p window (Skills And Enhancements).',
+      + 'Translate all older items in the Foreign Language Translation w/ Top-p window (Agent Tools).',
   );
 });
 

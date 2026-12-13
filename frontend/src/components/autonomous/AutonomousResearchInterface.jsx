@@ -8,6 +8,7 @@ import LivePaperProgress from './LivePaperProgress';
 import LiveTier3Progress from './LiveTier3Progress';
 import TextFileUploader from '../TextFileUploader';
 import AllowedOutputsRow from '../AllowedOutputsRow';
+import AdditionalModalitiesRow from '../AdditionalModalitiesRow';
 import { buildProofSettingsPayload, publishProofSettings } from '../../utils/proofRuntimeSettings';
 import '../settings-common.css';
 import { getActivityClass as getSharedActivityClass, getActivityIcon as getSharedActivityIcon } from '../../utils/activityStyles';
@@ -59,6 +60,7 @@ const AutonomousResearchInterface = ({
   const activityFeedRef = useRef(null);
   const prevActivityLengthRef = useRef(0);
   const proofOutputsAvailable = !capabilities?.genericMode;
+  const directorAvailable = !capabilities?.genericMode && capabilities?.autonomousDirectorAvailable !== false;
   const showStopControl = isRunning || isStopping || startRequested;
   const showRuntimeIndicator = isRunning || isStopping;
   const controlsLocked = isRunning || isStopping || startRequested;
@@ -376,6 +378,13 @@ const AutonomousResearchInterface = ({
           </div>
         </div>
         <div className="prompt-composer-options">
+          <AdditionalModalitiesRow
+            config={config}
+            onConfigChange={onConfigChange}
+            directorAvailable={directorAvailable}
+            developerModeEnabled={developerModeEnabled}
+            locked={controlsLocked}
+          />
           <AllowedOutputsRow
             rowTitle="Allowed Outputs controls which products this workflow may generate. At least one output must remain enabled."
             proofOutputsAvailable={proofOutputsAvailable}
@@ -395,20 +404,6 @@ const AutonomousResearchInterface = ({
               disabled: controlsLocked,
             }}
           />
-          {developerModeEnabled && (
-            <label className="settings-checkbox-label prompt-composer-option">
-              <input
-                type="checkbox"
-                checked={Boolean(config?.creativity_emphasis_boost_enabled)}
-                onChange={(event) => onConfigChange?.({
-                  ...config,
-                  creativity_emphasis_boost_enabled: event.target.checked
-                })}
-                disabled={controlsLocked}
-              />
-              Creativity Emphasis Boost
-            </label>
-          )}
           <button
             type="button"
             className={`btn-clear ${showClearConfirm ? 'btn-confirm' : ''}`}

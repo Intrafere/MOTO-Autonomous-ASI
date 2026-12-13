@@ -71,6 +71,23 @@ def choice_hit_output_limit(choice: Any) -> bool:
     return finish_reason in TRUNCATED_FINISH_REASONS
 
 
+def empty_reply_message(label: str, response: Any) -> str:
+    """Describe an empty reply for the role's one bounded retry.
+
+    A reply cut off at the output limit before any answer spent its allowance
+    thinking, so the retry asks the model to think more briefly.
+    """
+    choices = response.get("choices") if isinstance(response, Mapping) else None
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    if choice_hit_output_limit(choice):
+        return (
+            f"{label} reached its output limit before writing any answer: the whole "
+            "output allowance was spent thinking. Think more briefly and write the "
+            "JSON answer well within the output limit."
+        )
+    return f"{label} returned empty model output."
+
+
 def drop_unfinished_thinking(response: Any, *, context: str = "") -> None:
     """Remove reasoning fields from replies cut off before any answer was written.
 

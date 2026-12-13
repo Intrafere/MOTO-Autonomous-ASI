@@ -16,7 +16,7 @@ from backend.shared.model_output_contract import ModelOutputContractError
 from backend.shared.utils import count_tokens
 from backend.shared.config import rag_config
 from backend.shared.prompt_feedback_budget import fit_prompt_with_feedback
-from backend.shared.provider_errors import ProviderContextLengthError
+from backend.shared.provider_errors import ProviderContextLengthError, ProviderRouteIdentity
 from backend.shared.models import CompletionReviewResult
 from backend.autonomous.prompts.completion_prompts import (
     build_completion_review_prompt,
@@ -116,7 +116,27 @@ class CompletionReviewerAgent:
         if available <= 0:
             available = self.context_window - reserved_tokens
         return max(available, 0)
-    
+
+    def _context_overflow(
+        self, noun: str, prompt_tokens: int, max_input_tokens: int
+    ) -> ProviderContextLengthError:
+        """Typed overflow for a review prompt that cannot fit its input budget.
+
+        It follows the workflow's context-overflow stop, never a self-validation
+        decision, durable completion feedback, or a quiet retry.
+        """
+        config = api_client_manager.get_role_config(self.role_id)
+        return ProviderContextLengthError(
+            f"{noun} prompt ({prompt_tokens} tokens) exceeds the configured "
+            f"input budget ({max_input_tokens} tokens).",
+            route=ProviderRouteIdentity(
+                provider=config.provider if config else "",
+                model=self.model_id,
+                role_id=self.role_id,
+            ),
+            required_tokens=prompt_tokens,
+        )
+
     async def review_completion(
         self,
         user_research_prompt: str,
@@ -169,18 +189,20 @@ class CompletionReviewerAgent:
         )
         
         if is_validated is None:
-            # Rule-defined fallback: an unusable self-validation reply continues the
-            # brainstorm. It is not a semantic self-validation decision, so nothing
-            # is written into durable completion feedback.
+            # Rule-defined fallback: a self-validation that produced no usable
+            # decision (a reply that broke its contract after one retry, or an
+            # internal error) continues the brainstorm. It is not a semantic
+            # self-validation decision, so nothing is written into durable
+            # completion feedback.
             logger.info(
-                "CompletionReviewer: Self-validation output unusable after one retry - "
+                "CompletionReviewer: Self-validation produced no usable decision - "
                 "continuing brainstorm (rule-defined fallback)"
             )
             return CompletionReviewResult(
                 decision="continue_brainstorm",
                 reasoning=(
-                    "Self-validation output did not match the required JSON format after one "
-                    "retry; continuing the brainstorm as the rule-defined fallback."
+                    "Self-validation produced no usable decision; continuing the "
+                    "brainstorm as the rule-defined fallback."
                 ),
                 suggested_additions="",
             ), False
@@ -297,7 +319,9 @@ class CompletionReviewerAgent:
 
             if prompt_tokens > max_input_tokens:
                 logger.error(f"CompletionReviewer: Prompt ({prompt_tokens} tokens) exceeds input limit ({max_input_tokens})")
-                return None
+                raise self._context_overflow(
+                    "Completion review", prompt_tokens, max_input_tokens
+                )
             
             self.task_sequence += 1
             
@@ -410,7 +434,9 @@ class CompletionReviewerAgent:
             
             if prompt_tokens > max_input_tokens:
                 logger.error(f"CompletionReviewer: Self-validation prompt ({prompt_tokens} tokens) exceeds input limit")
-                return False
+                raise self._context_overflow(
+                    "Completion self-validation", prompt_tokens, max_input_tokens
+                )
             
             # Generate task ID for self-validation tracking
             task_id = self.get_current_task_id()
@@ -483,10 +509,12 @@ class CompletionReviewerAgent:
         except Exception as e:
             if api_client_manager.is_provider_failure(e):
                 raise
+            # An internal error is no self-validation decision: it is never
+            # recorded as a failed self-validation in durable completion feedback.
             logger.error(f"CompletionReviewer: Error in self-validation: {e}")
             if self.task_tracking_callback and 'task_id' in dir():
                 self.task_tracking_callback("completed", task_id)
-            return False
+            return None
     
     async def check_early_completion_trigger(
         self,

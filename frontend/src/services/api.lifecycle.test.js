@@ -79,6 +79,35 @@ describe('lifecycle API errors', () => {
     });
   });
 
+  test('sends the per-run proof model and empty-round limit only when chosen', async () => {
+    const response = () => new Response(JSON.stringify({
+      proof_run_id: 'proof-run-1',
+      run_mode: 'loop_with_pruning',
+      scope: 'autonomous',
+      source_type: 'paper',
+      source_id: 'paper-1',
+      lifecycle_generation: 1,
+      status: 'queued',
+    }), { status: 200 });
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response()));
+    const role = { provider: 'openrouter', model_id: 'other/prover', context_window: 128000, max_output_tokens: 32000 };
+
+    await autonomousAPI.runProofCheck({
+      sourceType: 'paper', sourceId: 'paper-1', runMode: 'loop_with_pruning', proofModelOverride: role, validatorModelOverride: { ...role, model_id: 'other/validator' }, noDiscoveryRoundLimit: 0,
+    });
+    await autonomousAPI.runProofCheck({
+      sourceType: 'paper', sourceId: 'paper-1', runMode: 'one_round', noDiscoveryRoundLimit: 5,
+    });
+
+    const [first, second] = fetch.mock.calls.map(([, options]) => JSON.parse(options.body));
+    expect(first.proof_model_override).toEqual(role);
+    expect(first.validator_model_override).toEqual({ ...role, model_id: 'other/validator' });
+    expect(first.no_discovery_round_limit).toBe(0);
+    expect(second).not.toHaveProperty('proof_model_override');
+    expect(second).not.toHaveProperty('validator_model_override');
+    expect(second).not.toHaveProperty('no_discovery_round_limit');
+  });
+
   test('sends lifecycle generation for proof-run stop', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
       proof_run_id: 'proof-run-2',

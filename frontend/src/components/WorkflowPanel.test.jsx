@@ -2,7 +2,7 @@ import React from 'react';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import WorkflowPanel from './WorkflowPanel';
-import { proofSearchAPI, translationAPI, workflowAPI } from '../services/api';
+import { autonomousAPI, proofSearchAPI, spendAPI, translationAPI, workflowAPI } from '../services/api';
 import { AutoTranslateContext } from '../hooks/useAutoTranslate';
 
 const listeners = new Map();
@@ -60,6 +60,14 @@ vi.mock('../services/api', () => ({
   proofSearchAPI: {
     getAssistantLatestPack: vi.fn(),
     getProof: vi.fn(),
+  },
+  autonomousAPI: {
+    controlDirector: vi.fn(),
+  },
+  spendAPI: {
+    getSpend: vi.fn().mockResolvedValue(null),
+    setSpendSettings: vi.fn(),
+    resetSpend: vi.fn(),
   },
   translationAPI: {
     getStatus: vi.fn(),
@@ -413,4 +421,131 @@ test('token count checks list measured models with an on/off control and a way t
     delete workflowAPI.resetTokenCalibration;
     resetTokenCalibrationStoreForTests();
   }
+});
+
+const directorStatus = (overrides = {}) => ({
+  enabled: true,
+  status: 'running',
+  goal: 'Prove the conjecture.',
+  episode: 2,
+  sub_goal: 'Bound the error term first.',
+  started_at: '2026-12-01T00:00:00+00:00',
+  review_requested: false,
+  stop_after_episode: false,
+  waiting_until: null,
+  last_decision: {
+    decision: 'continue_session',
+    progress_assessment: 'Two new lemmas were proved.',
+  },
+  solved: false,
+  solved_at: null,
+  ...overrides,
+});
+
+const renderPanel = (props = {}) => render(
+  <WorkflowPanel
+    isRunning={false}
+    onOpenBoostSettings={vi.fn()}
+    onOpenAssistantProof={vi.fn()}
+    collapsed={false}
+    {...props}
+  />
+);
+
+test('Director card is hidden when the Director is off', async () => {
+  renderPanel({ directorStatus: directorStatus({ enabled: false }) });
+  await screen.findByText('Token Usage');
+  expect(screen.queryByRole('region', { name: 'Autonomous Director' })).not.toBeInTheDocument();
+});
+
+test('Director card shows progress and sends control actions', async () => {
+  const user = userEvent.setup();
+  autonomousAPI.controlDirector.mockResolvedValue({
+    director: directorStatus({ stop_after_episode: true }),
+  });
+  renderPanel({ directorStatus: directorStatus() });
+
+  expect(await screen.findByRole('region', { name: 'Autonomous Director' })).toBeInTheDocument();
+  expect(screen.getByText('Researching')).toBeInTheDocument();
+  expect(screen.getByText('Episode 2')).toBeInTheDocument();
+  expect(screen.getByText(/Current focus: Bound the error term first\./)).toBeInTheDocument();
+  expect(screen.getByText(/continue the current session - Two new lemmas were proved\./)).toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: 'Stop after this episode' }));
+  expect(autonomousAPI.controlDirector).toHaveBeenCalledWith('stop_after_episode');
+  expect(await screen.findByRole('button', { name: 'Keep going' })).toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: 'Review now' }));
+  expect(autonomousAPI.controlDirector).toHaveBeenCalledWith('review_now');
+});
+
+test('Director card shows a waiting countdown and control errors', async () => {
+  const user = userEvent.setup();
+  autonomousAPI.controlDirector.mockRejectedValue(new Error('Not directing'));
+  renderPanel({
+    directorStatus: directorStatus({
+      status: 'waiting',
+      waiting_until: new Date(Date.now() + 125000).toISOString(),
+    }),
+  });
+  expect(await screen.findByRole('timer')).toHaveTextContent(/Next episode in 2m \d+s/);
+  await user.click(screen.getByRole('button', { name: 'Review now' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Not directing');
+});
+
+test('solved Director card opens the solution', async () => {
+  const user = userEvent.setup();
+  const onOpenDirectorSolution = vi.fn();
+  renderPanel({
+    directorStatus: directorStatus({ status: 'solved', solved: true, solved_at: '2026-12-02T00:00:00+00:00' }),
+    onOpenDirectorSolution,
+  });
+  expect(await screen.findByText('★ Goal solved')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Review now' })).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'View solution' }));
+  expect(onOpenDirectorSolution).toHaveBeenCalled();
+});
+
+test('spend block shows today, pace, and saves a model price', async () => {
+  const user = userEvent.setup();
+  const snapshot = {
+    success: true,
+    tracking_since: '2026-12-01T00:00:00',
+    total_cost_usd: 12.5,
+    today: '2026-12-08',
+    today_cost_usd: 3,
+    daily_target_usd: 10,
+    target_progress: 0.3,
+    expected_by_now_usd: 2,
+    unpriced_models: ['local-model'],
+    models: [
+      { model: 'local-model', input_tokens: 10, output_tokens: 5, price: null, cost_usd: null },
+    ],
+    recent_days: [],
+  };
+  spendAPI.getSpend.mockResolvedValue(snapshot);
+  spendAPI.setSpendSettings.mockResolvedValue(snapshot);
+  renderPanel();
+
+  expect(await screen.findByText('$12.50')).toBeInTheDocument();
+  expect(screen.getByText('$3.00')).toBeInTheDocument();
+  expect(screen.getByText(/Ahead of pace \(expected \$2\.00 by now\)/)).toBeInTheDocument();
+  expect(screen.getByText(/1 model has no price yet/)).toBeInTheDocument();
+  expect(screen.getByText(/never stops a run/)).toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: /Prices and target/ }));
+  await user.type(screen.getByLabelText('Input price per million tokens for local-model'), '1.5');
+  await user.type(screen.getByLabelText('Output price per million tokens for local-model'), '6');
+  await user.click(screen.getByRole('button', { name: 'Save' }));
+  expect(spendAPI.setSpendSettings).toHaveBeenCalledWith({
+    prices: { 'local-model': { input_per_million: 1.5, output_per_million: 6 } },
+    daily_target_usd: 10,
+    update_daily_target: false,
+  });
+  expect(await screen.findByText('Saved.')).toBeInTheDocument();
+
+  await user.click(screen.getByRole('button', { name: 'Reset counts' }));
+  expect(spendAPI.resetSpend).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('button', { name: 'Yes, reset' }));
+  expect(spendAPI.resetSpend).toHaveBeenCalled();
 });

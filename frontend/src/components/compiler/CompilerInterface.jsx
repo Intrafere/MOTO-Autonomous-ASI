@@ -7,6 +7,8 @@ import {
 } from '../../utils/openRouterSelection';
 import TextFileUploader from '../TextFileUploader';
 import { normalizeRoleTemperature } from '../../utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from '../../utils/roleMaxCallTime';
+import { normalizeSuperchargeAcceptanceDepth } from '../../utils/superchargeDepth';
 import AllowedOutputsRow from '../AllowedOutputsRow';
 import { buildProofSettingsPayload, publishProofSettings } from '../../utils/proofRuntimeSettings';
 import { getRuntimeDataPath } from '../../utils/runtimeConfig';
@@ -42,6 +44,7 @@ const migrateCompilerWriterSettings = (settings = {}) => ({
   writerContextSize: readWriterSetting(settings, 'ContextSize') ?? settings.writerContextSize,
   writerMaxOutput: readWriterSetting(settings, 'MaxOutput') ?? settings.writerMaxOutput,
   writerSuperchargeEnabled: readWriterSetting(settings, 'SuperchargeEnabled') ?? settings.writerSuperchargeEnabled,
+  writerSuperchargeAcceptanceDepth: readWriterSetting(settings, 'SuperchargeAcceptanceDepth') ?? settings.writerSuperchargeAcceptanceDepth,
 });
 
 function CompilerInterface({
@@ -273,7 +276,9 @@ function CompilerInterface({
         validator_context_size: settings.validatorContextSize ?? validatorContextSize,
         validator_max_output_tokens: settings.validatorMaxOutput,
         validator_supercharge_enabled: Boolean(settings.validatorSuperchargeEnabled),
+        validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(settings.validatorSuperchargeAcceptanceDepth),
         validator_temperature: normalizeRoleTemperature(settings.validatorTemperature),
+        validator_max_call_seconds: normalizeRoleMaxCallSeconds(settings.validatorMaxCallSeconds),
         // Writing submitter config with OpenRouter support
         writer_provider: lmStudioEnabled ? (settings.writerProvider || 'lm_studio') : 'openrouter',
         writer_model: settings.writerModel,
@@ -283,7 +288,9 @@ function CompilerInterface({
         writer_context_size: settings.writerContextSize ?? writerContextSize,
         writer_max_output_tokens: settings.writerMaxOutput,
         writer_supercharge_enabled: Boolean(settings.writerSuperchargeEnabled),
+        writer_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(settings.writerSuperchargeAcceptanceDepth),
         writer_temperature: normalizeRoleTemperature(settings.writerTemperature),
+        writer_max_call_seconds: normalizeRoleMaxCallSeconds(settings.writerMaxCallSeconds),
         // Rigor & Proofs Submitter config with OpenRouter support
         high_param_provider: lmStudioEnabled ? (settings.highParamProvider || 'lm_studio') : 'openrouter',
         high_param_model: settings.highParamModel,
@@ -293,7 +300,9 @@ function CompilerInterface({
         high_param_context_size: settings.highParamContextSize ?? highParamContextSize,
         high_param_max_output_tokens: settings.highParamMaxOutput,
         high_param_supercharge_enabled: Boolean(settings.highParamSuperchargeEnabled),
+        high_param_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(settings.highParamSuperchargeAcceptanceDepth),
         high_param_temperature: normalizeRoleTemperature(settings.highParamTemperature),
+        high_param_max_call_seconds: normalizeRoleMaxCallSeconds(settings.highParamMaxCallSeconds),
         // Deprecated critique fields mirror Rigor & Proofs for compatibility.
         critique_submitter_provider: lmStudioEnabled ? (settings.highParamProvider || 'lm_studio') : 'openrouter',
         critique_submitter_model: settings.highParamModel,
@@ -303,7 +312,9 @@ function CompilerInterface({
         critique_submitter_context_window: settings.highParamContextSize ?? highParamContextSize,
         critique_submitter_max_tokens: settings.highParamMaxOutput,
         critique_submitter_supercharge_enabled: Boolean(settings.highParamSuperchargeEnabled),
+        critique_submitter_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(settings.highParamSuperchargeAcceptanceDepth),
         critique_submitter_temperature: normalizeRoleTemperature(settings.highParamTemperature),
+        critique_submitter_max_call_seconds: normalizeRoleMaxCallSeconds(settings.highParamMaxCallSeconds),
         assistant_provider: assistantMemoryEnabled
           ? (lmStudioEnabled ? (settings.assistantProvider || settings.validatorProvider || 'lm_studio') : 'openrouter')
           : (lmStudioEnabled ? (settings.validatorProvider || 'lm_studio') : 'openrouter'),
@@ -320,8 +331,12 @@ function CompilerInterface({
         assistant_context_size: assistantMemoryEnabled ? (settings.assistantContextSize || settings.validatorContextSize || validatorContextSize) : 0,
         assistant_max_output_tokens: assistantMemoryEnabled ? (settings.assistantMaxOutput || settings.validatorMaxOutput) : 0,
         assistant_supercharge_enabled: assistantMemoryEnabled && Boolean(settings.assistantSuperchargeEnabled),
+        assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(settings.assistantSuperchargeAcceptanceDepth ?? settings.validatorSuperchargeAcceptanceDepth),
         assistant_temperature: assistantMemoryEnabled
           ? normalizeRoleTemperature(settings.assistantTemperature)
+          : null,
+        assistant_max_call_seconds: assistantMemoryEnabled
+          ? normalizeRoleMaxCallSeconds(settings.assistantMaxCallSeconds)
           : null,
         allow_mathematical_proofs: Boolean(mathematicalProofsAllowed),
         allow_research_papers: Boolean(researchPapersAllowed)

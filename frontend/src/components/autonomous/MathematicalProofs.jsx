@@ -553,7 +553,7 @@ function MathematicalProofs({
     setViewMode('list');
   };
 
-  const handleRunProofCheck = async (runMode) => {
+  const handleRunProofCheck = async (runMode, runOptions = {}) => {
     if (!manualSourceId) {
       return;
     }
@@ -566,6 +566,7 @@ function MathematicalProofs({
         sourceId: manualSourceId,
         scope: proofScope,
         runMode,
+        ...runOptions,
       });
       setManualCheckMessage(
         `Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for ${manualSourceType} ${manualSourceId}.`
@@ -976,6 +977,8 @@ function MathematicalProofs({
       {showProofCheckMode && (
         <ProofCheckModeModal
           sourceTitle={`${manualSourceType} ${manualSourceId}`}
+          sourceType={manualSourceType}
+          sourceId={manualSourceId}
           busy={manualCheckPending}
           error={manualCheckMessage.startsWith('Failed') ? manualCheckMessage : ''}
           onClose={() => setShowProofCheckMode(false)}

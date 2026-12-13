@@ -178,7 +178,7 @@ test('a library proof waiting for its translation points to Translate all', asyn
   expect(await screen.findByText(/^Spanish translation queued/, {}, { timeout: 3000 })).toHaveTextContent(
     'Spanish translation queued — #3 in line. Showing the original until it is ready. To translate your whole '
       + 'library in the background, use Translate all older items in the Foreign Language Translation w/ '
-      + 'Top-p window (Skills And Enhancements).',
+      + 'Top-p window (Agent Tools).',
   );
 });
 
@@ -196,7 +196,7 @@ test.each([
   await user.click(await screen.findByRole('button', { name: 'Expand proof Lib.Helper' }));
   expect(await screen.findByText(/^Spanish translation queued/, {}, { timeout: 3000 })).toHaveTextContent(
     `To translate your whole library in the background, check ${names} in Current runs, then use Translate all `
-      + 'older items in the Foreign Language Translation w/ Top-p window (Skills And Enhancements).',
+      + 'older items in the Foreign Language Translation w/ Top-p window (Agent Tools).',
   );
 });
 
@@ -216,7 +216,7 @@ test('with only Aggregator checked, an opened Single Paper Writer proof says Tra
   const notice = await screen.findByText(/^Spanish translation queued/, {}, { timeout: 3000 });
   expect(notice).toHaveTextContent(
     'To translate your library in the background, use Translate all older items in the Foreign Language '
-      + 'Translation w/ Top-p window (Skills And Enhancements). It skips Single Paper Writer items until you check '
+      + 'Translation w/ Top-p window (Agent Tools). It skips Single Paper Writer items until you check '
       + 'Single Paper Writer in Current runs.',
   );
   expect(notice).not.toHaveTextContent('whole library');

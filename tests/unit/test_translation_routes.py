@@ -46,6 +46,7 @@ STATUS_KEYS = {
     "batch_translation",
     "modes",
     "max_parallel_jobs",
+    "parallel_jobs_unlimited",
     "state",
     "status_label",
     "message",

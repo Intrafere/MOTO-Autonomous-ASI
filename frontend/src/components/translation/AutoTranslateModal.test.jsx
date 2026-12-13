@@ -54,6 +54,7 @@ const ROLE = (modelId, overrides = {}) => ({
   context_window: 131072,
   max_output_tokens: 25000,
   temperature: null,
+  max_call_seconds: null,
   ...overrides,
 });
 
@@ -720,6 +721,9 @@ describe('batch translation', () => {
     expect(batchCapacityText(4)).toBe('Up to 4 documents translate at once.');
     expect(batchCapacityText(0)).toBe('');
     expect(batchCapacityText(undefined)).toBe('');
+    expect(batchCapacityText(1000000, true)).toBe(
+      'Every waiting document translates at once; your vLLM server queues the work.',
+    );
   });
 });
 

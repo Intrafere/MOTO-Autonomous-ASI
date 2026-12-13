@@ -38,6 +38,7 @@ const ROLE = (modelId, overrides = {}) => ({
   context_window: 131072,
   max_output_tokens: 25000,
   temperature: null,
+  max_call_seconds: null,
   ...overrides,
 });
 

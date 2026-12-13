@@ -5,7 +5,9 @@ import {
   getActivityIdentity,
   hasRecentActivityDuplicate,
   normalizeActivityEvent,
+  withProofModel,
 } from './activityNormalization';
+import { formatMasterProofMessage } from './activityStyles';
 
 describe('shared activity normalization', () => {
   test('normalizes legacy names and additive assurance fields', () => {
@@ -153,4 +155,30 @@ describe('shared activity normalization', () => {
       }).outcome).toBe(activityOutcome);
     },
   );
+});
+
+describe('proof activity names its model', () => {
+  test('every proof line in every feed shows the proof model once', () => {
+    const data = { proof_label: 'A', proof_model: 'anthropic/claude-haiku-5', kind: 'attempt_started', message: 'Master proof obligation `x`: attempt 1 started.' };
+    const event = normalizeActivityEvent({ type: 'master_proof_progress', message: formatMasterProofMessage(data), data });
+    expect(event.message).toBe('Proof A [claude-haiku-5] - Master proof obligation `x`: attempt 1 started.');
+    // Restored or re-normalized rows are not tagged twice.
+    expect(normalizeActivityEvent(event).message).toBe(event.message);
+  });
+
+  test('lines without a proof label get the model in front', () => {
+    expect(withProofModel('Brainstorm proof verified', { proof_model: 'm/solver' }, 'leanoj_brainstorm_proof_verified'))
+      .toBe('[solver] Brainstorm proof verified');
+  });
+
+  test('validator decisions name the Validator model, not the proof model', () => {
+    expect(withProofModel('Proof list approved.', { proof_model: 'p', validator_model: 'v/check' }, 'proof_candidate_list_review_accepted'))
+      .toBe('[Validator: check] Proof list approved.');
+  });
+
+  test('lines that already name the model, or have none, stay unchanged', () => {
+    expect(withProofModel('Proof A (primary proof model: m1) started', { proof_model: 'm1' }, 'proof_attempt_started'))
+      .toBe('Proof A (primary proof model: m1) started');
+    expect(withProofModel('Proof A started', {}, 'proof_attempt_started')).toBe('Proof A started');
+  });
 });

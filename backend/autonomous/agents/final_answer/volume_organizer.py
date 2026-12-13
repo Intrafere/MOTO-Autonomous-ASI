@@ -36,7 +36,7 @@ from backend.shared.models import (
     VolumeChapter
 )
 from backend.shared.prompt_feedback_budget import fit_prompt_with_feedback
-from backend.shared.provider_errors import ProviderContextLengthError
+from backend.shared.provider_errors import ProviderContextLengthError, ProviderRouteIdentity
 from backend.autonomous.prompts.final_answer_prompts import (
     build_volume_organization_prompt,
     build_volume_validation_prompt
@@ -209,6 +209,31 @@ def _is_tier3_model_call_failure(exc: Exception) -> bool:
         or "upstream provider timeout" in message
         or "response missing 'choices'" in message
         or "no api key" in message
+    )
+
+
+def _context_overflow(
+    noun: str,
+    *,
+    role_id: str,
+    model: str,
+    prompt_tokens: int,
+    max_input_tokens: int,
+) -> ProviderContextLengthError:
+    """Typed overflow for a Tier 3 prompt that cannot fit its role's input budget.
+
+    It is never a rejection and never uses up one of the fixed iterations.
+    """
+    config = api_client_manager.get_role_config(role_id)
+    return ProviderContextLengthError(
+        f"{noun} prompt ({prompt_tokens} tokens) exceeds the configured "
+        f"input budget ({max_input_tokens} tokens).",
+        route=ProviderRouteIdentity(
+            provider=config.provider if config else "",
+            model=model,
+            role_id=role_id,
+        ),
+        required_tokens=prompt_tokens,
     )
 
 
@@ -443,7 +468,13 @@ class VolumeOrganizer:
             
             if prompt_tokens > max_input:
                 logger.error(f"VolumeOrganizer: Prompt too large ({prompt_tokens} > {max_input})")
-                return None
+                raise _context_overflow(
+                    "Volume organization",
+                    role_id=self.role_id,
+                    model=self.submitter_model,
+                    prompt_tokens=prompt_tokens,
+                    max_input_tokens=max_input,
+                )
             
             self.task_sequence += 1
             
@@ -545,81 +576,81 @@ class VolumeOrganizer:
         Raises:
             ModelOutputContractError: the validator reply did not match its JSON
                 contract after one bounded retry (not a semantic rejection).
-        """
-        try:
-            # Build validation prompt
-            prompt = build_volume_validation_prompt(
-                user_research_prompt=user_research_prompt,
-                papers_summary=all_papers,
-                volume_organization=organization.model_dump()
-            )
-            from backend.shared.solution_path.integration import with_validator_hook
-            prompt = with_validator_hook(
-                prompt, getattr(self, "solution_path_manager", None)
-            )
-            
-            # Validate prompt size
-            prompt_tokens = count_tokens(prompt)
-            max_input = self._calculate_validator_max_input_tokens()
-            
-            if prompt_tokens > max_input:
-                logger.error(f"VolumeOrganizer: Validation prompt too large ({prompt_tokens} > {max_input})")
-                return False, "Validation prompt exceeds context limit"
-            
-            # Generate task ID
-            task_id = self.get_current_task_id()
-            self.task_sequence += 1
-            
-            if self.task_tracking_callback:
-                self.task_tracking_callback("started", task_id)
-            
-            logger.info(f"VolumeOrganizer: Validating organization (task_id={task_id})")
-            
-            response = await api_client_manager.generate_completion(
-                task_id=task_id,
-                role_id=f"{self.role_id}_validator",
-                model=self.validator_model,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=self.validator_max_output_tokens,
-            )
-            
-            if self.task_tracking_callback:
-                self.task_tracking_callback("completed", task_id)
+            ProviderContextLengthError: the validation prompt cannot fit the
+                validator's input budget (not a semantic rejection).
 
-            validator_role = f"{self.role_id}_validator"
-            decision, reasoning, data = await parse_with_contract_retry(
-                response_text(response),
-                lambda parsed: _parse_validation(parsed, role=validator_role),
-                prompt=prompt,
-                task_id=task_id,
+        Provider and internal failures propagate as they are: they are never
+        recorded as a rejection.
+        """
+        validator_role = f"{self.role_id}_validator"
+        # Build validation prompt
+        prompt = build_volume_validation_prompt(
+            user_research_prompt=user_research_prompt,
+            papers_summary=all_papers,
+            volume_organization=organization.model_dump()
+        )
+        from backend.shared.solution_path.integration import with_validator_hook
+        prompt = with_validator_hook(
+            prompt, getattr(self, "solution_path_manager", None)
+        )
+
+        # Validate prompt size
+        prompt_tokens = count_tokens(prompt)
+        max_input = self._calculate_validator_max_input_tokens()
+
+        if prompt_tokens > max_input:
+            logger.error(f"VolumeOrganizer: Validation prompt too large ({prompt_tokens} > {max_input})")
+            raise _context_overflow(
+                "Volume organization validation",
                 role_id=validator_role,
                 model=self.validator_model,
-                context_window=self.validator_context_window,
-                max_output_tokens=self.validator_max_output_tokens,
-                response_noun="validation decision",
-                response_shape=_VALIDATION_SHAPE,
-            )
-            from backend.shared.solution_path.integration import enqueue_optional_update
-            await enqueue_optional_update(
-                data,
-                getattr(self, "solution_path_manager", None),
-                proposer_role=validator_role,
-                source_task_id=task_id,
-                source_phase="volume_organization_validation",
-                source_decision=decision,
+                prompt_tokens=prompt_tokens,
+                max_input_tokens=max_input,
             )
 
-            return decision == "accept", reasoning
+        # Generate task ID
+        task_id = self.get_current_task_id()
+        self.task_sequence += 1
 
-        except FreeModelExhaustedError:
-            raise
-        except ModelOutputContractError:
-            raise
-        except Exception as e:
-            if _is_tier3_model_call_failure(e):
-                raise
-            logger.error(f"VolumeOrganizer: Error validating organization: {e}")
-            return False, str(e)
+        if self.task_tracking_callback:
+            self.task_tracking_callback("started", task_id)
+
+        logger.info(f"VolumeOrganizer: Validating organization (task_id={task_id})")
+
+        response = await api_client_manager.generate_completion(
+            task_id=task_id,
+            role_id=validator_role,
+            model=self.validator_model,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=self.validator_max_output_tokens,
+        )
+
+        if self.task_tracking_callback:
+            self.task_tracking_callback("completed", task_id)
+
+        decision, reasoning, data = await parse_with_contract_retry(
+            response_text(response),
+            lambda parsed: _parse_validation(parsed, role=validator_role),
+            prompt=prompt,
+            task_id=task_id,
+            role_id=validator_role,
+            model=self.validator_model,
+            context_window=self.validator_context_window,
+            max_output_tokens=self.validator_max_output_tokens,
+            response_noun="validation decision",
+            response_shape=_VALIDATION_SHAPE,
+        )
+        from backend.shared.solution_path.integration import enqueue_optional_update
+        await enqueue_optional_update(
+            data,
+            getattr(self, "solution_path_manager", None),
+            proposer_role=validator_role,
+            source_task_id=task_id,
+            source_phase="volume_organization_validation",
+            source_decision=decision,
+        )
+
+        return decision == "accept", reasoning
     
     def get_writing_order(self, volume: VolumeOrganization) -> List[VolumeChapter]:
         """

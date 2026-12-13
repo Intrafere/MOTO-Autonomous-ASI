@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import hashlib
 import json
@@ -68,7 +69,11 @@ from backend.shared.lean4_client import (
     raise_for_lean_workspace_failure,
     recover_lean_workspace,
 )
-from backend.shared.lean_proof_integrity import strip_lean_comments_and_strings, validate_lean_proof_integrity
+from backend.shared.lean_proof_integrity import (
+    audit_lean_proof_axioms,
+    strip_lean_comments_and_strings,
+    validate_lean_proof_integrity,
+)
 from backend.shared.model_error_utils import is_non_retryable_model_error
 from backend.shared.models import (
     LeanOJAttemptRecord,
@@ -233,7 +238,7 @@ class LeanOJConfigurationError(RuntimeError):
 
 
 class LeanOJBatchValidationContractError(RuntimeError):
-    """A batch validator response could not be matched to every input item."""
+    """A topic or brainstorm validator reply did not give a usable decision for every item."""
 
 
 _BrainstormSubmission = tuple[int, str, dict[str, Any]]
@@ -394,7 +399,7 @@ class LeanOJCoordinator:
 
     async def _broadcast(self, event: str, data: Optional[dict[str, Any]] = None) -> None:
         if self._broadcast_callback:
-            payload = data or {}
+            payload = self._with_proof_model(event, data or {})
             semantic = any(
                 marker in event
                 for marker in ("validated", "accepted", "rejected", "declined")
@@ -431,6 +436,18 @@ class LeanOJCoordinator:
                     detail=payload.get("error_summary") or payload.get("message"),
                 ),
             )
+
+    def _with_proof_model(self, event: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Name the proof model behind proof activity for Live Activity."""
+        if payload.get("proof_model"):
+            return payload
+        if "proof" not in event and not event.startswith("leanoj_final"):
+            return payload
+        model = payload.get("submitter_model")
+        if not model and (event.startswith("leanoj_final") or event.startswith("leanoj_master_proof")):
+            final_solver = getattr(self._request, "final_solver", None)
+            model = getattr(final_solver, "model_id", "")
+        return {**payload, "proof_model": model} if model else payload
 
     @staticmethod
     def _is_context_overflow_exception(exc: BaseException) -> bool:
@@ -1068,11 +1085,35 @@ class LeanOJCoordinator:
             build_topic_selection_prompt(request.user_prompt, request.lean_template, self._validated_topics),
         )
         selected = str(selected_raw.get("topic") or "").strip() or self._validated_topics[0]
-        if not await self._validate_topic(request, selected):
+        while True:
+            try:
+                selection_accepted = await self._validate_topic(request, selected)
+                break
+            except LeanOJBatchValidationContractError as exc:
+                # An unusable validator reply is no decision: ask again.
+                await self._broadcast(
+                    "leanoj_topic_batch_validation_failed",
+                    {
+                        "validation_stage": "parse_error",
+                        "batch_size": 1,
+                        "message": str(exc),
+                    },
+                )
+        if not selection_accepted:
             selected = self._validated_topics[0]
 
         await self._persist_and_broadcast("leanoj_initial_topic_selected", {"topic": selected})
         return selected
+
+    @staticmethod
+    def _single_validation_decision(raw: dict[str, Any], *, item_label: str) -> bool:
+        """Read one validator decision; a missing or unknown one breaks the contract."""
+        decision = str(raw.get("decision") or "").strip().lower()
+        if decision not in {"accept", "reject"}:
+            raise LeanOJBatchValidationContractError(
+                f"LeanOJ {item_label} validator had invalid decision {decision[:80]!r}."
+            )
+        return decision == "accept"
 
     async def _validate_topic(
         self,
@@ -1091,7 +1132,7 @@ class LeanOJCoordinator:
                 accepted_topics if accepted_topics is not None else self._validated_topics,
             ),
         )
-        accepted = str(raw.get("decision") or "").strip().lower() == "accept"
+        accepted = self._single_validation_decision(raw, item_label="topic")
         self._last_brainstorm_validation_decisions = [
             {
                 "accepted": accepted,
@@ -1168,6 +1209,11 @@ class LeanOJCoordinator:
         topic_queue: asyncio.Queue[_TopicCandidate] = asyncio.Queue(
             maxsize=max(3, len(request.brainstorm_submitters) * 2)
         )
+        # Topics dequeued for a validation whose reply broke its contract go
+        # back here, ahead of the queue: the validator is the queue's only
+        # consumer, so putting them back into a full bounded queue would wait
+        # forever.
+        restored_topics: collections.deque[_TopicCandidate] = collections.deque()
         submitter_tasks = [
             asyncio.create_task(
                 self._topic_submitter_loop(
@@ -1200,7 +1246,11 @@ class LeanOJCoordinator:
                     return False
 
                 remaining_topics = target_topics - len(self._validated_topics)
-                batch = await self._dequeue_topic_batch(topic_queue, max_count=min(3, remaining_topics))
+                batch = await self._dequeue_topic_batch(
+                    topic_queue,
+                    max_count=min(3, remaining_topics),
+                    restored=restored_topics,
+                )
                 if not batch:
                     if all(task.done() for task in submitter_tasks):
                         errors = [
@@ -1243,8 +1293,7 @@ class LeanOJCoordinator:
                             "message": str(exc),
                         },
                     )
-                    for item in batch:
-                        await topic_queue.put(item)
+                    restored_topics.extendleft(reversed(batch))
                     continue
                 validation_decisions = list(self._last_brainstorm_validation_decisions)
                 for batch_index, ((submitter_index, topic, metadata), accepted) in enumerate(
@@ -1649,22 +1698,18 @@ class LeanOJCoordinator:
                 ):
                     submitter_config = request.brainstorm_submitters[submitter_index - 1]
                     creativity_emphasized = bool((metadata or {}).get("creativity_emphasized"))
-                    proof_payload = (metadata or {}).get("brainstorm_lean_proof")
-                    lean_verified_proof = (
-                        isinstance(proof_payload, dict)
-                        and bool(str(proof_payload.get("theorem_statement") or "").strip())
-                        and bool(str(proof_payload.get("lean_code") or "").strip())
+                    # A Lean-verified brainstorm proof is preserved for future
+                    # context whatever the validator decided; only an accepted
+                    # submission enters brainstorm memory.
+                    await self._record_accepted_brainstorm_proof(
+                        request,
+                        submitter_index,
+                        metadata,
+                        control_generation=validation_generation,
                     )
-                    accepted = accepted or lean_verified_proof
+                    if not self._owns_control_generation(validation_generation):
+                        return
                     if accepted:
-                        await self._record_accepted_brainstorm_proof(
-                            request,
-                            submitter_index,
-                            metadata,
-                            control_generation=validation_generation,
-                        )
-                        if not self._owns_control_generation(validation_generation):
-                            return
                         validation_feedback = (
                             validation_decisions[batch_index]
                             if batch_index < len(validation_decisions)
@@ -2143,7 +2188,20 @@ class LeanOJCoordinator:
         topic_queue: asyncio.Queue[_TopicCandidate],
         *,
         max_count: int = 3,
+        restored: Optional[collections.deque[_TopicCandidate]] = None,
     ) -> list[_TopicCandidate]:
+        """Take restored topics first, then queued ones, without blocking on a refill."""
+        batch: list[_TopicCandidate] = []
+        while restored and len(batch) < max_count:
+            batch.append(restored.popleft())
+        if batch:
+            while len(batch) < max_count:
+                try:
+                    batch.append(topic_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            return batch
+
         try:
             first = await asyncio.wait_for(topic_queue.get(), timeout=1.0)
         except asyncio.TimeoutError:
@@ -2287,7 +2345,7 @@ class LeanOJCoordinator:
                 ),
             ),
         )
-        accepted = str(raw.get("decision") or "").strip().lower() == "accept"
+        accepted = self._single_validation_decision(raw, item_label="brainstorm submission")
         self._last_brainstorm_validation_decisions = [
             {
                 "accepted": accepted,
@@ -3461,16 +3519,25 @@ class LeanOJCoordinator:
         )
 
     def _final_prompt_feedback_entries(self) -> list[dict[str, Any]]:
-        """Build a prompt-only chronological projection, preferring richer attempts."""
+        """Newest five final-mode execution entries, oldest first, preferring richer attempts.
+
+        Only final-solver execution feedback enters (final attempts and their
+        context events); run-wide feedback such as brainstorm rejections never
+        does. Every final attempt is recorded with a matching event, so an
+        attempt with no event left is older than the bounded event history.
+        """
+        attempts = [
+            attempt
+            for attempt in self._final_attempts
+            if isinstance(attempt, dict) and self._is_final_prompt_feedback_safe(attempt)
+        ]
         attempts_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for attempt in self._final_attempts:
-            if not isinstance(attempt, dict) or not self._is_final_prompt_feedback_safe(attempt):
-                continue
+        for attempt in attempts:
             attempts_by_key.setdefault(self._final_feedback_overlap_key(attempt), []).append(attempt)
 
-        projected: list[dict[str, Any]] = []
+        newest_first: list[dict[str, Any]] = []
         used_attempt_ids: set[int] = set()
-        for event in self._final_context_events:
+        for event in reversed(self._final_context_events):
             if (
                 not isinstance(event, dict)
                 or event.get("event_type") != "failure"
@@ -3478,30 +3545,15 @@ class LeanOJCoordinator:
             ):
                 continue
             matches = attempts_by_key.get(self._final_feedback_overlap_key(event), [])
-            richer = next((item for item in matches if id(item) not in used_attempt_ids), None)
+            richer = next((item for item in reversed(matches) if id(item) not in used_attempt_ids), None)
             if richer is not None:
-                projected.append(dict(richer))
+                newest_first.append(dict(richer))
                 used_attempt_ids.add(id(richer))
             else:
-                projected.append(dict(event))
+                newest_first.append(dict(event))
 
-        for attempt in self._final_attempts:
-            if (
-                isinstance(attempt, dict)
-                and id(attempt) not in used_attempt_ids
-                and self._is_final_prompt_feedback_safe(attempt)
-            ):
-                projected.append(dict(attempt))
-
-        known_keys = {self._final_feedback_overlap_key(item) for item in projected}
-        for feedback in self._failed_feedback:
-            if not isinstance(feedback, dict) or not self._is_final_prompt_feedback_safe(feedback):
-                continue
-            key = self._final_feedback_overlap_key(feedback)
-            if key not in known_keys:
-                projected.append(dict(feedback))
-                known_keys.add(key)
-        return projected[-5:]
+        older_attempts = [dict(attempt) for attempt in attempts if id(attempt) not in used_attempt_ids]
+        return [*older_attempts, *reversed(newest_first)][-5:]
 
     @staticmethod
     def _project_feedback_packet(
@@ -4226,6 +4278,16 @@ class LeanOJCoordinator:
                     )
                     lean_result.success = False
                     lean_result.error_output = adequacy_error
+            if lean_result.success:
+                axiom_audit = await audit_lean_proof_axioms(
+                    lean_code=lean_code,
+                    allowed_baseline=request.lean_template,
+                )
+                if not self._owns_control_generation(control_generation):
+                    return lean_result, ""
+                if not axiom_audit.valid:
+                    lean_result.success = False
+                    lean_result.error_output = axiom_audit.reason
             if lean_result.success:
                 review_solved, review_feedback, lean_pass_feedback = await self._review_final_solution_completion(
                     request,
@@ -5710,6 +5772,17 @@ class LeanOJCoordinator:
                             "attempt": attempt_index,
                         }
                     )
+                    if task_prefix == "leanoj_final":
+                        # Unusable final-solver JSON is final execution feedback
+                        # for later edits.
+                        self._record_final_context_event(
+                            "failure",
+                            request="final Proof Solver master proof edit JSON",
+                            error_summary=(
+                                f"Final solver reply was not usable JSON: {type(exc).__name__}: "
+                                f"{self._summarize_error(str(exc), limit=700)}"
+                            ),
+                        )
                 await self._persist_and_broadcast(
                     "leanoj_role_json_retrying",
                     {
@@ -5865,7 +5938,9 @@ class LeanOJCoordinator:
                 context_window=config.context_window,
                 max_output_tokens=config.max_output_tokens,
                 supercharge_enabled=config.supercharge_enabled,
+                supercharge_acceptance_depth=config.supercharge_acceptance_depth,
                 temperature=config.temperature,
+                max_call_seconds=config.max_call_seconds,
             ),
         )
 

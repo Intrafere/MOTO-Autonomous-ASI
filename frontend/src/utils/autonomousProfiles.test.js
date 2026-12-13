@@ -4,6 +4,7 @@ import {
   XAI_GROK_STARTUP_CHOICE,
   applyCloudAccessStartupDefaults,
   applyVllmStartupDefaults,
+  directorHoursToSeconds,
   getStoredAutonomousSettings,
   persistAutonomousSettings,
   RECOMMENDED_PROFILE_KEYS,
@@ -112,6 +113,7 @@ test('normalizes deprecated autonomous critique fields from Rigor & Proofs setti
       high_param_context_window: 8192,
       high_param_max_tokens: 1024,
       high_param_supercharge_enabled: true,
+      high_param_supercharge_acceptance_depth: 5,
       critique_submitter_provider: 'openai_codex_oauth',
       critique_submitter_model: 'stale-critique-model',
       critique_submitter_openrouter_provider: 'StaleHost',
@@ -120,6 +122,7 @@ test('normalizes deprecated autonomous critique fields from Rigor & Proofs setti
       critique_submitter_context_window: 1234,
       critique_submitter_max_tokens: 123,
       critique_submitter_supercharge_enabled: false,
+      critique_submitter_supercharge_acceptance_depth: 9,
     },
   });
 
@@ -131,6 +134,7 @@ test('normalizes deprecated autonomous critique fields from Rigor & Proofs setti
   expect(settings.localConfig.critique_submitter_context_window).toBe(8192);
   expect(settings.localConfig.critique_submitter_max_tokens).toBe(1024);
   expect(settings.localConfig.critique_submitter_supercharge_enabled).toBe(true);
+  expect(settings.localConfig.critique_submitter_supercharge_acceptance_depth).toBe(5);
 });
 
 test('autonomous start config sends deprecated critique fields mirrored from Rigor & Proofs', () => {
@@ -159,6 +163,7 @@ test('autonomous start config sends deprecated critique fields mirrored from Rig
       high_param_context_window: 8192,
       high_param_max_tokens: 1024,
       high_param_supercharge_enabled: true,
+      high_param_supercharge_acceptance_depth: 6,
       critique_submitter_provider: 'lm_studio',
       critique_submitter_model: 'stale-critique-model',
       critique_submitter_context_window: 999,
@@ -173,6 +178,9 @@ test('autonomous start config sends deprecated critique fields mirrored from Rig
   expect(config.critique_submitter_context_window).toBe(config.high_param_context_window);
   expect(config.critique_submitter_max_tokens).toBe(config.high_param_max_tokens);
   expect(config.critique_submitter_supercharge_enabled).toBe(true);
+  expect(config.high_param_supercharge_acceptance_depth).toBe(6);
+  expect(config.critique_submitter_supercharge_acceptance_depth).toBe(6);
+  expect(config.validator_supercharge_acceptance_depth).toBe(3);
 });
 
 test('migrates legacy autonomous writer local config into current writer fields', () => {
@@ -218,12 +226,14 @@ test('omitted autonomous Assistant supercharge follows Validator unless Assistan
     localConfig: {
       validator_model: 'validator-model',
       validator_supercharge_enabled: true,
+      validator_supercharge_acceptance_depth: 4,
       high_param_model: 'rigor-model',
     },
   });
 
   expect(inherited.localConfig.assistant_model).toBe('validator-model');
   expect(inherited.localConfig.assistant_supercharge_enabled).toBe(true);
+  expect(inherited.localConfig.assistant_supercharge_acceptance_depth).toBe(4);
 
   const explicit = persistAutonomousSettings({
     localConfig: {
@@ -231,12 +241,14 @@ test('omitted autonomous Assistant supercharge follows Validator unless Assistan
       validator_supercharge_enabled: true,
       assistant_model: 'assistant-model',
       assistant_supercharge_enabled: false,
+      assistant_supercharge_acceptance_depth: 8,
       high_param_model: 'rigor-model',
     },
   });
 
   expect(explicit.localConfig.assistant_model).toBe('assistant-model');
   expect(explicit.localConfig.assistant_supercharge_enabled).toBe(false);
+  expect(explicit.localConfig.assistant_supercharge_acceptance_depth).toBe(8);
 });
 
 test('persisted autonomous settings store only public non-secret configuration', () => {
@@ -385,6 +397,35 @@ test('partial autonomous settings saves preserve existing output and creativity 
   expect(rawStoredSettings.allowMathematicalProofs).toBe(false);
   expect(rawStoredSettings.allowResearchPapers).toBe(true);
   expect(rawStoredSettings.creativityEmphasisBoostEnabled).toBe(true);
+});
+
+test('Director settings default off, persist, and survive partial saves', () => {
+  const defaults = settingsToAutonomousConfig(getStoredAutonomousSettings());
+  expect(defaults.autonomous_director_enabled).toBe(false);
+  expect(defaults).not.toHaveProperty('director_review_interval_hours');
+  expect(defaults.director_no_progress_hours).toBe(3);
+
+  persistAutonomousSettings({
+    directorEnabled: true,
+    directorNoProgressHours: 1000,
+  });
+  const updated = persistAutonomousSettings({ localConfig: { validator_model: 'validator-model' } });
+
+  expect(updated.directorEnabled).toBe(true);
+  expect(updated.directorNoProgressHours).toBe(168);
+  const stored = JSON.parse(localStorage.getItem('autonomous_research_settings'));
+  expect(stored).toMatchObject({ directorEnabled: true, directorNoProgressHours: 168 });
+  expect(settingsToAutonomousConfig(getStoredAutonomousSettings())).toMatchObject({
+    autonomous_director_enabled: true,
+    director_no_progress_hours: 168,
+  });
+});
+
+test('Director hours convert to clamped start-request seconds', () => {
+  expect(directorHoursToSeconds(6, 6)).toBe(21600);
+  expect(directorHoursToSeconds(0.1, 6)).toBe(1800);
+  expect(directorHoursToSeconds(500, 6)).toBe(604800);
+  expect(directorHoursToSeconds(undefined, 3)).toBe(10800);
 });
 
 test('Mathematical Proofs output defaults off only for new users', () => {

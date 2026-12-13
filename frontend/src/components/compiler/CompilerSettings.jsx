@@ -22,6 +22,12 @@ import CloudReasoningControl from '../CloudReasoningControl';
 import TokenCountNote from '../TokenCountNote';
 import RoleAdvancedSettings from '../RoleAdvancedSettings';
 import { normalizeRoleTemperature } from '../../utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from '../../utils/roleMaxCallTime';
+import {
+  DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+  normalizeSuperchargeAcceptanceDepth,
+} from '../../utils/superchargeDepth';
+import SuperchargeControl from '../SuperchargeControl';
 import {
   chooseCloudAccessProvider,
   isCloudSubscriptionProvider,
@@ -33,7 +39,6 @@ import HelpTooltip from '../HelpTooltip';
 import HighlightedModelsSidebar from '../HighlightedModelsSidebar';
 import OpenRouterFreeModelsControl from '../OpenRouterFreeModelsControl';
 import ProofStrengthBadge from '../ProofStrengthBadge';
-import UsageLevelBadge from '../UsageLevelBadge';
 import RawSettingsEditor from '../RawSettingsEditor';
 import '../autonomous/AutonomousResearch.css';
 import '../settings-common.css';
@@ -41,7 +46,6 @@ import '../settings-common.css';
 const SETTINGS_KEY = 'compiler_settings';
 const RAW_VIEW_EXIT_WARNING = 'Switching back to the GUI view will restore your last GUI settings/profile and discard raw-only changes. Continue?';
 const formatRawSettings = (value) => JSON.stringify(value, null, 2);
-const SUPERCHARGE_TOOLTIP = 'Supercharge makes this role generate 4 full answer attempts, then run a 5th same-model call to choose or synthesize the best final answer. It uses 5x the API calls, so it is about 5x slower and 5x more costly, but can produce more intelligent answers.';
 const LEGACY_WRITER_CAMEL_PREFIX = ['high', 'Context'].join('');
 
 const isMeaningfulWriterSetting = (value, suffix) => {
@@ -85,7 +89,9 @@ function CompilerSettings({
   const [validatorContextSize, setValidatorContextSize] = useState(DEFAULT_CONTEXT_WINDOW);
   const [validatorMaxOutput, setValidatorMaxOutput] = useState(DEFAULT_MAX_OUTPUT_TOKENS);
   const [validatorSuperchargeEnabled, setValidatorSuperchargeEnabled] = useState(false);
+  const [validatorSuperchargeAcceptanceDepth, setValidatorSuperchargeAcceptanceDepth] = useState(DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH);
   const [validatorTemperature, setValidatorTemperature] = useState(null);
+  const [validatorMaxCallSeconds, setValidatorMaxCallSeconds] = useState(null);
 
   // Assistant settings (defaults to Validator)
   const [assistantProvider, setAssistantProvider] = useState('lm_studio');
@@ -96,7 +102,9 @@ function CompilerSettings({
   const [assistantContextSize, setAssistantContextSize] = useState(DEFAULT_CONTEXT_WINDOW);
   const [assistantMaxOutput, setAssistantMaxOutput] = useState(DEFAULT_MAX_OUTPUT_TOKENS);
   const [assistantSuperchargeEnabled, setAssistantSuperchargeEnabled] = useState(false);
+  const [assistantSuperchargeAcceptanceDepth, setAssistantSuperchargeAcceptanceDepth] = useState(DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH);
   const [assistantTemperature, setAssistantTemperature] = useState(null);
+  const [assistantMaxCallSeconds, setAssistantMaxCallSeconds] = useState(null);
 
   // Writing settings
   const [writerProvider, setWritingProvider] = useState('lm_studio');
@@ -107,7 +115,9 @@ function CompilerSettings({
   const [writerContextSize, setWritingContextSize] = useState(DEFAULT_CONTEXT_WINDOW);
   const [writerMaxOutput, setWritingMaxOutput] = useState(DEFAULT_MAX_OUTPUT_TOKENS);
   const [writerSuperchargeEnabled, setWritingSuperchargeEnabled] = useState(false);
+  const [writerSuperchargeAcceptanceDepth, setWritingSuperchargeAcceptanceDepth] = useState(DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH);
   const [writerTemperature, setWritingTemperature] = useState(null);
+  const [writerMaxCallSeconds, setWriterMaxCallSeconds] = useState(null);
 
   // Rigor & Proofs settings (legacy highParam keys)
   const [highParamProvider, setHighParamProvider] = useState('lm_studio');
@@ -118,7 +128,9 @@ function CompilerSettings({
   const [highParamContextSize, setHighParamContextSize] = useState(DEFAULT_CONTEXT_WINDOW);
   const [highParamMaxOutput, setHighParamMaxOutput] = useState(DEFAULT_MAX_OUTPUT_TOKENS);
   const [highParamSuperchargeEnabled, setHighParamSuperchargeEnabled] = useState(false);
+  const [highParamSuperchargeAcceptanceDepth, setHighParamSuperchargeAcceptanceDepth] = useState(DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH);
   const [highParamTemperature, setHighParamTemperature] = useState(null);
+  const [highParamMaxCallSeconds, setHighParamMaxCallSeconds] = useState(null);
 
   // Deprecated critique compatibility state; saved values mirror Rigor & Proofs.
   const [critiqueSubmitterProvider, setCritiqueSubmitterProvider] = useState('lm_studio');
@@ -209,7 +221,9 @@ function CompilerSettings({
           if (settings.validatorContextSize) setValidatorContextSize(settings.validatorContextSize);
           if (settings.validatorMaxOutput) setValidatorMaxOutput(settings.validatorMaxOutput);
           if (settings.validatorSuperchargeEnabled !== undefined) setValidatorSuperchargeEnabled(settings.validatorSuperchargeEnabled);
+          setValidatorSuperchargeAcceptanceDepth(normalizeSuperchargeAcceptanceDepth(settings.validatorSuperchargeAcceptanceDepth));
           setValidatorTemperature(normalizeRoleTemperature(settings.validatorTemperature));
+          setValidatorMaxCallSeconds(normalizeRoleMaxCallSeconds(settings.validatorMaxCallSeconds));
           // Assistant
           setAssistantProvider(settings.assistantProvider || settings.validatorProvider || 'lm_studio');
           setAssistantModel(settings.assistantModel || settings.validatorModel || '');
@@ -223,7 +237,13 @@ function CompilerSettings({
               ? Boolean(settings.assistantSuperchargeEnabled)
               : Boolean(settings.validatorSuperchargeEnabled)
           );
+          setAssistantSuperchargeAcceptanceDepth(normalizeSuperchargeAcceptanceDepth(
+            settings.assistantModel
+              ? settings.assistantSuperchargeAcceptanceDepth
+              : settings.validatorSuperchargeAcceptanceDepth
+          ));
           setAssistantTemperature(normalizeRoleTemperature(settings.assistantTemperature));
+          setAssistantMaxCallSeconds(normalizeRoleMaxCallSeconds(settings.assistantMaxCallSeconds));
           // Writing
           if (readWriterSetting(settings, 'Provider')) setWritingProvider(readWriterSetting(settings, 'Provider'));
           if (readWriterSetting(settings, 'Model')) setWritingModel(readWriterSetting(settings, 'Model'));
@@ -233,7 +253,9 @@ function CompilerSettings({
           if (readWriterSetting(settings, 'ContextSize')) setWritingContextSize(readWriterSetting(settings, 'ContextSize'));
           if (readWriterSetting(settings, 'MaxOutput')) setWritingMaxOutput(readWriterSetting(settings, 'MaxOutput'));
           if (readWriterSetting(settings, 'SuperchargeEnabled') !== undefined) setWritingSuperchargeEnabled(readWriterSetting(settings, 'SuperchargeEnabled'));
+          setWritingSuperchargeAcceptanceDepth(normalizeSuperchargeAcceptanceDepth(readWriterSetting(settings, 'SuperchargeAcceptanceDepth')));
           setWritingTemperature(normalizeRoleTemperature(settings.writerTemperature));
+          setWriterMaxCallSeconds(normalizeRoleMaxCallSeconds(settings.writerMaxCallSeconds));
           // Rigor & Proofs
           if (settings.highParamProvider) setHighParamProvider(settings.highParamProvider);
           if (settings.highParamModel) setHighParamModel(settings.highParamModel);
@@ -243,7 +265,9 @@ function CompilerSettings({
           if (settings.highParamContextSize) setHighParamContextSize(settings.highParamContextSize);
           if (settings.highParamMaxOutput) setHighParamMaxOutput(settings.highParamMaxOutput);
           if (settings.highParamSuperchargeEnabled !== undefined) setHighParamSuperchargeEnabled(settings.highParamSuperchargeEnabled);
+          setHighParamSuperchargeAcceptanceDepth(normalizeSuperchargeAcceptanceDepth(settings.highParamSuperchargeAcceptanceDepth));
           setHighParamTemperature(normalizeRoleTemperature(settings.highParamTemperature));
+          setHighParamMaxCallSeconds(normalizeRoleMaxCallSeconds(settings.highParamMaxCallSeconds));
           // Deprecated critique compatibility
           if (settings.critiqueSubmitterProvider) setCritiqueSubmitterProvider(settings.critiqueSubmitterProvider);
           if (settings.critiqueSubmitterModel) setCritiqueSubmitterModel(settings.critiqueSubmitterModel);
@@ -431,13 +455,13 @@ function CompilerSettings({
     
     const settings = {
       validatorProvider, validatorModel, validatorOpenrouterProvider, validatorOpenrouterReasoningEffort, validatorLmStudioFallback,
-      validatorContextSize, validatorMaxOutput, validatorSuperchargeEnabled, validatorTemperature,
+      validatorContextSize, validatorMaxOutput, validatorSuperchargeEnabled, validatorSuperchargeAcceptanceDepth, validatorTemperature, validatorMaxCallSeconds,
       assistantProvider, assistantModel, assistantOpenrouterProvider, assistantOpenrouterReasoningEffort, assistantLmStudioFallback,
-      assistantContextSize, assistantMaxOutput, assistantSuperchargeEnabled, assistantTemperature,
+      assistantContextSize, assistantMaxOutput, assistantSuperchargeEnabled, assistantSuperchargeAcceptanceDepth, assistantTemperature, assistantMaxCallSeconds,
       writerProvider, writerModel, writerOpenrouterProvider, writerOpenrouterReasoningEffort, writerLmStudioFallback,
-      writerContextSize, writerMaxOutput, writerSuperchargeEnabled, writerTemperature,
+      writerContextSize, writerMaxOutput, writerSuperchargeEnabled, writerSuperchargeAcceptanceDepth, writerTemperature, writerMaxCallSeconds,
       highParamProvider, highParamModel, highParamOpenrouterProvider, highParamOpenrouterReasoningEffort, highParamLmStudioFallback,
-      highParamContextSize, highParamMaxOutput, highParamSuperchargeEnabled, highParamTemperature,
+      highParamContextSize, highParamMaxOutput, highParamSuperchargeEnabled, highParamSuperchargeAcceptanceDepth, highParamTemperature, highParamMaxCallSeconds,
       critiqueSubmitterProvider: highParamProvider,
       critiqueSubmitterModel: highParamModel,
       critiqueSubmitterOpenrouterProvider: highParamOpenrouterProvider,
@@ -446,6 +470,7 @@ function CompilerSettings({
       critiqueSubmitterContextSize: highParamContextSize,
       critiqueSubmitterMaxOutput: highParamMaxOutput,
       critiqueSubmitterSuperchargeEnabled: highParamSuperchargeEnabled,
+      critiqueSubmitterSuperchargeAcceptanceDepth: highParamSuperchargeAcceptanceDepth,
       freeOnly,
       freeModelLooping,
       freeModelAutoSelector,
@@ -457,13 +482,13 @@ function CompilerSettings({
     return () => clearTimeout(timer);
   }, [
     isLoaded, validatorProvider, validatorModel, validatorOpenrouterProvider, validatorOpenrouterReasoningEffort, validatorLmStudioFallback,
-    validatorContextSize, validatorMaxOutput, validatorSuperchargeEnabled, validatorTemperature,
+    validatorContextSize, validatorMaxOutput, validatorSuperchargeEnabled, validatorSuperchargeAcceptanceDepth, validatorTemperature, validatorMaxCallSeconds,
     assistantProvider, assistantModel, assistantOpenrouterProvider, assistantOpenrouterReasoningEffort, assistantLmStudioFallback,
-    assistantContextSize, assistantMaxOutput, assistantSuperchargeEnabled, assistantTemperature,
+    assistantContextSize, assistantMaxOutput, assistantSuperchargeEnabled, assistantSuperchargeAcceptanceDepth, assistantTemperature, assistantMaxCallSeconds,
     writerProvider, writerModel, writerOpenrouterProvider, writerOpenrouterReasoningEffort, writerLmStudioFallback,
-    writerContextSize, writerMaxOutput, writerSuperchargeEnabled, writerTemperature,
+    writerContextSize, writerMaxOutput, writerSuperchargeEnabled, writerSuperchargeAcceptanceDepth, writerTemperature, writerMaxCallSeconds,
     highParamProvider, highParamModel, highParamOpenrouterProvider, highParamOpenrouterReasoningEffort, highParamLmStudioFallback,
-    highParamContextSize, highParamMaxOutput, highParamSuperchargeEnabled, highParamTemperature,
+    highParamContextSize, highParamMaxOutput, highParamSuperchargeEnabled, highParamSuperchargeAcceptanceDepth, highParamTemperature, highParamMaxCallSeconds,
     critiqueSubmitterProvider, critiqueSubmitterModel, critiqueSubmitterOpenrouterProvider, critiqueSubmitterOpenrouterReasoningEffort, critiqueSubmitterLmStudioFallback,
     critiqueSubmitterContextSize, critiqueSubmitterMaxOutput, critiqueSubmitterSuperchargeEnabled,
     freeOnly, freeModelLooping, freeModelAutoSelector, modelProviders
@@ -677,7 +702,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     validatorContextSize,
     validatorMaxOutput,
     validatorSuperchargeEnabled,
+    validatorSuperchargeAcceptanceDepth,
     validatorTemperature,
+    validatorMaxCallSeconds,
     assistantProvider,
     assistantModel,
     assistantOpenrouterProvider,
@@ -686,7 +713,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     assistantContextSize,
     assistantMaxOutput,
     assistantSuperchargeEnabled,
+    assistantSuperchargeAcceptanceDepth,
     assistantTemperature,
+    assistantMaxCallSeconds,
     writerProvider,
     writerModel,
     writerOpenrouterProvider,
@@ -695,7 +724,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     writerContextSize,
     writerMaxOutput,
     writerSuperchargeEnabled,
+    writerSuperchargeAcceptanceDepth,
     writerTemperature,
+    writerMaxCallSeconds,
     highParamProvider,
     highParamModel,
     highParamOpenrouterProvider,
@@ -704,7 +735,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     highParamContextSize,
     highParamMaxOutput,
     highParamSuperchargeEnabled,
+    highParamSuperchargeAcceptanceDepth,
     highParamTemperature,
+    highParamMaxCallSeconds,
     critiqueSubmitterProvider,
     critiqueSubmitterModel,
     critiqueSubmitterOpenrouterProvider,
@@ -713,6 +746,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     critiqueSubmitterContextSize,
     critiqueSubmitterMaxOutput,
     critiqueSubmitterSuperchargeEnabled,
+    critiqueSubmitterSuperchargeAcceptanceDepth: highParamSuperchargeAcceptanceDepth,
     freeOnly,
     freeModelLooping,
     freeModelAutoSelector,
@@ -728,7 +762,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     setValidatorContextSize(rawSettings.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW);
     setValidatorMaxOutput(rawSettings.validatorMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS);
     setValidatorSuperchargeEnabled(Boolean(rawSettings.validatorSuperchargeEnabled));
+    setValidatorSuperchargeAcceptanceDepth(normalizeSuperchargeAcceptanceDepth(rawSettings.validatorSuperchargeAcceptanceDepth));
     setValidatorTemperature(normalizeRoleTemperature(rawSettings.validatorTemperature));
+    setValidatorMaxCallSeconds(normalizeRoleMaxCallSeconds(rawSettings.validatorMaxCallSeconds));
     setAssistantProvider(rawSettings.assistantProvider || rawSettings.validatorProvider || 'lm_studio');
     setAssistantModel(rawSettings.assistantModel || rawSettings.validatorModel || '');
     setAssistantOpenrouterProvider(rawSettings.assistantOpenrouterProvider || rawSettings.validatorOpenrouterProvider || null);
@@ -741,7 +777,13 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         ? Boolean(rawSettings.assistantSuperchargeEnabled)
         : Boolean(rawSettings.validatorSuperchargeEnabled)
     );
+    setAssistantSuperchargeAcceptanceDepth(normalizeSuperchargeAcceptanceDepth(
+      rawSettings.assistantModel
+        ? rawSettings.assistantSuperchargeAcceptanceDepth
+        : rawSettings.validatorSuperchargeAcceptanceDepth
+    ));
     setAssistantTemperature(normalizeRoleTemperature(rawSettings.assistantTemperature));
+    setAssistantMaxCallSeconds(normalizeRoleMaxCallSeconds(rawSettings.assistantMaxCallSeconds));
     setWritingProvider(readWriterSetting(rawSettings, 'Provider') || 'lm_studio');
     setWritingModel(readWriterSetting(rawSettings, 'Model') || '');
     setWritingOpenrouterProvider(readWriterSetting(rawSettings, 'OpenrouterProvider') || null);
@@ -750,7 +792,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     setWritingContextSize(readWriterSetting(rawSettings, 'ContextSize') ?? DEFAULT_CONTEXT_WINDOW);
     setWritingMaxOutput(readWriterSetting(rawSettings, 'MaxOutput') ?? DEFAULT_MAX_OUTPUT_TOKENS);
     setWritingSuperchargeEnabled(Boolean(readWriterSetting(rawSettings, 'SuperchargeEnabled')));
+    setWritingSuperchargeAcceptanceDepth(normalizeSuperchargeAcceptanceDepth(readWriterSetting(rawSettings, 'SuperchargeAcceptanceDepth')));
     setWritingTemperature(normalizeRoleTemperature(rawSettings.writerTemperature));
+    setWriterMaxCallSeconds(normalizeRoleMaxCallSeconds(rawSettings.writerMaxCallSeconds));
     setHighParamProvider(rawSettings.highParamProvider || 'lm_studio');
     setHighParamModel(rawSettings.highParamModel || '');
     setHighParamOpenrouterProvider(rawSettings.highParamOpenrouterProvider || null);
@@ -759,7 +803,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     setHighParamContextSize(rawSettings.highParamContextSize ?? DEFAULT_CONTEXT_WINDOW);
     setHighParamMaxOutput(rawSettings.highParamMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS);
     setHighParamSuperchargeEnabled(Boolean(rawSettings.highParamSuperchargeEnabled));
+    setHighParamSuperchargeAcceptanceDepth(normalizeSuperchargeAcceptanceDepth(rawSettings.highParamSuperchargeAcceptanceDepth));
     setHighParamTemperature(normalizeRoleTemperature(rawSettings.highParamTemperature));
+    setHighParamMaxCallSeconds(normalizeRoleMaxCallSeconds(rawSettings.highParamMaxCallSeconds));
     setCritiqueSubmitterProvider(rawSettings.critiqueSubmitterProvider || 'lm_studio');
     setCritiqueSubmitterModel(rawSettings.critiqueSubmitterModel || '');
     setCritiqueSubmitterOpenrouterProvider(rawSettings.critiqueSubmitterOpenrouterProvider || null);
@@ -790,6 +836,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         assistantSuperchargeEnabled: rawSettings.assistantModel
           ? Boolean(rawSettings.assistantSuperchargeEnabled)
           : Boolean(rawSettings.validatorSuperchargeEnabled),
+        assistantSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(rawSettings.assistantModel
+          ? rawSettings.assistantSuperchargeAcceptanceDepth
+          : rawSettings.validatorSuperchargeAcceptanceDepth),
         writerProvider: readWriterSetting(rawSettings, 'Provider') || 'lm_studio',
         writerModel: readWriterSetting(rawSettings, 'Model') || '',
         writerOpenrouterReasoningEffort: normalizeOpenRouterReasoningEffort(readWriterSetting(rawSettings, 'OpenrouterReasoningEffort'), readWriterSetting(rawSettings, 'Provider')),
@@ -851,7 +900,9 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
     contextSize, setContextSize,
     maxOutput, setMaxOutput,
     superchargeEnabled, setSuperchargeEnabled,
+    superchargeAcceptanceDepth, setSuperchargeAcceptanceDepth,
     temperature, setTemperature,
+    maxCallSeconds = null, setMaxCallSeconds,
     showProofStrengthBadge = false,
     disabled = false,
   }) => {
@@ -1107,34 +1158,23 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           />
         </div>
 
-        <div className="settings-row settings-row--inline-checkbox">
-          <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-            <input
-              type="checkbox"
-              checked={Boolean(superchargeEnabled)}
-              onChange={(e) => setSuperchargeEnabled(e.target.checked)}
-            />
-            <HelpTooltip
-              label="Learn about Supercharge"
-              buttonContent="Supercharge"
-              buttonClassName="help-tooltip-btn--text"
-              popupClassName="help-tooltip-popup--fixed"
-              useFixedPosition
-            >
-              {SUPERCHARGE_TOOLTIP}
-            </HelpTooltip>
-          </label>
-          <UsageLevelBadge featureId="roles.supercharge" />
-        </div>
+        <SuperchargeControl
+          enabled={Boolean(superchargeEnabled)}
+          depth={superchargeAcceptanceDepth}
+          onEnabledChange={setSuperchargeEnabled}
+          onDepthChange={setSuperchargeAcceptanceDepth}
+        />
 
         {model && (
           <RoleAdvancedSettings
             roleName={typeof title === 'string' ? title : ''}
             temperature={temperature}
             onTemperatureChange={setTemperature}
+            maxCallSeconds={maxCallSeconds}
+            onMaxCallSecondsChange={setMaxCallSeconds}
             provider={effectiveProvider}
             modelId={model}
-            openRouterModel={effectiveProvider === 'openrouter' ? models.find((item) => item.id === model) : null}
+            openRouterModel={effectiveProvider === 'openrouter' || isCloudAccessProvider(effectiveProvider) ? models.find((item) => item.id === model) : null}
             disabled={isRunning}
             localFallbackAvailable={lmStudioEnabled}
           >
@@ -1288,8 +1328,12 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           setMaxOutput: setValidatorMaxOutput,
           superchargeEnabled: validatorSuperchargeEnabled,
           setSuperchargeEnabled: setValidatorSuperchargeEnabled,
+          superchargeAcceptanceDepth: validatorSuperchargeAcceptanceDepth,
+          setSuperchargeAcceptanceDepth: setValidatorSuperchargeAcceptanceDepth,
           temperature: validatorTemperature,
           setTemperature: setValidatorTemperature,
+          maxCallSeconds: validatorMaxCallSeconds,
+          setMaxCallSeconds: setValidatorMaxCallSeconds,
         })}
 
         {renderRoleConfig({
@@ -1311,8 +1355,12 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           setMaxOutput: setAssistantMaxOutput,
           superchargeEnabled: assistantSuperchargeEnabled,
           setSuperchargeEnabled: setAssistantSuperchargeEnabled,
+          superchargeAcceptanceDepth: assistantSuperchargeAcceptanceDepth,
+          setSuperchargeAcceptanceDepth: setAssistantSuperchargeAcceptanceDepth,
           temperature: assistantTemperature,
           setTemperature: setAssistantTemperature,
+          maxCallSeconds: assistantMaxCallSeconds,
+          setMaxCallSeconds: setAssistantMaxCallSeconds,
           disabled: !assistantMemoryEnabled,
         })}
 
@@ -1335,8 +1383,12 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           setMaxOutput: setWritingMaxOutput,
           superchargeEnabled: writerSuperchargeEnabled,
           setSuperchargeEnabled: setWritingSuperchargeEnabled,
+          superchargeAcceptanceDepth: writerSuperchargeAcceptanceDepth,
+          setSuperchargeAcceptanceDepth: setWritingSuperchargeAcceptanceDepth,
           temperature: writerTemperature,
           setTemperature: setWritingTemperature,
+          maxCallSeconds: writerMaxCallSeconds,
+          setMaxCallSeconds: setWriterMaxCallSeconds,
         })}
 
         {renderRoleConfig({
@@ -1358,8 +1410,12 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           setMaxOutput: setHighParamMaxOutput,
           superchargeEnabled: highParamSuperchargeEnabled,
           setSuperchargeEnabled: setHighParamSuperchargeEnabled,
+          superchargeAcceptanceDepth: highParamSuperchargeAcceptanceDepth,
+          setSuperchargeAcceptanceDepth: setHighParamSuperchargeAcceptanceDepth,
           temperature: highParamTemperature,
           setTemperature: setHighParamTemperature,
+          maxCallSeconds: highParamMaxCallSeconds,
+          setMaxCallSeconds: setHighParamMaxCallSeconds,
           showProofStrengthBadge: true,
         })}
 
@@ -1511,7 +1567,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
               fallback: validatorProvider === 'openrouter' ? (validatorLmStudioFallback?.split('/').pop() || 'None') : 'N/A',
               context: validatorContextSize,
               maxOutput: validatorMaxOutput,
-              supercharge: validatorSuperchargeEnabled
+              supercharge: validatorSuperchargeEnabled,
+              superchargeAcceptanceDepth: validatorSuperchargeAcceptanceDepth
             },
             writer: {
               provider: writerProvider,
@@ -1520,7 +1577,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
               fallback: writerProvider === 'openrouter' ? (writerLmStudioFallback?.split('/').pop() || 'None') : 'N/A',
               context: writerContextSize,
               maxOutput: writerMaxOutput,
-              supercharge: writerSuperchargeEnabled
+              supercharge: writerSuperchargeEnabled,
+              superchargeAcceptanceDepth: writerSuperchargeAcceptanceDepth
             },
             rigorAndProofs: {
               provider: highParamProvider,
@@ -1529,7 +1587,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
               fallback: highParamProvider === 'openrouter' ? (highParamLmStudioFallback?.split('/').pop() || 'None') : 'N/A',
               context: highParamContextSize,
               maxOutput: highParamMaxOutput,
-              supercharge: highParamSuperchargeEnabled
+              supercharge: highParamSuperchargeEnabled,
+              superchargeAcceptanceDepth: highParamSuperchargeAcceptanceDepth
             }
           }, null, 2)}
         </pre>

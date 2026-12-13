@@ -233,6 +233,13 @@ WAIT_POLICIES: tuple[WaitPolicy, ...] = (
         "into one run; not a retry.",
     ),
     _policy(
+        "backend/autonomous/core/proof_verification_stage.py",
+        "ProofVerificationStage._acquire_master_proof_turn",
+        1,
+        WaitClassification.NON_RETRY,
+        "Stop-aware poll while another proof check builds the same master proof; synchronization, not a retry.",
+    ),
+    _policy(
         "backend/aggregator/core/coordinator.py",
         "Coordinator._validator_loop",
         1,

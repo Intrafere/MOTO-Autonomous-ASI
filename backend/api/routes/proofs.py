@@ -8,6 +8,7 @@ import hashlib
 import logging
 import time
 import uuid
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -34,6 +35,7 @@ from backend.autonomous.core.proof_round_driver import (
 )
 from backend.autonomous.core.proof_run_manager import (
     ACTIVITY_REPLAY_PAGE_LIMIT,
+    CONTINUOUS_NO_DISCOVERY_ROUND_LIMIT,
     NO_DISCOVERY_LIMIT_TERMINAL_REASON,
     ROUND_OUTCOME_COMPLETED,
     ROUND_OUTCOME_ERROR,
@@ -73,6 +75,7 @@ from backend.shared.lean4_client import (
     initialize_lean4_client,
 )
 from backend.shared.models import (
+    DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     CurrentProofListResponse,
     ModelConfig,
     ProofAttemptFeedback,
@@ -268,20 +271,26 @@ async def _append_manual_aggregator_proof(proof_record) -> bool:
     return await append_proof_to_manual_shared_training(proof_record)
 
 
+# Two proof checks may append to the current manual Compiler paper at once; the
+# read-modify-write below must not lose either proof.
+_manual_compiler_proof_append_lock = asyncio.Lock()
+
+
 async def _append_manual_compiler_current_proof(proof_record) -> bool:
     """Append a user-triggered proof to the current manual Compiler paper."""
-    current_paper = await paper_memory.get_paper()
-    if not current_paper.strip():
-        return False
-    updated_paper = paper_library.attach_verified_proofs_to_content(
-        current_paper,
-        proof_record,
-        "the current manual Compiler paper",
-    )
-    if updated_paper == current_paper:
+    async with _manual_compiler_proof_append_lock:
+        current_paper = await paper_memory.get_paper()
+        if not current_paper.strip():
+            return False
+        updated_paper = paper_library.attach_verified_proofs_to_content(
+            current_paper,
+            proof_record,
+            "the current manual Compiler paper",
+        )
+        if updated_paper == current_paper:
+            return True
+        await paper_memory.update_paper(updated_paper)
         return True
-    await paper_memory.update_paper(updated_paper)
-    return True
 
 
 def _manual_append_callback(request: ProofCheckRequest):
@@ -760,8 +769,27 @@ def _build_model_config(role: ProofRoleConfigSnapshot) -> ModelConfig:
         context_window=role.context_window,
         max_output_tokens=role.max_output_tokens,
         supercharge_enabled=role.supercharge_enabled,
+        supercharge_acceptance_depth=role.supercharge_acceptance_depth,
         temperature=role.temperature,
+        max_call_seconds=role.max_call_seconds,
     )
+
+
+def _proof_role_limits_error(role: ProofRoleConfigSnapshot, subject: str) -> Optional[str]:
+    """Context/output problem of one proof role, naming it as ``subject``."""
+    try:
+        context_window = int(role.context_window)
+        max_output_tokens = int(role.max_output_tokens)
+    except (TypeError, ValueError):
+        context_window = max_output_tokens = 0
+    if context_window <= 0 or max_output_tokens <= 0:
+        return (
+            f"{subject} context window and max output tokens must be "
+            "configured as positive integers."
+        )
+    if max_output_tokens >= context_window:
+        return f"{subject} max output tokens must be smaller than its context window."
+    return None
 
 
 def _runtime_snapshot_validation_error(snapshot: ProofRuntimeConfigSnapshot) -> Optional[str]:
@@ -773,21 +801,9 @@ def _runtime_snapshot_validation_error(snapshot: ProofRuntimeConfigSnapshot) -> 
     for label, role in roles.items():
         if not role.model_id:
             return f"Proof runtime model configuration is missing a model for {label}."
-        try:
-            context_window = int(role.context_window)
-            max_output_tokens = int(role.max_output_tokens)
-        except (TypeError, ValueError):
-            return (
-                f"Proof runtime {label} context window and max output tokens must be "
-                "configured as positive integers."
-            )
-        if context_window <= 0 or max_output_tokens <= 0:
-            return (
-                f"Proof runtime {label} context window and max output tokens must be "
-                "configured as positive integers."
-            )
-        if max_output_tokens >= context_window:
-            return f"Proof runtime {label} max output tokens must be smaller than its context window."
+        limits_error = _proof_role_limits_error(role, f"Proof runtime {label}")
+        if limits_error:
+            return limits_error
     return None
 
 
@@ -809,6 +825,61 @@ def _get_request_runtime_snapshot(request: Optional[ProofCheckRequest]) -> Optio
     return snapshot
 
 
+def _checked_override_role(
+    override: ProofRoleConfigSnapshot,
+    missing_detail: str,
+    subject: str,
+) -> ProofRoleConfigSnapshot:
+    override = override.model_copy(update={"model_id": override.model_id.strip()})
+    if not override.model_id:
+        raise HTTPException(status_code=400, detail=missing_detail)
+    limits_error = _proof_role_limits_error(override, subject)
+    if limits_error:
+        raise HTTPException(status_code=400, detail=limits_error)
+    return override
+
+
+def _apply_proof_model_override(
+    snapshot: ProofRuntimeConfigSnapshot,
+    request: ProofCheckRequest,
+) -> ProofRuntimeConfigSnapshot:
+    """Use the request's per-run proof and Validator models.
+
+    A proof model replaces only the brainstorm and paper slots (the Rigor &
+    Proofs proof solver, which also proposes pruning); a Validator model
+    replaces only the validator slot. The Assistant and any backup proof models
+    stay as configured.
+    """
+    update: Dict[str, ProofRoleConfigSnapshot] = {}
+    if request.proof_model_override is not None:
+        proof_role = _checked_override_role(
+            request.proof_model_override,
+            "Choose a model for this proof run.",
+            "This proof run's model",
+        )
+        update["brainstorm"] = proof_role.model_copy(deep=True)
+        update["paper"] = proof_role.model_copy(deep=True)
+    if request.validator_model_override is not None:
+        update["validator"] = _checked_override_role(
+            request.validator_model_override,
+            "Choose a Validator model for this proof run.",
+            "This proof run's Validator model",
+        ).model_copy(deep=True)
+        if not snapshot.assistant.model_id:
+            # Assistant falls back to the Validator slot; keep that on the usual Validator.
+            update["assistant"] = snapshot.validator.model_copy(deep=True)
+    if not update:
+        return snapshot
+    return snapshot.model_copy(update=update)
+
+
+def _request_no_discovery_round_limit(request: ProofCheckRequest) -> Optional[int]:
+    """Continuous-run stop limit: the default when unset, None (no limit) for 0."""
+    if request.no_discovery_round_limit is None:
+        return CONTINUOUS_NO_DISCOVERY_ROUND_LIMIT
+    return request.no_discovery_round_limit or None
+
+
 def _role_config_from_model_config(config: Optional[ModelConfig]) -> ProofRoleConfigSnapshot:
     if config is None:
         return ProofRoleConfigSnapshot()
@@ -821,7 +892,9 @@ def _role_config_from_model_config(config: Optional[ModelConfig]) -> ProofRoleCo
         context_window=config.context_window,
         max_output_tokens=config.max_output_tokens,
         supercharge_enabled=config.supercharge_enabled,
+        supercharge_acceptance_depth=config.supercharge_acceptance_depth,
         temperature=config.temperature,
+        max_call_seconds=config.max_call_seconds,
     )
 
 
@@ -841,7 +914,9 @@ def _get_active_manual_runtime_snapshot(request: ProofCheckRequest) -> Optional[
             context_window=first_submitter.context_window,
             max_output_tokens=first_submitter.max_output_tokens,
             supercharge_enabled=first_submitter.supercharge_enabled,
+            supercharge_acceptance_depth=first_submitter.supercharge_acceptance_depth,
             temperature=first_submitter.temperature,
+            max_call_seconds=first_submitter.max_call_seconds,
         )
         validator_role = ProofRoleConfigSnapshot(
             provider=coordinator.validator_provider,
@@ -852,7 +927,11 @@ def _get_active_manual_runtime_snapshot(request: ProofCheckRequest) -> Optional[
             context_window=coordinator.validator_context_window,
             max_output_tokens=coordinator.validator_max_tokens,
             supercharge_enabled=coordinator.validator_supercharge_enabled,
+            supercharge_acceptance_depth=getattr(
+                coordinator, "validator_supercharge_acceptance_depth", DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+            ),
             temperature=coordinator.validator_temperature,
+            max_call_seconds=coordinator.validator_max_call_seconds,
         )
         return ProofRuntimeConfigSnapshot(
             brainstorm=submitter_role,
@@ -877,7 +956,11 @@ def _get_active_manual_runtime_snapshot(request: ProofCheckRequest) -> Optional[
             context_window=system_config.compiler_high_param_context_window,
             max_output_tokens=system_config.compiler_high_param_max_output_tokens,
             supercharge_enabled=compiler_coordinator.high_param_supercharge_enabled,
+            supercharge_acceptance_depth=getattr(
+                compiler_coordinator, "high_param_supercharge_acceptance_depth", DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+            ),
             temperature=getattr(compiler_coordinator, "high_param_temperature", None),
+            max_call_seconds=getattr(compiler_coordinator, "high_param_max_call_seconds", None),
         )
         validator_role = ProofRoleConfigSnapshot(
             provider=compiler_coordinator.validator_provider,
@@ -888,7 +971,11 @@ def _get_active_manual_runtime_snapshot(request: ProofCheckRequest) -> Optional[
             context_window=compiler_coordinator.validator_context_window,
             max_output_tokens=compiler_coordinator.validator_max_tokens,
             supercharge_enabled=compiler_coordinator.validator_supercharge_enabled,
+            supercharge_acceptance_depth=getattr(
+                compiler_coordinator, "validator_supercharge_acceptance_depth", DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+            ),
             temperature=getattr(compiler_coordinator, "validator_temperature", None),
+            max_call_seconds=getattr(compiler_coordinator, "validator_max_call_seconds", None),
         )
         return ProofRuntimeConfigSnapshot(
             brainstorm=paper_role,
@@ -1192,6 +1279,13 @@ def _history_session_dir(session_id: str) -> Optional[Path]:
     return session_path
 
 
+# History-session proof databases in use, by proofs folder. Weak references let
+# an idle one go, so a later request reads the store fresh from disk.
+_history_proof_databases: "weakref.WeakValueDictionary[str, ProofDatabase]" = (
+    weakref.WeakValueDictionary()
+)
+
+
 def _history_proof_database_for_session(
     session_id: str,
     *,
@@ -1204,8 +1298,16 @@ def _history_proof_database_for_session(
     proofs_dir = session_dir / "proofs"
     if require_existing_store and not proofs_dir.exists():
         return None
-    history_db = ProofDatabase()
-    history_db.set_base_dir(proofs_dir)
+    # Proof checks running at once on one session must share one database
+    # object: each keeps its own index copy and write lock.
+    if proof_database.stores_in(proofs_dir):
+        return proof_database
+    key = str(proofs_dir.resolve(strict=False))
+    history_db = _history_proof_databases.get(key)
+    if history_db is None:
+        history_db = ProofDatabase()
+        history_db.set_base_dir(proofs_dir)
+        _history_proof_databases[key] = history_db
     return history_db
 
 
@@ -2657,6 +2759,7 @@ async def run_manual_proof_check(request: ProofCheckRequest):
             status_code=409,
             detail="No proof runtime model configuration is available yet. Start autonomous research once before using manual proof checks.",
         )
+    snapshot = _apply_proof_model_override(snapshot, request)
     selected_role = snapshot.brainstorm if request.source_type == "brainstorm" else snapshot.paper
     if not selected_role.model_id or not snapshot.validator.model_id:
         raise HTTPException(
@@ -2667,35 +2770,30 @@ async def run_manual_proof_check(request: ProofCheckRequest):
     async with get_manual_proof_context_lock():
         source = await _resolve_proof_source_adapter(request)
         run_id = await source.proof_database.get_live_context_run_id()
-        try:
-            source_fingerprint = await source.fingerprint()
-            response = await proof_run_manager.queue(
-                scope=source.scope,
-                source_type=request.source_type,
-                source_id=request.source_id,
-                proof_store_id=source.proof_store_id,
-                run_id=run_id,
-                worker=lambda control: _run_manual_proof_check(request, control, snapshot),
-                run_mode=request.run_mode,
-                source_title=source.source_title,
-                source_content_fingerprint=source_fingerprint,
-                proof_set_revision=await source.proof_database.get_proof_set_revision(),
-                event_callback=(
-                    _broadcast_manual_aggregator_proof_event
-                    if _is_manual_aggregator_request(request)
-                    else websocket.broadcast_event
-                ),
-                # Manual Aggregator proof activity is already durable in the
-                # Aggregator event log, which its feed re-reads directly.
-                journal_activity=not _is_manual_aggregator_request(request),
-            )
-            get_lean4_client().start_workspace_bootstrap()
-            return response
-        except RuntimeError:
-            raise HTTPException(
-                status_code=409,
-                detail="A proof verification is already running for that source.",
-            )
+        source_fingerprint = await source.fingerprint()
+        response = await proof_run_manager.queue(
+            scope=source.scope,
+            source_type=request.source_type,
+            source_id=request.source_id,
+            proof_store_id=source.proof_store_id,
+            run_id=run_id,
+            worker=lambda control: _run_manual_proof_check(request, control, snapshot),
+            run_mode=request.run_mode,
+            source_title=source.source_title,
+            source_content_fingerprint=source_fingerprint,
+            proof_set_revision=await source.proof_database.get_proof_set_revision(),
+            event_callback=(
+                _broadcast_manual_aggregator_proof_event
+                if _is_manual_aggregator_request(request)
+                else websocket.broadcast_event
+            ),
+            # Manual Aggregator proof activity is already durable in the
+            # Aggregator event log, which its feed re-reads directly.
+            journal_activity=not _is_manual_aggregator_request(request),
+            no_discovery_round_limit=_request_no_discovery_round_limit(request),
+        )
+        get_lean4_client().start_workspace_bootstrap()
+        return response
 
 
 @router.get("/runs", response_model=ProofRunCollectionResponse)

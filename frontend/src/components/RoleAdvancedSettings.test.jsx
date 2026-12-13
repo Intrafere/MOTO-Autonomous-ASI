@@ -29,7 +29,10 @@ test('the Advanced section starts collapsed and holds reasoning and temperature'
   expect(trigger).toHaveAttribute('aria-expanded', 'true');
   expect(screen.getByText('Reasoning Effort')).toBeInTheDocument();
   expect(screen.getByLabelText('Temperature')).toHaveValue('default');
-  expect(screen.getByText("Default: sends nothing, so the provider uses the model's own default.")).toBeInTheDocument();
+  expect(screen.getByRole('option', { name: 'Default (none published, standard 1.0)' })).toBeInTheDocument();
+  expect(screen.getByText(
+    "Default: sends nothing, so the provider uses the model's own default. No default temperature was found for this model; the standard is 1.0.",
+  )).toBeInTheDocument();
 });
 
 test('Custom starts at the published default and accepts a typed value', () => {
@@ -43,7 +46,8 @@ test('Custom starts at the published default and accepts a typed value', () => {
     />,
   );
   fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
-  expect(screen.getByText('Default: sends nothing, so Qwen3 uses its own default (published: 0.6).')).toBeInTheDocument();
+  expect(screen.getByRole('option', { name: 'Default (model default 0.6)' })).toBeInTheDocument();
+  expect(screen.getByText('Default: sends nothing, so Qwen3 uses its own default temperature, 0.6.')).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: 'custom' } });
   expect(onValue).toHaveBeenLastCalledWith(0.6);
   fireEvent.change(screen.getByLabelText('Custom temperature'), { target: { value: '0.9' } });
@@ -143,14 +147,29 @@ test('a stored value changed from outside replaces the field text', () => {
   expect(screen.getByLabelText('Custom temperature')).toHaveDisplayValue('1.2');
 });
 
-test('the Supercharge sentence is left out where the card has no Supercharge', () => {
-  const { unmount } = render(<Harness initial={0.3} showSuperchargeNote={false} />);
+test('the temperature hint names only the role temperature', () => {
+  render(<Harness initial={0.3} />);
   fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
   expect(screen.getByText('Sends temperature 0.3 for this role.')).toBeInTheDocument();
   expect(screen.queryByText(/Supercharge/)).toBeNull();
-  unmount();
+});
 
-  render(<Harness initial={0.3} />);
+test('a duplicate copy shows the temperature it actually runs at', () => {
+  const { unmount } = render(<Harness temperatureVariant={1} />);
   fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
-  expect(screen.getByText(/With Supercharge on, the extra candidate answers step away from it/)).toBeInTheDocument();
+  expect(screen.getByText(
+    'This submitter is copy 2 of this same model, so it runs at temperature 1.1 (+0.1 from the standard 1.0).',
+  )).toBeInTheDocument();
+  unmount();
+  render(<Harness initial={0.7} temperatureVariant={2} />);
+  fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
+  expect(screen.getByText(
+    'This submitter is copy 3 of this same model, so it runs at temperature 0.6 (−0.1 from its setting 0.7).',
+  )).toBeInTheDocument();
+});
+
+test('the first copy shows no spread line', () => {
+  render(<Harness temperatureVariant={0} showDuplicateNote />);
+  fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
+  expect(screen.queryByText(/This submitter is copy/)).toBeNull();
 });

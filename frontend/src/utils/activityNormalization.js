@@ -112,6 +112,33 @@ export function getActivityIdentity(event = {}) {
   ].join(':');
 }
 
+// Validator decisions name the Validator model; other proof activity names the
+// proof model that did the work, like brainstorm lines name their submitter.
+const VALIDATOR_MODEL_ACTIVITY_EVENTS = new Set([
+  'proof_candidate_list_review_accepted',
+  'proof_candidate_list_review_rejected',
+]);
+
+export function formatActivityModelName(modelId = '') {
+  const cleaned = String(modelId || '').trim();
+  if (!cleaned) return '';
+  const displayName = cleaned.split('/').pop() || cleaned;
+  return displayName.length > 32 ? `${displayName.slice(0, 32)}...` : displayName;
+}
+
+export function withProofModel(message = '', data = {}, eventName = '') {
+  if (typeof message !== 'string') return message;
+  const text = message.trim();
+  if (!text || !data || typeof data !== 'object') return message;
+  const useValidator = VALIDATOR_MODEL_ACTIVITY_EVENTS.has(eventName);
+  const model = formatActivityModelName(useValidator ? data.validator_model : data.proof_model);
+  if (!model || text.includes(model)) return message;
+  const tag = useValidator ? `[Validator: ${model}]` : `[${model}]`;
+  const proofName = text.match(/^Proof [A-Z0-9]{1,4}\b/);
+  if (proofName) return `${proofName[0]} ${tag}${text.slice(proofName[0].length)}`;
+  return `${tag} ${text}`;
+}
+
 export function normalizeActivityEvent(event = {}, defaults = {}) {
   const sanitized = sanitizePersistedActivityValue(event) || {};
   const data = sanitized.data && typeof sanitized.data === 'object' ? sanitized.data : {};
@@ -134,9 +161,11 @@ export function normalizeActivityEvent(event = {}, defaults = {}) {
     'warning',
   ]));
   const outcome = inferActivityOutcome(eventName, data);
+  const message = sanitized.message ?? defaults.message;
   const normalized = {
     ...defaults,
     ...sanitized,
+    ...(typeof message === 'string' && message ? { message: withProofModel(message, data, eventName) } : {}),
     event: eventName,
     type: eventName,
     data,

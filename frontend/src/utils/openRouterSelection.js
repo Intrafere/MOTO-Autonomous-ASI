@@ -14,6 +14,8 @@ export {
 export const DEFAULT_CONTEXT_WINDOW = '';
 export const DEFAULT_MAX_OUTPUT_TOKENS = '';
 export const DEFAULT_OPENROUTER_REASONING_EFFORT = 'auto';
+// Every value a per-model reasoning control (OpenAI-compatible endpoints) may hold.
+const PER_MODEL_REASONING_EFFORTS = ['auto', 'max', 'xhigh', 'high', 'medium', 'low', 'minimal', 'none'];
 export const USA_HOST_TOOLTIP = 'We manually mark USA based companies so researchers can more easily distinguish which hosts may have more strict data protection laws. Check OpenRouter terms to be certain.';
 export const OPENROUTER_REASONING_EFFORT_OPTIONS = [
   { value: 'auto', label: 'Auto (max supported)' },
@@ -408,6 +410,10 @@ export function normalizeOpenRouterReasoningEffort(value, provider = 'openrouter
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
   const reasoning = getCloudAccessProvider(provider)?.reasoning;
   if (reasoning?.control === 'codex' && normalized === 'max') return 'max';
+  // Levels come from each model's setup; the backend maps an unlisted level down.
+  if (reasoning?.control === 'perModel') {
+    return PER_MODEL_REASONING_EFFORTS.includes(normalized) ? normalized : DEFAULT_OPENROUTER_REASONING_EFFORT;
+  }
   if (reasoning?.control === 'options') {
     if (reasoning.options.some((option) => option.value === normalized)) {
       return normalized;

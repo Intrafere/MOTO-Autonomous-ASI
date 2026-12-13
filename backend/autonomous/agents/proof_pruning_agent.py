@@ -32,7 +32,7 @@ from backend.shared.models import (
     ProofRoleConfigSnapshot,
     ProofRuntimeConfigSnapshot,
 )
-from backend.shared.response_extraction import extract_message_text
+from backend.shared.response_extraction import empty_reply_message, extract_message_text
 from backend.shared.utils import count_tokens
 
 
@@ -80,7 +80,9 @@ def model_config_from_proof_role(config: ProofRoleConfigSnapshot) -> ModelConfig
         context_window=config.context_window,
         max_output_tokens=config.max_output_tokens,
         supercharge_enabled=config.supercharge_enabled,
+        supercharge_acceptance_depth=config.supercharge_acceptance_depth,
         temperature=config.temperature,
+        max_call_seconds=config.max_call_seconds,
     )
 
 
@@ -197,7 +199,7 @@ class _ProofPruningRole:
             raise ValueError("Proof pruning role returned no model choices.")
         content = extract_message_text(response["choices"][0].get("message", {}))
         if not content:
-            raise ValueError("Proof pruning role returned empty model output.")
+            raise ValueError(empty_reply_message("Proof pruning role", response))
         return content
 
     async def _generate_parse_with_one_repair(
@@ -226,8 +228,10 @@ class _ProofPruningRole:
             messages=[{"role": "user", "content": prompt}],
             max_tokens=self.role_config.max_output_tokens,
         )
-        content = self._extract_content(response)
+        content = ""
         try:
+            # An empty reply gets the same one bounded repair as a broken contract.
+            content = self._extract_content(response)
             return parser(content)
         except (ValueError, TypeError, ValidationError) as first_error:
             visible_output = sanitize_model_output_for_retry_context(

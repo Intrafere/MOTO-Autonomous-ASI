@@ -7,7 +7,7 @@
   "blocked_dependencies": [],
   "diagnostics": {},
   "evidence": [
-    "test_failed_lane_cancels_running_siblings",
+    "test_steps_run_in_order_until_depth_answers_are_accepted",
     "test_aggregator_prompt_adds_creativity_block_only_when_enabled",
     "test_aggregator_submitter_uses_every_fifth_valid_submission_slot"
   ],
@@ -22,7 +22,7 @@
   "invariants": [
     "supercharge_creativity.routing_separation"
   ],
-  "observed_transition": "a Supercharged role call runs four attempt lanes inside the router, while creativity only adds a prompt block on every fifth slot of a submitter",
+  "observed_transition": "a Supercharged role call runs successive answers inside the router, each accepted or rejected by the workflow Validator until its Acceptance Depth is reached, while creativity only adds a prompt block on every fifth slot of a submitter",
   "real_components": [
     "backend/shared/api_client_manager.py",
     "backend/aggregator/prompts/submitter_prompts.py",
@@ -35,10 +35,10 @@
   "schema_version": 2,
   "seed": null,
   "source": "real_adapter",
-  "source_identity": "workflow-source-v1:5dc47d5d34a4c92ef138d3882de0a58699f9768a67b30a311f914d0db3dc7b86",
-  "test_file": "tests/unit/test_supercharge_sibling_cancellation.py",
+  "source_identity": "workflow-source-v1:cbde686e7ba5c37f10de64f7b2ed5328b7360668e26e1fc8fe0527e2dab857cc",
+  "test_file": "tests/unit/test_supercharge_sequential.py",
   "test_selectors": [
-    "tests/unit/test_supercharge_sibling_cancellation.py::test_failed_lane_cancels_running_siblings",
+    "tests/unit/test_supercharge_sequential.py::test_steps_run_in_order_until_depth_answers_are_accepted",
     "tests/unit/test_creativity_emphasis_boost.py::CreativityEmphasisBoostTests::test_aggregator_prompt_adds_creativity_block_only_when_enabled",
     "tests/unit/test_creativity_emphasis_boost.py::CreativityEmphasisBoostTests::test_aggregator_submitter_uses_every_fifth_valid_submission_slot"
   ]

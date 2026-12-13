@@ -3,6 +3,7 @@
 Every case drives the real client, routes, readiness checks, and APIClientManager
 against a mocked vLLM HTTP server; no real server, keyring, or data root is used.
 """
+import asyncio
 import json
 import tempfile
 from typing import Callable, Dict, List
@@ -46,12 +47,14 @@ from backend.shared.subscription_providers.registry import (
 from backend.shared.subscription_providers.vllm import (
     VLLM_PROFILE,
     VllmClient,
+    normalize_vllm_model_settings,
     normalize_vllm_server_url,
     normalize_vllm_servers,
 )
 
 _CLIENT_MODULE = "backend.shared.subscription_providers.api_key_client"
 CHAT_SERVER = "http://127.0.0.1:8001/v1"
+SECOND_CHAT_SERVER = "http://127.0.0.1:8003/v1"
 EMBED_SERVER = "http://gpu-box:8002/v1"
 CHAT_MODEL = "Qwen/Qwen2.5-32B-Instruct"
 EMBED_MODEL = "nomic-ai/nomic-embed-text-v1.5"
@@ -146,6 +149,8 @@ class VllmHarness(IsolatedAsyncioTestCase):
 
     def tearDown(self) -> None:
         embedding_readiness.reset_vllm_embedding_status_cache()
+        # Each test client binds the shared profile to itself; give it back to the registered one.
+        VLLM_PROFILE.client = registered_vllm_client
         for patcher in reversed(self._patches):
             patcher.stop()
         self._data_dir.cleanup()
@@ -224,6 +229,7 @@ class VllmSetupTests(VllmHarness):
             "embedding_model": EMBED_MODEL,
             "embedding_server": EMBED_SERVER,
             "embedding_models": [EMBED_MODEL],
+            "model_settings": [],
         })
         status = await self.client.status()
         self.assertTrue(status["configured"])
@@ -324,17 +330,17 @@ class VllmSetupTests(VllmHarness):
 
     async def test_a_model_a_running_server_stopped_serving_loses_its_route(self) -> None:
         await self.configure()
-        self.assertEqual(self.client._model_servers[CHAT_MODEL], CHAT_SERVER)
+        self.assertEqual(self.client._model_servers[CHAT_MODEL], (CHAT_SERVER,))
         # While the server is down its route is kept, so the call stays a retryable failure.
         self.server.down.add("127.0.0.1:8001")
         await self.client.discover(force=True)
-        self.assertEqual(self.client._model_servers[CHAT_MODEL], CHAT_SERVER)
+        self.assertEqual(self.client._model_servers[CHAT_MODEL], (CHAT_SERVER,))
         # Once it answers with another model, the old route is gone.
         self.server.down.clear()
         self.server.models["127.0.0.1:8001"] = [{"id": "other/model", "max_model_len": 4096}]
         await self.client.discover(force=True)
         self.assertNotIn(CHAT_MODEL, self.client._model_servers)
-        self.assertEqual(self.client._model_servers["other/model"], CHAT_SERVER)
+        self.assertEqual(self.client._model_servers["other/model"], (CHAT_SERVER,))
 
     async def test_clearing_forgets_servers_embedding_choice_and_key(self) -> None:
         await self.configure(api_key=KEY)
@@ -466,6 +472,263 @@ class VllmCompletionTests(VllmHarness):
             await self.complete()
         self.assertIn("context_length_exceeded", str(ctx.exception))
         self.assertEqual(len(self.server.bodies("/chat/completions")), 1)
+
+
+GPT_OSS = "openai/gpt-oss-120b"
+OBJECT_MODEL = "obj/reasoner"
+QWEN3 = "Qwen/Qwen3-32B"
+DEEPSEEK = "deepseek-ai/DeepSeek-V3.1"
+REASONING_SETTINGS = [
+    {"model_id": GPT_OSS, "reasoning_style": "reasoning_effort", "reasoning_efforts": ["high", "low", "medium"]},
+    {"model_id": OBJECT_MODEL, "reasoning_style": "reasoning_object", "reasoning_efforts": ["low", "xhigh", "max"]},
+    {"model_id": QWEN3, "reasoning_style": "thinking_switch", "thinking_key": "enable_thinking"},
+    {"model_id": DEEPSEEK, "reasoning_style": "thinking_switch", "thinking_key": "thinking"},
+    {"model_id": "kept/not-served", "reasoning_style": "reasoning_effort", "reasoning_efforts": ["low"]},
+]
+
+
+class VllmLoadSpreadTests(VllmHarness):
+    """Several servers serving one model share its calls evenly."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.server.models["127.0.0.1:8003"] = [{"id": CHAT_MODEL, "object": "model", "max_model_len": 32768}]
+
+    async def configure_two(self):
+        return await self.client.configure((CHAT_SERVER, SECOND_CHAT_SERVER, EMBED_SERVER))
+
+    def chat_hosts(self) -> List[str]:
+        return [
+            f"{r.url.host}:{r.url.port}" for r in self.server.requests if r.url.path.endswith("/chat/completions")
+        ]
+
+    async def complete(self, **kwargs):
+        return await self.client.generate_completion(
+            model=CHAT_MODEL, messages=[{"role": "user", "content": "hi"}], max_tokens=64, **kwargs
+        )
+
+    async def test_every_server_serving_the_model_is_a_route(self) -> None:
+        await self.configure_two()
+        self.assertEqual(self.client._model_servers[CHAT_MODEL], (CHAT_SERVER, SECOND_CHAT_SERVER))
+
+    async def test_calls_made_one_after_another_take_turns_across_servers(self) -> None:
+        await self.configure_two()
+        self.server.requests.clear()
+        for _ in range(4):
+            await self.complete()
+        hosts = self.chat_hosts()
+        self.assertEqual(sorted(hosts), ["127.0.0.1:8001"] * 2 + ["127.0.0.1:8003"] * 2)
+        self.assertNotEqual(hosts[0], hosts[1])
+
+    async def test_concurrent_calls_go_to_the_least_busy_server(self) -> None:
+        await self.configure_two()
+        gate = asyncio.Event()
+        arrived: List[str] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/chat/completions"):
+                arrived.append(f"{request.url.host}:{request.url.port}")
+                await gate.wait()
+                return httpx.Response(200, content=sse())
+            return self.server(request)
+
+        self.client.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        calls = [asyncio.create_task(self.complete()) for _ in range(6)]
+        for _ in range(200):
+            if len(arrived) == 6:
+                break
+            await asyncio.sleep(0)
+        self.assertEqual(sorted(arrived), ["127.0.0.1:8001"] * 3 + ["127.0.0.1:8003"] * 3)
+        gate.set()
+        results = await asyncio.gather(*calls)
+        self.assertTrue(all(r["choices"][0]["message"]["content"] == "OK" for r in results))
+        self.assertEqual(self.client._in_flight, {})
+
+    async def test_a_server_that_failed_to_connect_is_passed_over_while_another_serves_the_model(self) -> None:
+        await self.configure_two()
+        self.server.down.add("127.0.0.1:8001")
+        self.server.requests.clear()
+        # The first turn lands on the stopped server and fails after its retries.
+        with self.assertRaises(SubscriptionRequestError):
+            await self.complete(retry_callback=mock.AsyncMock())
+        self.assertEqual(set(self.chat_hosts()), {"127.0.0.1:8001"})
+        self.server.requests.clear()
+        for _ in range(3):
+            await self.complete()
+        self.assertEqual(self.chat_hosts(), ["127.0.0.1:8003"] * 3)
+        # Once the server answers again it takes calls again.
+        self.server.down.clear()
+        self.client._server_failed_at.clear()
+        self.server.requests.clear()
+        for _ in range(2):
+            await self.complete()
+        self.assertEqual(sorted(self.chat_hosts()), ["127.0.0.1:8001", "127.0.0.1:8003"])
+
+    async def test_a_rejected_request_does_not_take_its_server_out_of_turn(self) -> None:
+        await self.configure_two()
+        self.server.chat_handler = lambda request: httpx.Response(
+            400, json={"error": {"message": "response_format is not supported"}}
+        )
+        with self.assertRaises(SubscriptionRequestError):
+            await self.complete()
+        self.assertEqual(self.client._server_failed_at, {})
+
+    async def test_a_server_that_came_up_after_discovery_joins_once_routes_are_stale(self) -> None:
+        await self.configure_two()
+        # As learned while the second server was still loading its model.
+        self.client._model_servers[CHAT_MODEL] = (CHAT_SERVER,)
+        await self.complete()
+        self.assertIsNone(self.client._route_refresh)
+        self.client._discovered_at -= self.client.DISCOVERY_TTL_SECONDS + 1
+        await self.complete()
+        await self.client._route_refresh
+        self.assertEqual(self.client._model_servers[CHAT_MODEL], (CHAT_SERVER, SECOND_CHAT_SERVER))
+
+    async def test_a_call_answered_by_one_server_never_changes_where_another_call_is_sent(self) -> None:
+        await self.configure_two()
+        self.server.requests.clear()
+        await asyncio.gather(*(self.complete() for _ in range(4)))
+        self.assertEqual(self.client._chat_base_urls, {})
+        self.assertEqual(sorted(self.chat_hosts()), ["127.0.0.1:8001"] * 2 + ["127.0.0.1:8003"] * 2)
+
+
+class VllmReasoningTests(VllmHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.server.models["127.0.0.1:8001"] += [
+            {"id": model, "max_model_len": 32768} for model in (GPT_OSS, OBJECT_MODEL, QWEN3, DEEPSEEK)
+        ]
+
+    async def sent_body(self, model: str, effort=None) -> dict:
+        self.server.requests.clear()
+        await self.client.generate_completion(
+            model=model, messages=[{"role": "user", "content": "hi"}], max_tokens=64, reasoning_effort=effort
+        )
+        return self.server.bodies("/chat/completions")[-1]
+
+    async def test_level_styles_send_auto_as_the_highest_level_and_never_raise_a_choice(self) -> None:
+        await self.configure(model_settings=REASONING_SETTINGS)
+        self.assertEqual((await self.sent_body(GPT_OSS, "auto"))["reasoning_effort"], "high")
+        self.assertEqual((await self.sent_body(OBJECT_MODEL, "auto"))["reasoning"], {"effort": "max"})
+        self.assertEqual((await self.sent_body(OBJECT_MODEL, "high"))["reasoning"], {"effort": "low"})
+        self.assertEqual((await self.sent_body(OBJECT_MODEL, "max"))["reasoning"], {"effort": "max"})
+        self.assertEqual((await self.sent_body(GPT_OSS, "max"))["reasoning_effort"], "high")
+        for effort in ("none", "disabled", None):
+            body = await self.sent_body(GPT_OSS, effort)
+            self.assertNotIn("reasoning_effort", body)
+            self.assertNotIn("reasoning", body)
+            self.assertNotIn("chat_template_kwargs", body)
+
+    async def test_a_thinking_switch_turns_thinking_on_or_off_and_merges_template_kwargs(self) -> None:
+        await self.configure(model_settings=REASONING_SETTINGS)
+        self.assertEqual((await self.sent_body(QWEN3, "auto"))["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual((await self.sent_body(QWEN3, "low"))["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual((await self.sent_body(QWEN3, "none"))["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual((await self.sent_body(DEEPSEEK, "off"))["chat_template_kwargs"], {"thinking": False})
+        self.assertEqual((await self.sent_body(DEEPSEEK, "high"))["chat_template_kwargs"], {"thinking": True})
+        body = await self.sent_body(QWEN3)
+        self.assertNotIn("chat_template_kwargs", body)
+        for body in (await self.sent_body(QWEN3, "auto"), await self.sent_body(QWEN3, "none")):
+            self.assertNotIn("reasoning", body)
+            self.assertNotIn("reasoning_effort", body)
+
+        # The thinking key is added beside settings already in chat_template_kwargs.
+        payload = {"chat_template_kwargs": {"custom": 1}}
+        VLLM_PROFILE.apply_reasoning(payload, "on", model=QWEN3, wire="chat")
+        self.assertEqual(payload["chat_template_kwargs"], {"custom": 1, "enable_thinking": True})
+
+    async def test_a_model_without_settings_sends_no_reasoning_setting(self) -> None:
+        await self.configure(model_settings=REASONING_SETTINGS)
+        for effort in ("auto", "high", "max", "none"):
+            body = await self.sent_body(CHAT_MODEL, effort)
+            for key in ("reasoning", "reasoning_effort", "chat_template_kwargs"):
+                self.assertNotIn(key, body)
+        self.assertIsNone(VLLM_PROFILE.normalize_reasoning_effort("auto", model=CHAT_MODEL))
+        self.assertEqual(VLLM_PROFILE.normalize_reasoning_effort("auto", model=QWEN3), "on")
+        self.assertEqual(VLLM_PROFILE.normalize_reasoning_effort("disabled", model=QWEN3), "off")
+        self.assertIsNone(VLLM_PROFILE.normalize_reasoning_effort("", model=QWEN3))
+
+    async def test_settings_survive_a_root_rebind_an_environment_override_and_a_resave(self) -> None:
+        await self.configure(model_settings=REASONING_SETTINGS)
+        saved = get_vllm_runtime_settings()["model_settings"]
+        self.assertEqual([item["model_id"] for item in saved], [item["model_id"] for item in REASONING_SETTINGS])
+        self.assertEqual(saved[0]["reasoning_efforts"], ["low", "medium", "high"])
+        self.assertEqual(saved[2], {
+            "model_id": QWEN3, "reasoning_style": "thinking_switch", "reasoning_efforts": [],
+            "thinking_key": "enable_thinking",
+        })
+
+        with tempfile.TemporaryDirectory() as other_root, mock.patch.object(system_config, "data_dir", other_root):
+            self.assertIsNone(self.client.model_settings(GPT_OSS))
+        self.assertEqual(self.client.model_settings(GPT_OSS).reasoning_style, "reasoning_effort")
+        self.assertEqual(self.new_client().model_settings(QWEN3).thinking_key, "enable_thinking")
+
+        with mock.patch.dict("os.environ", {"MOTO_VLLM_BASE_URL": "http://127.0.0.1:8001"}):
+            self.assertEqual(len((await self.client.status())["model_settings"]), len(REASONING_SETTINGS))
+            self.assertEqual(self.client.model_settings(DEEPSEEK).thinking_key, "thinking")
+
+        # A save without model settings keeps them; a list replaces them.
+        await self.configure()
+        self.assertEqual(get_vllm_runtime_settings()["model_settings"], saved)
+        await self.configure(model_settings=[REASONING_SETTINGS[0], {"model_id": QWEN3, "reasoning_style": "none"}])
+        self.assertEqual([item["model_id"] for item in get_vllm_runtime_settings()["model_settings"]], [GPT_OSS])
+
+    async def test_bad_saved_entries_are_dropped_on_load(self) -> None:
+        await self.configure(model_settings=REASONING_SETTINGS[:1])
+        from backend.shared.runtime_settings import save_vllm_runtime_settings
+
+        stored = get_vllm_runtime_settings()
+        stored["model_settings"] = [
+            {"model_id": QWEN3, "reasoning_style": "magic"},
+            "not-an-object",
+            {"model_id": DEEPSEEK, "reasoning_style": "thinking_switch", "thinking_key": "thinking"},
+        ]
+        save_vllm_runtime_settings(stored)
+        client = self.new_client()
+        self.assertEqual([item.model_id for item in client.config().model_settings], [DEEPSEEK])
+
+    def test_invalid_settings_are_rejected_with_readable_messages(self) -> None:
+        for bad, phrase in (
+            ("not a list", "must be a list"),
+            (["x"], "must be an object"),
+            ([{"reasoning_style": "reasoning_effort"}], "model id"),
+            ([{"model_id": "m", "reasoning_style": "magic"}], "Reasoning style"),
+            ([{"model_id": "m", "reasoning_style": "reasoning_effort", "reasoning_efforts": ["huge"]}], "huge"),
+            ([{"model_id": "m", "reasoning_style": "thinking_switch", "thinking_key": "think"}], "thinking switch"),
+            ([{"model_id": "m", "reasoning_style": "thinking_switch"}] * 2, "twice"),
+            ([{"model_id": "m", "reasoning_style": "none"}, {"model_id": "m", "reasoning_style": "thinking_switch"}],
+             "twice"),
+            ([{"model_id": "m" * 301, "reasoning_style": "thinking_switch"}], "at most"),
+            ([{"model_id": f"m{i}", "reasoning_style": "reasoning_object"} for i in range(65)], "64"),
+        ):
+            with self.subTest(phrase=phrase), self.assertRaises(ValueError) as ctx:
+                normalize_vllm_model_settings(bad)
+            self.assertIn(phrase, str(ctx.exception))
+
+    async def test_model_records_and_status_describe_each_models_reasoning(self) -> None:
+        await self.configure(model_settings=REASONING_SETTINGS)
+        records = {record["id"]: record["provider_metadata"] for record in await self.client.list_models()}
+        self.assertEqual(records[GPT_OSS]["reasoning_style"], "reasoning_effort")
+        self.assertTrue(records[GPT_OSS]["supports_reasoning_effort"])
+        self.assertEqual(records[GPT_OSS]["reasoning_efforts"], ["low", "medium", "high"])
+        self.assertNotIn("thinking_key", records[GPT_OSS])
+        self.assertTrue(records[QWEN3]["supports_reasoning_effort"])
+        self.assertEqual(records[QWEN3]["reasoning_efforts"], [])
+        self.assertEqual(records[QWEN3]["thinking_key"], "enable_thinking")
+        self.assertFalse(records[CHAT_MODEL]["supports_reasoning_effort"])
+        self.assertEqual(records[CHAT_MODEL]["reasoning_style"], "none")
+        status = await self.client.status()
+        self.assertEqual(status["reasoning_styles"], ["none", "reasoning_effort", "reasoning_object", "thinking_switch"])
+        self.assertEqual(status["effort_levels"], ["minimal", "low", "medium", "high", "xhigh", "max"])
+        self.assertEqual(status["thinking_keys"], ["enable_thinking", "thinking"])
+        self.assertEqual(len(status["model_settings"]), len(REASONING_SETTINGS))
+
+    def test_max_is_an_accepted_role_effort_for_vllm(self) -> None:
+        config = ModelConfig(
+            provider="vllm", model_id=GPT_OSS, context_window=32768, max_output_tokens=4096,
+            openrouter_reasoning_effort="max",
+        )
+        self.assertEqual(config.openrouter_reasoning_effort, "max")
 
 
 class VllmRoutingTests(VllmHarness):
@@ -896,6 +1159,7 @@ class VllmRouteTests(VllmHarness):
         status = await cloud_access_route.get_vllm_status()
         self.assertEqual(status["status"]["servers"], [CHAT_SERVER, EMBED_SERVER])
         self.assertEqual(status["status"]["chat_models"], [CHAT_MODEL])
+        self.assertEqual(status["status"]["model_settings"], [])
         models = await cloud_access_route.get_vllm_models()
         self.assertEqual([m["id"] for m in models["models"]], [CHAT_MODEL])
         availability = await cloud_access_route.get_vllm_availability(refresh=True)
@@ -912,6 +1176,28 @@ class VllmRouteTests(VllmHarness):
             await cloud_access_route.set_vllm_config(cloud_access_route.VllmConfigRequest(servers=["127.0.0.1:8001"]))
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertEqual(get_vllm_runtime_settings(), {})
+
+    async def test_config_route_saves_model_reasoning_settings_and_rejects_invalid_ones(self) -> None:
+        servers = ["127.0.0.1:8001", "gpu-box:8002"]
+        with mock.patch.object(
+            cloud_access_route.api_client_manager, "reset_provider_fallbacks", new=mock.AsyncMock()
+        ):
+            result = await cloud_access_route.set_vllm_config(cloud_access_route.VllmConfigRequest(
+                servers=servers,
+                model_settings=[{"model_id": CHAT_MODEL, "reasoning_style": "thinking_switch"}],
+            ))
+            self.assertEqual(result["models"][0]["provider_metadata"]["thinking_key"], "enable_thinking")
+            with self.assertRaises(HTTPException) as ctx:
+                await cloud_access_route.set_vllm_config(cloud_access_route.VllmConfigRequest(
+                    servers=servers,
+                    model_settings=[{"model_id": CHAT_MODEL, "reasoning_style": "reasoning_effort",
+                                     "reasoning_efforts": ["turbo"]}],
+                ))
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("turbo", ctx.exception.detail)
+        # The rejected save changed nothing.
+        status = (await cloud_access_route.get_vllm_status())["status"]
+        self.assertEqual([item["reasoning_style"] for item in status["model_settings"]], ["thinking_switch"])
 
     async def test_clear_route_removes_the_setup(self) -> None:
         await self.configure(api_key=KEY)

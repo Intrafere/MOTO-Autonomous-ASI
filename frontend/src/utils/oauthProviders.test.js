@@ -15,6 +15,8 @@ import {
   KIMI_CODE_PROVIDER,
   LOCAL_SERVER_PROVIDERS,
   localFallbackValue,
+  OPENAI_COMPATIBLE_PROVIDER,
+  OWN_SETUP_PROVIDERS,
   SAKANA_FUGU_PROVIDER,
   VLLM_PROVIDER,
 } from './oauthProviders';
@@ -26,11 +28,21 @@ test('every registry entry has unique identity and the fields shared UI relies o
     expect(new Set(values).size).toBe(values.length);
   }
   for (const provider of CLOUD_ACCESS_PROVIDERS) {
-    expect(['oauth_pkce', 'api_key', 'local_server']).toContain(provider.authKind);
+    expect(['oauth_pkce', 'api_key', 'local_server', 'custom_endpoint']).toContain(provider.authKind);
     expect(provider.label && provider.shortLabel && provider.loginLabel && provider.noModelsMessage).toBeTruthy();
+    if (provider.authKind === 'custom_endpoint') {
+      // Reasoning levels and temperature support come from each model's setup.
+      expect(provider.reasoning.control).toBe('perModel');
+      expect(provider.reasoning.setupHint).toMatch(/Manual OpenAI-Compatible Endpoint Setup/);
+      expect(provider.temperature.perModel).toBe(true);
+      expect(provider.apiKey).toBeUndefined();
+      expect(provider.unavailableTitle).toMatch(/Manual OpenAI-Compatible Endpoint Setup/);
+      continue;
+    }
     if (provider.authKind === 'local_server') {
-      // A local server takes no reasoning-effort setting and has no API-key section.
-      expect(provider.reasoning).toBeUndefined();
+      // Reasoning is set per served model in the setup window; no API-key section.
+      expect(provider.reasoning.control).toBe('perModel');
+      expect(provider.reasoning.setupHint).toMatch(/Inference Connectivity/);
       expect(provider.apiKey).toBeUndefined();
       expect(provider.unavailableTitle).toMatch(/Inference Connectivity/);
       continue;
@@ -96,7 +108,15 @@ test('vLLM auto-fill uses the detected context window and a 20% output cap', () 
   const unknown = computeCloudProviderAutoSettings(VLLM_PROVIDER, { id: 'mystery' });
   expect(unknown.contextWindowKnown).toBe(false);
   expect(unknown.outputCapKnown).toBe(false);
+});
+
+test('vLLM reasoning effort passes per-model levels through and defaults to auto', () => {
   expect(normalizeOpenRouterReasoningEffort('high', VLLM_PROVIDER)).toBe('high');
+  expect(normalizeOpenRouterReasoningEffort('max', VLLM_PROVIDER)).toBe('max');
+  expect(normalizeOpenRouterReasoningEffort(' Minimal ', VLLM_PROVIDER)).toBe('minimal');
+  expect(normalizeOpenRouterReasoningEffort('none', VLLM_PROVIDER)).toBe('none');
+  expect(normalizeOpenRouterReasoningEffort('bogus', VLLM_PROVIDER)).toBe('auto');
+  expect(normalizeOpenRouterReasoningEffort(undefined, VLLM_PROVIDER)).toBe('auto');
 });
 
 test('keeps a configured current provider and otherwise picks the only configured one', () => {
@@ -145,4 +165,22 @@ test('auto-fill uses only known metadata and never invents an output cap', () =>
   const autoSettings = computeCloudProviderAutoSettings(KIMI_CODE_PROVIDER, { id: 'k3', context_length: 1048576 });
   expect(autoSettings.contextWindow).toBe(1048576);
   expect(autoSettings.outputCapKnown).toBe(false);
+});
+
+test('OpenAI-compatible endpoints have their own role button and fallback entries, never the Cloud button', () => {
+  expect(OWN_SETUP_PROVIDERS.map((provider) => provider.id)).toEqual([VLLM_PROVIDER, OPENAI_COMPATIBLE_PROVIDER]);
+  expect(CLOUD_SUBSCRIPTION_PROVIDERS.some((provider) => provider.id === OPENAI_COMPATIBLE_PROVIDER)).toBe(false);
+  expect(isCloudSubscriptionProvider(OPENAI_COMPATIBLE_PROVIDER)).toBe(false);
+  expect(isCloudProviderAvailable({ genericMode: true }, OPENAI_COMPATIBLE_PROVIDER)).toBe(false);
+  expect(isCloudProviderAvailable({ openaiCompatibleAvailable: false }, OPENAI_COMPATIBLE_PROVIDER)).toBe(false);
+  expect(localFallbackValue(OPENAI_COMPATIBLE_PROVIDER, 'beta::m')).toBe('openai_compatible::beta::m');
+  expect(describeLocalFallback('openai_compatible::beta::m')).toMatchObject({
+    providerId: OPENAI_COMPATIBLE_PROVIDER, modelId: 'beta::m', text: 'OpenAI-Compatible: beta::m',
+  });
+  expect(normalizeOpenRouterReasoningEffort('max', OPENAI_COMPATIBLE_PROVIDER)).toBe('max');
+  expect(normalizeOpenRouterReasoningEffort('bogus', OPENAI_COMPATIBLE_PROVIDER)).toBe('auto');
+  const filled = computeCloudProviderAutoSettings(OPENAI_COMPATIBLE_PROVIDER, {
+    id: 'beta::m', context_length: 64000, max_output_tokens: 8000,
+  });
+  expect([filled.contextWindow, filled.maxOutputTokens]).toEqual([64000, 8000]);
 });

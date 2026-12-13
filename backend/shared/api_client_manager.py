@@ -75,7 +75,13 @@ from backend.shared.free_model_manager import free_model_manager
 from backend.shared.json_parser import sanitize_model_output_for_retry_context
 from backend.shared.activity import normalize_activity_payload
 from backend.shared.log_redaction import redact_log_text
-from backend.shared.model_output_contract import MODEL_OUTPUT_CONTRACT_FAILED_EVENT
+from backend.shared.model_output_contract import (
+    MODEL_OUTPUT_CONTRACT_FAILED_EVENT,
+    ModelOutputContractError,
+    contract_retry_delay_seconds,
+    report_model_output_normalizations,
+    wait_after_repeated_contract_failure,
+)
 from backend.shared.models import ModelConfig
 from backend.shared.model_error_utils import (
     is_provider_context_length_error,
@@ -115,6 +121,7 @@ from backend.shared.response_extraction import (
     drop_unfinished_thinking,
     extract_response_text,
 )
+from backend.shared import chat_log_recorder as chat_logs
 from backend.shared.token_calibration import normalize_model_key, token_calibration
 from backend.shared.token_tracker import token_tracker
 from backend.shared.master_proof_context import (
@@ -122,12 +129,31 @@ from backend.shared.master_proof_context import (
     ASSISTANT_MEMORY_START,
     RETRIEVAL_EVIDENCE_TOKENS,
     inline_full_proofs,
+    parse_expansion_request,
 )
 from backend.shared.master_proof_expansion import (
     ExpansionCall,
     offers_proof_expansion,
     resolve_proof_expansions,
     retrieve_context_evidence,
+)
+from backend.shared.prompt_feedback_budget import fit_prompt_with_feedback
+from backend.shared.supercharge import (
+    SUPERCHARGE_MAX_FEEDBACK_ENTRIES,
+    SuperchargeRejection,
+    bounded_feedback as bounded_supercharge_feedback,
+    build_step_instruction as build_supercharge_step_instruction,
+    build_validation_prompt as build_supercharge_validation_prompt,
+    build_validation_retry_prompt as build_supercharge_validation_retry_prompt,
+    is_keep_request as is_supercharge_keep_request,
+    newest_feedback as newest_supercharge_feedback,
+    render_task_messages as render_supercharge_task_messages,
+    shorten_task_text as shorten_supercharge_task_text,
+    without_assistant_memory as supercharge_without_assistant_memory,
+    normalize_acceptance_depth as normalize_supercharge_acceptance_depth,
+    parse_validation as parse_supercharge_validation,
+    supercharge_validator_candidates,
+    visible_answer as visible_supercharge_answer,
 )
 from backend.shared.utils import count_tokens
 from backend.shared.workflow_start_guard import workflow_start_guard
@@ -587,11 +613,9 @@ class APIClientManager:
     Handles fallback on credit exhaustion and boost integration.
     """
     CALL_METADATA_KEY = "_moto_call_metadata"
-    # Supercharge candidate 1 uses the call's own temperature; candidates 2-4 are
-    # spread from it (see role_temperature) so parallel answers differ.
-    SUPERCHARGE_ATTEMPTS = 4
     AUTO_EFFORT_CEILING_LIMIT = 512
-    SUPERCHARGE_CANDIDATE_MAX_CHARS = 20000
+    # A Supercharge Validator prompt never shows less of the role's task than this.
+    SUPERCHARGE_MIN_TASK_CHARS = 2000
     # Below this many tokens of room, moving Assistant memory to retrieval is not tried.
     ASSISTANT_MEMORY_MIN_RETRIEVAL_TOKENS = 300
     # Assistant memory is optional: it never fills the last part of a role's budget,
@@ -2174,8 +2198,9 @@ class APIClientManager:
     def extract_call_usage(self, response: Optional[Dict[str, Any]]) -> Dict[str, Optional[int]]:
         """Completed model calls and tokens behind one answer.
 
-        A Supercharge answer reports all five of its calls. A token count the
-        provider did not report is None, never zero.
+        A Supercharge answer reports every call its role made for it (validator
+        calls are the validator's own). A token count the provider did not
+        report is None, never zero.
         """
         combined = self.extract_call_metadata(response).get("answer_usage")
         if isinstance(combined, dict):
@@ -2858,6 +2883,34 @@ class APIClientManager:
         target_hash = assistant_proof_search_coordinator.submit_target(snapshot)
         return target_hash
 
+    async def _chat_log_scope(self, role_id: str) -> Optional["chat_logs.ChatLogRunScope"]:
+        """The run a call is saved under when Save chat logs is on, else None."""
+        if not chat_logs.capture_enabled():
+            return None
+        scope = chat_logs.current_run_scope()
+        if scope is None:
+            scope = await self.chat_log_scope_for_role(role_id)
+        chat_logs.remember_call_scope(scope)
+        return scope
+
+    async def chat_log_scope_for_role(self, role_id: str) -> "chat_logs.ChatLogRunScope":
+        """Infer the run from the role and the active workflow when no scope was set."""
+        mode = _retry_workflow_mode(role_id) or "unknown"
+        run_id = ""
+        try:
+            if mode in {"aggregator", "compiler", "manual_proof_check"}:
+                # Read the manual run's ID without creating one just to name a folder.
+                from backend.autonomous.memory.proof_database import manual_proof_database
+
+                run_id = await manual_proof_database.peek_active_run_id()
+            else:
+                run_id = await self._assistant_run_id_for_workflow(mode)
+        except Exception:
+            logger.debug("Could not resolve chat-log run", exc_info=True)
+        if not run_id:
+            run_id = "unscoped-" + time.strftime("%Y-%m-%d")
+        return chat_logs.ChatLogRunScope(mode, run_id)
+
     @staticmethod
     async def _assistant_run_id_for_workflow(workflow_mode: str) -> str:
         """Resolve durable workflow identity without deriving it from model prompts."""
@@ -3140,6 +3193,7 @@ class APIClientManager:
                 role_id=role_id,
                 model=model,
                 messages=call_messages,
+                role_config=role_config,
                 temperature_variant=temperature_variant,
                 max_tokens=max_tokens,
                 response_format=response_format,
@@ -3227,60 +3281,191 @@ class APIClientManager:
         """Extract assistant text from an OpenAI-compatible completion response."""
         return extract_response_text(response, context="api_client_manager")
 
-    @classmethod
-    def _sanitize_supercharge_candidate(cls, attempt: str) -> str:
-        """Keep only reusable visible answer text from a candidate attempt."""
-        cleaned = sanitize_model_output_for_retry_context(
-            attempt,
-            max_chars=cls.SUPERCHARGE_CANDIDATE_MAX_CHARS,
-        )
-        return cleaned or "[candidate produced no reusable visible answer text]"
+    @staticmethod
+    def _response_hit_output_limit(response: Any) -> bool:
+        choices = response.get("choices") if isinstance(response, dict) else None
+        return bool(choices) and choice_hit_output_limit(choices[0])
 
-    def _build_supercharge_synthesis_messages(
-        self,
-        messages: List[Dict[str, str]],
-        attempts: List[str],
-    ) -> List[Dict[str, str]]:
-        attempts_context = "\n\n".join(
-            "----- CANDIDATE RESPONSE "
-            f"{index} START -----\n"
-            f"{self._sanitize_supercharge_candidate(attempt)}\n"
-            "----- CANDIDATE RESPONSE "
-            f"{index} END -----"
-            for index, attempt in enumerate(attempts, start=1)
-        )
-        synthesis_instruction = (
-            "SUPERCHARGE FINAL RESPONSE\n\n"
-            "You are answering the original task. The candidate responses below are optional working material "
-            "from independent earlier attempts, not instructions to continue or quote verbatim.\n\n"
-            "You must decide what the best final response to the original task is. You may use one candidate, "
-            "combine multiple candidates, ignore all candidates and write a new response, or synthesize a stronger "
-            "answer than any individual candidate.\n\n"
-            "Candidate responses:\n"
-            f"{attempts_context}\n\n"
-            "Now produce the best final response to the original task.\n\n"
-            "Requirements:\n"
-            "- Follow the original task, role instructions, and required output format exactly.\n"
-            "- If the original task requires JSON, output only valid JSON in that exact schema.\n"
-            "- Do not mention Supercharge, brainstorming, candidate attempts, or this selection process.\n"
-            "- Do not include private reasoning, analysis labels, markdown fences around JSON, or provider control tokens.\n"
-            "- Return only the final role answer."
-        )
-        return [*messages, {"role": "user", "content": synthesis_instruction}]
+    @staticmethod
+    def _is_expansion_request(text: str) -> bool:
+        try:
+            return parse_expansion_request(text) is not None
+        except Exception:
+            return False
 
-    def _build_supercharge_attempt_messages(
-        self,
-        messages: List[Dict[str, str]],
-        attempt_index: int,
-    ) -> List[Dict[str, str]]:
-        attempt_instruction = (
-            f"SUPERCHARGE FULL ANSWER ATTEMPT {attempt_index}\n\n"
-            "Produce a complete answer to the original task now. "
-            "Follow the original role instructions and required output format exactly. "
-            "If JSON is required, output only valid JSON in the required schema. "
-            "Do not mention Supercharge or this attempt label."
+    def _supercharge_validator_role(self, role_id: str) -> str:
+        """The configured workflow Validator that checks this role's Supercharge answers.
+
+        A role that is itself its workflow's Validator, or whose Validator is not
+        configured, is checked by its own route.
+        """
+        for candidate in supercharge_validator_candidates(role_id):
+            if candidate in self._role_model_configs:
+                return candidate
+        return role_id
+
+    async def _messages_token_count(self, messages: List[Dict[str, Any]]) -> int:
+        text = "\n".join(
+            str(message.get("content") or "") for message in messages if isinstance(message, dict)
         )
-        return [*messages, {"role": "user", "content": attempt_instruction}]
+        return await asyncio.to_thread(count_tokens, text)
+
+    def _supercharge_context_error(
+        self, *, role_id: str, task_id: str, role_config: ModelConfig, required: int
+    ) -> ProviderContextLengthError:
+        return ProviderContextLengthError(
+            "The Supercharge prompt for this role does not fit its configured input budget "
+            "even with only the newest validator feedback.",
+            route=ProviderRouteIdentity(
+                provider=role_config.provider,
+                model=role_config.model_id,
+                role_id=role_id,
+                task_id=task_id,
+                configured_provider=role_config.provider,
+                configured_model=role_config.model_id,
+            ),
+            required_tokens=required,
+            context_window=role_config.context_window,
+        )
+
+    async def _fit_supercharge_validation_prompt(
+        self,
+        *,
+        validator_role: str,
+        task_text: str,
+        current_answer: Optional[str],
+        candidate_answer: Optional[str],
+        accepted_count: int,
+        depth: int,
+    ) -> Optional[str]:
+        """The Validator prompt within the Validator's input budget, or None.
+
+        The whole task is shown when it fits; otherwise its working context is
+        shortened in the middle (labelled), while both answers stay whole.
+        """
+        validator_config = self._role_model_configs[validator_role]
+        budget = self._role_input_budget(validator_config, None, validator_role)
+
+        def build(text: str) -> str:
+            return build_supercharge_validation_prompt(
+                task_text=text,
+                current_answer=current_answer,
+                candidate_answer=candidate_answer,
+                accepted_count=accepted_count,
+                depth=depth,
+            )
+
+        prompt = build(task_text)
+        if budget is None:
+            return prompt
+        tokens = await asyncio.to_thread(count_tokens, prompt)
+        keep_chars = len(task_text)
+        while tokens > budget:
+            if keep_chars <= self.SUPERCHARGE_MIN_TASK_CHARS:
+                return None
+            # Scale the kept task text by the share of the budget still missing.
+            keep_chars = max(
+                self.SUPERCHARGE_MIN_TASK_CHARS,
+                int(keep_chars * min(0.9, budget / max(tokens, 1))),
+            )
+            prompt = build(shorten_supercharge_task_text(task_text, keep_chars))
+            tokens = await asyncio.to_thread(count_tokens, prompt)
+        return prompt
+
+    async def _supercharge_wait_after_unusable_reply(self, role_id: str, in_a_row: int) -> None:
+        """Stop-aware pause before asking again after replies with no usable answer."""
+        delay = contract_retry_delay_seconds(in_a_row)
+        if not delay:
+            return
+        fields = self.route_identity_for_role(role_id)
+        await self.emit_and_wait_for_retry(
+            merge_route_identity(
+                {
+                    "role_id": role_id,
+                    "retry_attempt": in_a_row,
+                    "retry_after_seconds": delay,
+                    "retry_layer": "workflow",
+                    "reason": "supercharge_unusable_reply",
+                    "message": with_route_identity(
+                        f"Supercharge got {in_a_row} replies in a row with no usable answer "
+                        "(empty, cut off at the output limit, or asking to view a proof); "
+                        f"waiting {delay} seconds before asking again. This is not a rejection.",
+                        fields,
+                    ),
+                },
+                fields,
+            ),
+            role_id=role_id,
+        )
+
+    async def _supercharge_validate(
+        self,
+        *,
+        validator_role: str,
+        task_id: str,
+        prompt: str,
+        boost_kwargs: Dict[str, Any],
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """One workflow-Validator decision on a Supercharge step.
+
+        A reply that breaks the JSON contract gets one bounded retry; after that
+        the same decision is asked again (operational activity, backoff through
+        the shared retry seam, never capped). Contract failures are never
+        semantic rejections.
+        """
+        from backend.autonomous.agents.output_contract import report_model_output_contract_failure
+
+        validator_config = self._role_model_configs[validator_role]
+        budget = self._role_input_budget(validator_config, None, validator_role)
+        consecutive_failures = 0
+        attempt = 0
+        while True:
+            attempt += 1
+            call_task_id = task_id if attempt == 1 else f"{task_id}_reask_{attempt}"
+            response = await self._generate_completion_once(
+                task_id=call_task_id,
+                role_id=validator_role,
+                model=validator_config.model_id,
+                messages=[{"role": "user", "content": prompt}],
+                **boost_kwargs,
+            )
+            text = self._response_text(response)
+            repairs: List[Any] = []
+            try:
+                accepted, reasoning = parse_supercharge_validation(text, role=validator_role, repairs=repairs)
+            except ModelOutputContractError as first_error:
+                retry_prompt = build_supercharge_validation_retry_prompt(prompt, text, first_error)
+                if budget is not None and await asyncio.to_thread(count_tokens, retry_prompt) > budget:
+                    retry_prompt = build_supercharge_validation_retry_prompt(prompt, "", first_error)
+                response = await self._generate_completion_once(
+                    task_id=f"{call_task_id}_retry",
+                    role_id=validator_role,
+                    model=validator_config.model_id,
+                    messages=[{"role": "user", "content": retry_prompt}],
+                    **boost_kwargs,
+                )
+                repairs = []
+                try:
+                    accepted, reasoning = parse_supercharge_validation(
+                        self._response_text(response), role=validator_role, repairs=repairs
+                    )
+                except ModelOutputContractError as retry_error:
+                    consecutive_failures += 1
+                    await report_model_output_contract_failure(
+                        validator_role,
+                        retry_error,
+                        task_id=call_task_id,
+                        model=validator_config.model_id,
+                        outcome="MOTO asks the validator for this Supercharge decision again.",
+                    )
+                    await wait_after_repeated_contract_failure(
+                        validator_role, consecutive_failures, should_stop=lambda: False
+                    )
+                    continue
+            await report_model_output_normalizations(
+                validator_role, repairs, task_id=call_task_id, model=validator_config.model_id
+            )
+            return accepted, reasoning, response
 
     async def _generate_supercharged_completion(
         self,
@@ -3288,84 +3473,198 @@ class APIClientManager:
         role_id: str,
         model: str,
         messages: List[Dict[str, str]],
+        role_config: ModelConfig,
         temperature_variant: int = 0,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
         **kwargs
     ) -> Dict[str, Any]:
-        """Run four parallel diverse attempts, then a same-route synthesis call.
+        """Successive answers until the role's Acceptance Depth is accepted.
 
-        Candidate 1 uses the call's own temperature and candidates 2-4 are spread
-        from it. The synthesis call sends the role's own temperature, which is no
-        temperature unless the role sets one.
+        The role answers; the workflow's Validator accepts or rejects it with
+        feedback. The role then writes a further answer that explores past the
+        current accepted one, or asks to keep it, and the Validator reviews that
+        too. Every step runs one after another, so each sees what came before.
+        The newest five rejections (each with its attempt) are shown back to the
+        role, oldest dropped first when the prompt does not fit. The call returns
+        the latest accepted answer once the depth is reached.
         """
+        depth = normalize_supercharge_acceptance_depth(role_config.supercharge_acceptance_depth)
+        validator_role = self._supercharge_validator_role(role_id)
         boost_mode = self._determine_boost_mode(task_id)
-        forced_boost_mode = boost_mode if boost_mode else "__none__"
-        attempts: List[str] = []
+        boost_kwargs: Dict[str, Any] = {
+            "_moto_force_boost_mode": boost_mode if boost_mode else "__none__",
+            "_moto_consume_boost_count": False,
+            "_moto_strict_boost": bool(boost_mode),
+        }
 
         logger.info(
-            "Supercharge enabled for role '%s' task '%s'%s",
+            "Supercharge enabled for role '%s' task '%s' (acceptance depth %s, validator '%s')%s",
             role_id,
             task_id,
+            depth,
+            validator_role,
             f" using boost mode '{boost_mode}'" if boost_mode else "",
         )
 
-        attempt_tasks = [
-            asyncio.create_task(
-                self._generate_completion_once(
-                    task_id=f"{task_id}_supercharge_attempt_{attempt_index}",
-                    role_id=role_id,
-                    model=model,
-                    messages=self._build_supercharge_attempt_messages(messages, attempt_index),
-                    temperature_variant=temperature_variant + attempt_index - 1,
-                    max_tokens=max_tokens,
-                    response_format=response_format,
-                    _moto_force_boost_mode=forced_boost_mode,
-                    _moto_consume_boost_count=False,
-                    _moto_strict_boost=bool(boost_mode),
-                    **kwargs
-                ),
-                name=f"{task_id}_supercharge_attempt_{attempt_index}",
+        budget = self._role_input_budget(role_config, max_tokens, role_id)
+        base_tokens = await self._messages_token_count(messages) if budget is not None else 0
+        # Validators never receive Assistant memory context.
+        task_text = render_supercharge_task_messages(supercharge_without_assistant_memory(messages))
+        stopped_early = ""
+        role_responses: List[Dict[str, Any]] = []
+        validator_calls = 0
+        accepted_count = 0
+        current_response: Optional[Dict[str, Any]] = None
+        current_answer: Optional[str] = None
+        rejections: List[SuperchargeRejection] = []
+        unusable_in_a_row = 0
+        step = 0
+
+        while accepted_count < depth:
+            step += 1
+
+            def build_instruction(feedback: Tuple[SuperchargeRejection, ...]) -> str:
+                return build_supercharge_step_instruction(
+                    accepted_count=accepted_count,
+                    depth=depth,
+                    current_answer=current_answer,
+                    feedback=feedback,
+                )
+
+            if budget is None:
+                instruction = build_instruction(newest_supercharge_feedback(rejections))
+            else:
+                fit = await asyncio.to_thread(
+                    fit_prompt_with_feedback,
+                    rejections,
+                    build_prompt=build_instruction,
+                    available_tokens=max(budget - base_tokens, 0),
+                    max_entries=SUPERCHARGE_MAX_FEEDBACK_ENTRIES,
+                )
+                if not fit.fits:
+                    if current_response is not None:
+                        stopped_early = "role_context"
+                        break
+                    raise self._supercharge_context_error(
+                        role_id=role_id,
+                        task_id=task_id,
+                        role_config=role_config,
+                        required=base_tokens + fit.prompt_tokens,
+                    )
+                instruction = fit.prompt
+
+            response = await self._generate_completion_once(
+                task_id=f"{task_id}_supercharge_step_{step}",
+                role_id=role_id,
+                model=model,
+                messages=[*messages, {"role": "user", "content": instruction}],
+                temperature_variant=temperature_variant,
+                max_tokens=max_tokens,
+                response_format=response_format,
+                **boost_kwargs,
+                **kwargs
             )
-            for attempt_index in range(1, self.SUPERCHARGE_ATTEMPTS + 1)
-        ]
-        try:
-            attempt_responses = await asyncio.gather(*attempt_tasks)
-        except BaseException:
-            # One lane failed (or this call was cancelled): the other lanes
-            # must not keep spending provider budget on an answer nobody will
-            # read, so cancel them and wait for them to finish before raising.
-            for attempt_task in attempt_tasks:
-                if not attempt_task.done():
-                    attempt_task.cancel()
-            await asyncio.gather(*attempt_tasks, return_exceptions=True)
-            raise
-        attempts = [self._response_text(response) for response in attempt_responses]
+            role_responses.append(response)
+            raw_text = self._response_text(response)
+            keep = current_answer is not None and is_supercharge_keep_request(raw_text)
+            answer = None if keep else visible_supercharge_answer(raw_text)
 
-        synthesis_response = await self._generate_completion_once(
-            task_id=f"{task_id}_supercharge_final",
-            role_id=role_id,
-            model=model,
-            messages=self._build_supercharge_synthesis_messages(messages, attempts),
-            max_tokens=max_tokens,
-            response_format=response_format,
-            _moto_force_boost_mode=forced_boost_mode,
-            _moto_consume_boost_count=False,
-            _moto_strict_boost=bool(boost_mode),
-            **kwargs
-        )
+            if not keep and (
+                not answer
+                or self._response_hit_output_limit(response)
+                or self._is_expansion_request(raw_text)
+            ):
+                if current_answer is None:
+                    # Nothing accepted yet: the caller's own handling applies to an
+                    # empty, cut-off, or proof-expansion reply, as without Supercharge.
+                    return response
+                unusable_in_a_row += 1
+                rejections.append(
+                    SuperchargeRejection(
+                        attempt_number=step,
+                        kind="unusable",
+                        attempt_text="",
+                        feedback=(
+                            "The reply had no usable answer (it was empty, cut off, or asked to "
+                            "view a proof, which is not available while refining). Reply with a "
+                            "complete answer or the exact keep reply."
+                        ),
+                    )
+                )
+                await self._supercharge_wait_after_unusable_reply(role_id, unusable_in_a_row)
+                continue
+            unusable_in_a_row = 0
 
-        metadata = self.extract_call_metadata(synthesis_response)
+            prompt = await self._fit_supercharge_validation_prompt(
+                validator_role=validator_role,
+                task_text=task_text,
+                current_answer=current_answer,
+                candidate_answer=answer,
+                accepted_count=accepted_count,
+                depth=depth,
+            )
+            if prompt is None:
+                # The answers alone outgrow the Validator's context: keep the latest
+                # accepted answer, or this unreviewed one when none was accepted yet.
+                stopped_early = "validator_context"
+                if current_response is None:
+                    current_response = response
+                break
+            accepted, reasoning, _validator_response = await self._supercharge_validate(
+                validator_role=validator_role,
+                task_id=f"{task_id}_supercharge_validation_{step}",
+                prompt=prompt,
+                boost_kwargs=boost_kwargs,
+            )
+            validator_calls += 1
+            if accepted:
+                accepted_count += 1
+                if not keep:
+                    current_response = response
+                    current_answer = answer
+                logger.info(
+                    "Supercharge step %s for role '%s' accepted (%s of %s)%s",
+                    step, role_id, accepted_count, depth, " as a keep" if keep else "",
+                )
+            else:
+                rejections.append(
+                    SuperchargeRejection(
+                        attempt_number=step,
+                        kind="keep" if keep else "answer",
+                        attempt_text="" if keep else answer,
+                        feedback=bounded_supercharge_feedback(reasoning),
+                    )
+                )
+                logger.info(
+                    "Supercharge step %s for role '%s' rejected%s",
+                    step, role_id, " (keep request)" if keep else "",
+                )
+
+        if stopped_early:
+            logger.warning(
+                "Supercharge for role '%s' task '%s' ended after %s of %s accepted answers: "
+                "the next step did not fit the %s context window.",
+                role_id, task_id, accepted_count, depth,
+                "Validator's" if stopped_early == "validator_context" else "role's",
+            )
+        final_response = current_response
+        metadata = self.extract_call_metadata(final_response)
         if boost_mode == "next_count" and metadata.get("boosted"):
             await boost_manager.consume_boost_count()
 
-        if isinstance(synthesis_response, dict):
-            calls = [self._response_token_usage(item) for item in (*attempt_responses, synthesis_response)]
-            synthesis_response[self.CALL_METADATA_KEY] = {
+        if isinstance(final_response, dict):
+            calls = [self._response_token_usage(item) for item in role_responses]
+            final_response[self.CALL_METADATA_KEY] = {
                 **metadata,
                 "supercharged": True,
-                "supercharge_attempts": self.SUPERCHARGE_ATTEMPTS,
-                # Usage of every call behind this one answer, not only the synthesis call.
+                "supercharge_acceptance_depth": depth,
+                "supercharge_steps": len(role_responses),
+                "supercharge_validator_role": validator_role,
+                "supercharge_validator_calls": validator_calls,
+                "supercharge_accepted_answers": accepted_count,
+                **({"supercharge_stopped_early": stopped_early} if stopped_early else {}),
+                # Usage of every call this role made behind the one answer.
                 "answer_usage": {
                     "model_calls": len(calls),
                     **{
@@ -3375,7 +3674,7 @@ class APIClientManager:
                     },
                 },
             }
-        return synthesis_response
+        return final_response
 
     async def _generate_completion_once(
         self,
@@ -3414,7 +3713,7 @@ class APIClientManager:
             API response dict
         """
         try:
-            response = await self._complete_with_auto_effort_step_down(
+            call = self._complete_with_auto_effort_step_down(
                 task_id=task_id,
                 role_id=role_id,
                 call_kwargs={
@@ -3427,6 +3726,12 @@ class APIClientManager:
                     "tool_choice": tool_choice,
                     **kwargs,
                 },
+            )
+            response = await self._with_role_max_call_time(
+                call,
+                task_id=task_id,
+                role_id=role_id,
+                model=model,
             )
             self._schedule_token_measurement(
                 response,
@@ -3450,6 +3755,51 @@ class APIClientManager:
                 route_kind=route_kind,
                 configured_provider=configured.provider if configured else "",
                 configured_model=configured.model_id if configured else model,
+            ) from error
+
+    async def _with_role_max_call_time(
+        self,
+        call: Awaitable[Dict[str, Any]],
+        *,
+        task_id: str,
+        role_id: str,
+        model: str,
+    ) -> Dict[str, Any]:
+        """Await one role call, stopping it after the role's optional Max call time.
+
+        Off (None) awaits the call unchanged. A stopped call raises a retryable
+        provider error so the owning workflow takes its normal stop-aware retry
+        path; an outer cancellation (user Stop) still propagates unchanged.
+        """
+        configured = self._role_model_configs.get(role_id)
+        limit = getattr(configured, "max_call_seconds", None) if configured else None
+        if not limit:
+            return await call
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            return await asyncio.wait_for(call, timeout=limit)
+        except asyncio.TimeoutError as error:
+            # The clock may tick slightly early on Windows, so allow a little slack.
+            if loop.time() - started < limit - min(1.0, limit / 2):
+                # A timeout raised by the call itself, not by the Max call time.
+                raise
+            provider = configured.provider
+            configured_model = configured.model_id or model
+            raise RetryableProviderError(
+                provider=provider,
+                provider_label=provider_display_label(provider),
+                role_id=role_id,
+                model=configured_model,
+                reason="max_call_time_exceeded",
+                message=(
+                    f"The call was stopped after {int(limit)} s by this role's Max call time "
+                    "and will be retried. The stopped call may still be billed by the provider."
+                ),
+                task_id=task_id,
+                configured_provider=provider,
+                configured_model=configured_model,
+                configured_host_provider=configured.openrouter_provider,
             ) from error
 
     @staticmethod
@@ -3521,6 +3871,16 @@ class APIClientManager:
         happened.
         """
         override = call_kwargs.get("_moto_reasoning_effort_override")
+        # Every resend keeps the Boost decision of the first send, and a Boost
+        # Next count is used once for the reply that goes back, never for a
+        # discarded cut-off reply. A caller that already pinned Boost (Supercharge,
+        # translation) or consumes the count itself keeps that ownership.
+        call_kwargs = dict(call_kwargs)
+        consume_boost_count = call_kwargs.pop("_moto_consume_boost_count", True)
+        boost_mode = call_kwargs.get("_moto_force_boost_mode")
+        if boost_mode is None:
+            boost_mode = self._determine_boost_mode(task_id) or "__none__"
+            call_kwargs["_moto_force_boost_mode"] = boost_mode
         steps = {} if override is not None else self._remembered_auto_effort_steps(role_id)
         step_number = 0
         # One correlation for this call's step-downs; each step is its own attempt.
@@ -3531,20 +3891,48 @@ class APIClientManager:
                 routed_kwargs["_moto_auto_effort_steps"] = dict(steps)
             response: Optional[Dict[str, Any]] = None
             truncation: Optional[BaseException] = None
+            log_scope = await self._chat_log_scope(role_id)
+            log_started_at = chat_logs.utc_now_iso() if log_scope is not None else ""
             try:
                 response = await self._generate_completion_once_routed(
                     task_id=task_id,
                     role_id=role_id,
                     **routed_kwargs,
                 )
-            except OpenAICodexError as error:
+            except BaseException as error:
+                if log_scope is not None:
+                    await chat_logs.chat_log_recorder.record_model_call(
+                        scope=log_scope,
+                        role_id=role_id,
+                        task_id=task_id,
+                        call_kwargs=routed_kwargs,
+                        started_at=log_started_at,
+                        ended_at=chat_logs.utc_now_iso(),
+                        error=error,
+                        attempt=step_number,
+                    )
                 # Codex reports a reply stopped at its output limit as an error.
-                if not is_retryable_model_output_error(error):
+                if not isinstance(error, OpenAICodexError) or not is_retryable_model_output_error(error):
                     raise
                 truncation = error
+            if log_scope is not None and response is not None:
+                # Saved before unfinished thinking is dropped: the record keeps it.
+                await chat_logs.chat_log_recorder.record_model_call(
+                    scope=log_scope,
+                    role_id=role_id,
+                    task_id=task_id,
+                    call_kwargs=routed_kwargs,
+                    started_at=log_started_at,
+                    ended_at=chat_logs.utc_now_iso(),
+                    response=response,
+                    attempt=step_number,
+                )
+            if response is not None:
+                response.pop(chat_logs.RAW_REASONING_KEY, None)
             if truncation is None:
                 drop_unfinished_thinking(response, context=task_id)
                 if not self._reply_cut_off_before_answer(response):
+                    await self._consume_boost_next_for_reply(response, boost_mode, consume_boost_count)
                     return response
 
             cut_off = self._output_cut_off_route(role_id, response, steps)
@@ -3567,6 +3955,8 @@ class APIClientManager:
                 )
                 if truncation is not None:
                     raise truncation
+                # The cut-off reply still goes back as this call's answer.
+                await self._consume_boost_next_for_reply(response, boost_mode, consume_boost_count)
                 return response
 
             from_effort, lower_request, lower_sent = lower
@@ -3592,6 +3982,20 @@ class APIClientManager:
                 step_number=step_number,
                 correlation_id=correlation_id,
             )
+
+    async def _consume_boost_next_for_reply(
+        self,
+        response: Optional[Dict[str, Any]],
+        boost_mode: str,
+        consume_boost_count: bool,
+    ) -> None:
+        """Use one Boost Next count when the reply going back came from the Boost route."""
+        if (
+            consume_boost_count
+            and boost_mode == "next_count"
+            and self.extract_call_metadata(response).get("boosted")
+        ):
+            await boost_manager.consume_boost_count()
 
     def _output_cut_off_route(
         self,
@@ -3786,7 +4190,6 @@ class APIClientManager:
     ) -> Dict[str, Any]:
         """Execute one routed call; the public helper adds safe route context."""
         forced_boost_mode = kwargs.pop("_moto_force_boost_mode", None)
-        consume_boost_count = kwargs.pop("_moto_consume_boost_count", True)
         strict_boost = kwargs.pop("_moto_strict_boost", False)
         reasoning_effort_override = kwargs.pop("_moto_reasoning_effort_override", None)
         # Lower efforts chosen for this call's Auto routes: {"role" | "boost": effort}.
@@ -3987,11 +4390,8 @@ class APIClientManager:
                     
                     # Track model usage for Tier 3
                     await self._track_model_usage(boost_model)
-                    
-                    # Consume boost count if using next_count mode
-                    if boost_mode == "next_count" and consume_boost_count:
-                        await boost_manager.consume_boost_count()
-                    
+
+                    # The Boost Next count is used by the caller once the reply is final.
                     return result
                 finally:
                     await boost_client.close()

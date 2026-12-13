@@ -387,6 +387,7 @@ ACTIVITY_POLICIES: tuple[ActivityPolicy, ...] = (
     _policy(_ASSISTANT, "AssistantProofSearchCoordinator._select_and_publish_assistant_pack", "_broadcast_event", "assistant_proof_pack_failed", ATTRIBUTED, "Assistant failure payload merges _assistant_failure_route_identity for the Assistant role."),
     _policy(_RECOVERY_RUNTIME, "assured_retry_wait", _EMIT, _RETRY, EXEMPT, _PASS_THROUGH),
     _policy("backend/shared/model_output_contract.py", "wait_after_repeated_contract_failure", _EMIT, _RETRY, ATTRIBUTED, "Shared contract-retry backoff merges route_identity_for_role for the role whose reply broke its JSON contract."),
+    _policy(_MANAGER, "APIClientManager._supercharge_wait_after_unusable_reply", "emit_and_wait_for_retry", _RETRY, ATTRIBUTED, "Supercharge unusable-reply backoff merges route_identity_for_role for the Supercharged role."),
     _policy("backend/shared/subscription_providers/api_key_client.py", "SubscriptionApiKeyClient._wait_before_retry", "assured_retry_wait", _RETRY, ATTRIBUTED, _ADAPTER_ROUTE),
     *_policies(_SOLUTION_PATH, "SolutionPathEngine._review_loop", "_broadcast", "solution_path_proposal_user_repair_required", 3, ATTRIBUTED, "Reviewer repair payload merges _reviewer_route_identity for the Main Submitter 1 review route."),
     _policy(_TRANSLATION, "TranslationService._validator_contract_retry", _EMIT, _RETRY, EXEMPT, "Translator Validator JSON-contract retry re-judges the same attempts; a parser failure with no typed provider error in scope, so it names mode and role only."),

@@ -526,7 +526,8 @@ def build_validator_prompt(
         "placeholders such as [[M1]] are kept, and every number and mathematical expression "
         "outside placeholders (formulas, symbols, variable and function names, digits, and "
         "decimal and thousands separators) is copied exactly, never adapted to target-language "
-        "conventions.",
+        "conventions. Ordinal punctuation and grammatical endings the target language requires "
+        'with a number (such as the dot in "3. Oktober") are grammar, not a changed number.',
         "- Consistency: terminology agrees with the translation so far.",
         "- Edits: an attempt may also edit units that were translated earlier. Each edit must "
         "correct a real mistake or inconsistency without introducing a new one; judge the edits "

@@ -381,7 +381,7 @@ describe('TranslationPendingNotice', () => {
       contextValue({ status: { enabled: true, state: 'repair_required' } }),
     );
     expect(screen.getByRole('status')).toHaveTextContent(
-      'Foreign Language Translation w/ Top-p is paused until its translator settings are repaired. Open Foreign Language Translation w/ Top-p from the Skills And Enhancements panel.',
+      'Foreign Language Translation w/ Top-p is paused until its translator settings are repaired. Open Foreign Language Translation w/ Top-p from the Agent Tools panel.',
     );
     expect(screen.queryByText(/in line|translating now/)).not.toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveClass('translation-pending-notice--repair');
@@ -399,7 +399,7 @@ describe('TranslationPendingNotice', () => {
     [
       'not_configured',
       'Spanish translation is waiting for the translator models to be set up in Foreign Language Translation w/ Top-p. '
-        + 'Open Foreign Language Translation w/ Top-p from the Skills And Enhancements panel.',
+        + 'Open Foreign Language Translation w/ Top-p from the Agent Tools panel.',
     ],
     ['waiting_for_credits', 'Spanish translation is waiting for provider credits. Showing the original until it is ready.'],
   ])('says what a queued translation waits for while the service state is %s', (state, text) => {
@@ -413,7 +413,7 @@ describe('TranslationPendingNotice', () => {
   });
 
   const TRANSLATE_ALL_HINT = 'To translate your whole library in the background, use Translate all older items '
-    + 'in the Foreign Language Translation w/ Top-p window (Skills And Enhancements).';
+    + 'in the Foreign Language Translation w/ Top-p window (Agent Tools).';
 
   test.each([
     [
@@ -455,7 +455,7 @@ describe('TranslationPendingNotice', () => {
     expect(screen.getByRole('status')).toHaveTextContent(
       `Spanish translation queued — #3 in line. Showing the original until it is ready. To translate your whole `
         + `library in the background, check ${names} in Current runs, then use Translate all older items in the `
-        + 'Foreign Language Translation w/ Top-p window (Skills And Enhancements).',
+        + 'Foreign Language Translation w/ Top-p window (Agent Tools).',
     );
   });
 
@@ -467,7 +467,7 @@ describe('TranslationPendingNotice', () => {
     expect(screen.getByRole('status')).toHaveTextContent(
       'Spanish translation queued — #3 in line. Showing the original until it is ready. To translate your '
         + 'library in the background, use Translate all older items in the Foreign Language Translation w/ '
-        + 'Top-p window (Skills And Enhancements). It skips Aggregator items until you check Aggregator in Current '
+        + 'Top-p window (Agent Tools). It skips Aggregator items until you check Aggregator in Current '
         + 'runs.',
     );
     expect(screen.getByRole('status')).not.toHaveTextContent('whole library');

@@ -14,12 +14,20 @@ from typing import Optional, Any, Dict, List
 from fastapi import APIRouter, HTTPException, Response
 
 from backend.shared.cli_control import remember_start_request
+from backend.api.autonomous_auto_resume import (
+    AUTO_START_CANCELLED_STATUS,
+    autonomous_auto_resume,
+)
+from backend.autonomous.core.autonomous_director import autonomous_director
 from backend.shared.models import (
+    DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     AutonomousResearchStartRequest,
     AutonomousResearchStatusResponse,
     AutonomousTerminalEvent,
     CritiqueRequest,
     DirectAnswerResponse,
+    DirectorControlRequest,
+    DirectorOptionsRequest,
     PaperPruneBatchRequest,
     PaperPruneBatchResponse,
     PaperPruneBatchResult,
@@ -62,9 +70,18 @@ def _release_autonomous_workflow_lease() -> None:
     _autonomous_workflow_lease = None
 
 
-autonomous_coordinator.top_level_terminal_callback = (
-    _release_autonomous_workflow_lease
-)
+def _on_autonomous_terminal() -> None:
+    _release_autonomous_workflow_lease()
+    terminal_event = autonomous_coordinator._terminal_event
+    # A run the 24/7 Director owns is the Director's to continue, never auto-resume's.
+    if autonomous_director.note_terminal(terminal_event):
+        return
+    autonomous_auto_resume.note_terminal(terminal_event)
+
+
+autonomous_coordinator.top_level_terminal_callback = _on_autonomous_terminal
+workflow_start_guard.add_commit_observer(autonomous_auto_resume.note_workflow_committed)
+workflow_start_guard.add_commit_observer(autonomous_director.note_workflow_committed)
 
 
 def _get_active_autonomous_session_id() -> str:
@@ -510,12 +527,15 @@ def _resolve_validator_config(request: Optional[CritiqueRequest]) -> Dict[str, A
     validator_openrouter_provider = None
     validator_openrouter_reasoning_effort = "auto"
     validator_supercharge_enabled = False
+    validator_supercharge_acceptance_depth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     validator_temperature = None
+    validator_max_call_seconds = None
     custom_prompt = None
 
     if request:
         custom_prompt = request.custom_prompt
         validator_supercharge_enabled = bool(request.validator_supercharge_enabled)
+        validator_supercharge_acceptance_depth = request.validator_supercharge_acceptance_depth
         if request.validator_model:
             validator_model = request.validator_model
             validator_context_window = request.validator_context_window
@@ -524,6 +544,7 @@ def _resolve_validator_config(request: Optional[CritiqueRequest]) -> Dict[str, A
             validator_openrouter_provider = request.validator_openrouter_provider
             validator_openrouter_reasoning_effort = request.validator_openrouter_reasoning_effort
             validator_temperature = request.validator_temperature
+            validator_max_call_seconds = request.validator_max_call_seconds
 
     if not validator_model:
         coordinator_config = autonomous_coordinator.get_validator_config()
@@ -535,7 +556,11 @@ def _resolve_validator_config(request: Optional[CritiqueRequest]) -> Dict[str, A
             validator_openrouter_provider = coordinator_config.get("validator_openrouter_provider")
             validator_openrouter_reasoning_effort = coordinator_config.get("validator_openrouter_reasoning_effort", "auto")
             validator_supercharge_enabled = bool(coordinator_config.get("validator_supercharge_enabled", False))
+            validator_supercharge_acceptance_depth = (
+                coordinator_config.get("validator_supercharge_acceptance_depth") or DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+            )
             validator_temperature = coordinator_config.get("validator_temperature")
+            validator_max_call_seconds = coordinator_config.get("validator_max_call_seconds")
 
     if not validator_model:
         raise HTTPException(
@@ -557,7 +582,9 @@ def _resolve_validator_config(request: Optional[CritiqueRequest]) -> Dict[str, A
         "validator_openrouter_provider": validator_openrouter_provider,
         "validator_openrouter_reasoning_effort": validator_openrouter_reasoning_effort,
         "validator_supercharge_enabled": validator_supercharge_enabled,
+        "validator_supercharge_acceptance_depth": validator_supercharge_acceptance_depth,
         "validator_temperature": validator_temperature,
+        "validator_max_call_seconds": validator_max_call_seconds,
     }
 
 
@@ -624,7 +651,9 @@ async def _generate_autonomous_paper_critique(
             context_window=config["validator_context_window"],
             max_output_tokens=config["validator_max_tokens"],
             supercharge_enabled=bool(config.get("validator_supercharge_enabled", False)),
+            supercharge_acceptance_depth=config.get("validator_supercharge_acceptance_depth") or DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
             temperature=config.get("validator_temperature"),
+            max_call_seconds=config.get("validator_max_call_seconds"),
         )
     )
 
@@ -1061,10 +1090,26 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
         from backend.shared.config import system_config
 
         async with workflow_start_guard.reserve():
+            if autonomous_auto_resume.auto_start_cancelled():
+                raise HTTPException(
+                    status_code=AUTO_START_CANCELLED_STATUS,
+                    detail="The automatic resume was cancelled.",
+                )
             conflict = _get_start_conflict()
             if conflict:
                 raise HTTPException(status_code=400, detail=conflict)
 
+            if request.autonomous_director_enabled:
+                if system_config.generic_mode:
+                    raise HTTPException(
+                        status_code=501,
+                        detail="The 24/7 Director is available in the desktop app only.",
+                    )
+                if request.direct_answer_enabled:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="The 24/7 Director cannot be combined with a direct answer.",
+                    )
             if (
                 not request.allow_mathematical_proofs
                 and not request.allow_research_papers
@@ -1190,22 +1235,40 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
                 proof_competition=request.proof_competition,
                 allow_research_papers=request.allow_research_papers,
                 validator_supercharge_enabled=request.validator_supercharge_enabled,
+                validator_supercharge_acceptance_depth=request.validator_supercharge_acceptance_depth,
                 validator_temperature=request.validator_temperature,
+                validator_max_call_seconds=request.validator_max_call_seconds,
                 writer_supercharge_enabled=request.writer_supercharge_enabled,
+                writer_supercharge_acceptance_depth=request.writer_supercharge_acceptance_depth,
                 writer_temperature=request.writer_temperature,
+                writer_max_call_seconds=request.writer_max_call_seconds,
                 high_param_supercharge_enabled=request.high_param_supercharge_enabled,
+                high_param_supercharge_acceptance_depth=request.high_param_supercharge_acceptance_depth,
                 high_param_temperature=request.high_param_temperature,
+                high_param_max_call_seconds=request.high_param_max_call_seconds,
                 critique_submitter_supercharge_enabled=request.high_param_supercharge_enabled,
+                critique_submitter_supercharge_acceptance_depth=request.high_param_supercharge_acceptance_depth,
                 critique_submitter_temperature=request.high_param_temperature,
+                critique_submitter_max_call_seconds=request.high_param_max_call_seconds,
                 assistant_supercharge_enabled=(
                     request.assistant_supercharge_enabled
                     if request.assistant_model
                     else request.validator_supercharge_enabled
                 ),
+                assistant_supercharge_acceptance_depth=(
+                    request.assistant_supercharge_acceptance_depth
+                    if request.assistant_model
+                    else request.validator_supercharge_acceptance_depth
+                ),
                 assistant_temperature=(
                     request.assistant_temperature
                     if request.assistant_model
                     else request.validator_temperature
+                ),
+                assistant_max_call_seconds=(
+                    request.assistant_max_call_seconds
+                    if request.assistant_model
+                    else request.validator_max_call_seconds
                 ),
             )
 
@@ -1234,12 +1297,25 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
             autonomous_coordinator.arm_runtime_limit(
                 request.max_runtime_seconds if autonomous_coordinator.is_active else None
             )
-            # Direct-answer starts (`moto think`) keep their own saved settings so
-            # they never change what a plain Autonomous Research start reuses.
-            remember_start_request(
-                "think" if request.direct_answer_enabled else "autonomous",
-                request.model_copy(update={"max_runtime_seconds": None}),
-            )
+            # Direct-answer starts (`moto think`) and Director starts keep their own
+            # saved settings so they never change what a plain start reuses.
+            if not autonomous_director.is_director_start():
+                remember_start_request(
+                    "director" if request.autonomous_director_enabled
+                    else "think" if request.direct_answer_enabled
+                    else "autonomous",
+                    request.model_copy(update={"max_runtime_seconds": None}),
+                )
+            if autonomous_coordinator.is_active:
+                if request.autonomous_director_enabled:
+                    # The Director continues its own runs; auto-resume stands aside.
+                    autonomous_auto_resume.note_cleared()
+                    autonomous_director.note_episode_started(request)
+                else:
+                    autonomous_director.note_plain_start()
+                    autonomous_auto_resume.note_started(
+                        "think" if request.direct_answer_enabled else "autonomous"
+                    )
             return {
                 "success": True,
                 "message": f"Autonomous research started with {num_submitters} brainstorm submitters",
@@ -1268,6 +1344,10 @@ async def stop_autonomous_research():
     # otherwise tear down coordinator state while Chroma is still being reset.
     async with workflow_start_guard.reserve():
         stopped_cleanly = False
+        # Record the user's Stop first: it cancels a due automatic resume (the
+        # run is idle then) and wins over any ending reported while it stops.
+        autonomous_auto_resume.note_user_stopped()
+        autonomous_director.note_user_stopped()
         try:
             state = autonomous_coordinator.get_state()
             if not state.is_running and not autonomous_coordinator.is_active:
@@ -1331,6 +1411,8 @@ async def finish_autonomous_with_direct_answer(reason: str) -> bool:
         if not autonomous_coordinator.start_direct_answer_in_background(reason):
             _release_autonomous_workflow_lease()
             return False
+        # The exploration's ending marked the run idle; the answer phase is live.
+        autonomous_auto_resume.note_started("think")
         return True
 
 
@@ -1403,6 +1485,8 @@ async def _clear_autonomous_research_impl(confirm: bool = False):
             )
         
         logger.info("Starting autonomous research data clear...")
+        autonomous_auto_resume.note_cleared()
+        autonomous_director.note_cleared()
         
         try:
             await autonomous_coordinator.clear_all_data()
@@ -1604,11 +1688,93 @@ async def get_autonomous_status(response: Response):
             "terminal_event": terminal_event,
             "runtime_limit": autonomous_coordinator.get_runtime_limit(),
             "direct_answer": await _direct_answer_status(),
+            "director": autonomous_director.status_payload(),
         }
 
     except Exception as e:
         logger.error(f"Failed to get autonomous status: {e}")
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+def _require_director_available() -> None:
+    if not autonomous_director.available:
+        raise HTTPException(status_code=501, detail="The 24/7 Director is available in the desktop app only.")
+
+
+@router.get("/director")
+async def get_director(response: Response):
+    """The 24/7 Director's state, decision history, and verified solution (if any)."""
+    response.headers["Cache-Control"] = "no-store"
+    _require_director_available()
+    return {
+        "director": autonomous_director.status_payload(),
+        "history": autonomous_director.history_payload(),
+        "solution": autonomous_director.solution_payload(),
+    }
+
+
+@router.get("/director/episodes")
+async def get_director_episodes(response: Response):
+    """Earlier Director episodes of the current goal and what each one's session produced.
+
+    Each episode runs in its own session; a new episode retires the previous session
+    without deleting it, so its brainstorms, papers, and proofs stay readable here.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    _require_director_available()
+    from backend.autonomous.memory import director_episode_archive
+
+    episodes = []
+    for item in autonomous_director.earlier_episode_sessions():
+        session_id = str(item.get("session_id") or "")
+        if director_episode_archive.session_dir(session_id) is None:
+            continue
+        episodes.append({
+            "episode": int(item.get("episode") or 0),
+            "session_id": session_id,
+            "sub_goal": item.get("sub_goal") or "",
+            "started_at": item.get("started_at"),
+            "retired_at": item.get("retired_at"),
+            **(await director_episode_archive.episode_listing(session_id)),
+        })
+    return {"episodes": episodes}
+
+
+@router.get("/director/episodes/{session_id}/brainstorm/{topic_id}")
+async def get_director_episode_brainstorm(session_id: str, topic_id: str):
+    """One brainstorm of an earlier Director episode's session."""
+    _require_director_available()
+    from backend.autonomous.memory import director_episode_archive
+
+    known = {str(item.get("session_id") or "") for item in autonomous_director.earlier_episode_sessions()}
+    if session_id not in known:
+        raise HTTPException(status_code=404, detail="Not an earlier Director episode's session")
+    detail = await director_episode_archive.brainstorm_detail(session_id, topic_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Brainstorm not found in that episode")
+    return detail
+
+
+@router.post("/director/options")
+async def set_director_options(request: DirectorOptionsRequest):
+    """Change the Director's no-progress threshold or resume-on-restart choice."""
+    _require_director_available()
+    return {
+        "director": autonomous_director.set_options(
+            no_progress_seconds=request.no_progress_seconds,
+            resume_on_restart=request.resume_on_restart,
+        )
+    }
+
+
+@router.post("/director/control")
+async def control_director(request: DirectorControlRequest):
+    """Ask for a review now, or stop after the current episode."""
+    _require_director_available()
+    try:
+        return {"director": autonomous_director.control(request.action)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.get("/brainstorms")
@@ -3344,12 +3510,15 @@ async def request_final_answer_critique(answer_id: str, request: CritiqueRequest
         validator_openrouter_provider = None
         validator_openrouter_reasoning_effort = "auto"
         validator_supercharge_enabled = False
+        validator_supercharge_acceptance_depth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
         validator_temperature = None
+        validator_max_call_seconds = None
         custom_prompt = None
         
         if request:
             custom_prompt = request.custom_prompt
             validator_supercharge_enabled = bool(request.validator_supercharge_enabled)
+            validator_supercharge_acceptance_depth = request.validator_supercharge_acceptance_depth
             # Check if request provides validator config
             if request.validator_model:
                 validator_model = request.validator_model
@@ -3359,6 +3528,7 @@ async def request_final_answer_critique(answer_id: str, request: CritiqueRequest
                 validator_openrouter_provider = request.validator_openrouter_provider
                 validator_openrouter_reasoning_effort = request.validator_openrouter_reasoning_effort
                 validator_temperature = request.validator_temperature
+                validator_max_call_seconds = request.validator_max_call_seconds
         
         # If no validator config from request, try coordinator
         if not validator_model:
@@ -3371,7 +3541,11 @@ async def request_final_answer_critique(answer_id: str, request: CritiqueRequest
                 validator_openrouter_provider = coordinator_config.get("validator_openrouter_provider")
                 validator_openrouter_reasoning_effort = coordinator_config.get("validator_openrouter_reasoning_effort", "auto")
                 validator_supercharge_enabled = bool(coordinator_config.get("validator_supercharge_enabled", False))
+                validator_supercharge_acceptance_depth = (
+                    coordinator_config.get("validator_supercharge_acceptance_depth") or DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+                )
                 validator_temperature = coordinator_config.get("validator_temperature")
+                validator_max_call_seconds = coordinator_config.get("validator_max_call_seconds")
         
         # If still no config, error
         if not validator_model:
@@ -3431,7 +3605,9 @@ async def request_final_answer_critique(answer_id: str, request: CritiqueRequest
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
                 supercharge_enabled=validator_supercharge_enabled,
-                temperature=validator_temperature
+                supercharge_acceptance_depth=validator_supercharge_acceptance_depth,
+                temperature=validator_temperature,
+                max_call_seconds=validator_max_call_seconds,
             )
         )
         

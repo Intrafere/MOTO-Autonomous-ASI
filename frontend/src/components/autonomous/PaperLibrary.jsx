@@ -284,7 +284,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
     setProofCheckTarget(paper);
   };
 
-  const startProofCheck = async (runMode) => {
+  const startProofCheck = async (runMode, runOptions = {}) => {
     const paper = proofCheckTarget;
     if (!paper) return;
     try {
@@ -294,6 +294,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
         sourceId: paper.paper_id,
         scope: 'autonomous',
         runMode,
+        ...runOptions,
       });
       setProofActionMessage(`Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for paper ${paper.paper_id}.`);
       setProofCheckTarget(null);
@@ -509,6 +510,8 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
       {proofCheckTarget && (
         <ProofCheckModeModal
           sourceTitle={proofCheckTarget.title || proofCheckTarget.paper_id}
+          sourceType="paper"
+          sourceId={proofCheckTarget.paper_id}
           busy={proofCheckStarting}
           error={proofActionMessage.startsWith('Failed') ? proofActionMessage : ''}
           onClose={() => setProofCheckTarget(null)}

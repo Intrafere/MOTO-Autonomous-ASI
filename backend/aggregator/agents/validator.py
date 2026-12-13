@@ -5,6 +5,7 @@ Always uses 512-char chunks for consistency.
 import asyncio
 from typing import Optional, Dict, Callable, List, Any
 import logging
+import re
 import httpx
 
 from backend.shared.config import rag_config
@@ -1166,7 +1167,32 @@ class ValidatorAgent:
     # =========================================================================
     # CLEANUP REVIEW METHODS
     # =========================================================================
-    
+
+    async def _cleanup_submissions_context(self) -> str:
+        """Formatted accepted submissions as the model may see them.
+
+        Uses the coordinator's owning-run projection (pruned linked inline
+        proofs and the proof appendix left out) while keeping each remaining
+        submission's canonical number, so a proposed removal targets the same
+        canonical entry the cleanup later removes.
+        """
+        coordinator = getattr(self, "coordinator", None)
+        if coordinator is not None:
+            return await coordinator.get_projected_shared_training_content(formatted=True)
+        return await shared_training_memory.get_all_content_formatted(strip_proofs=True)
+
+    @staticmethod
+    def _visible_submission_numbers(formatted_submissions: str) -> set[int]:
+        """Canonical submission numbers present in a formatted projection."""
+        return {
+            int(number)
+            for number in re.findall(
+                r"^SUBMISSION #(\d+) \| Accepted:",
+                formatted_submissions,
+                flags=re.MULTILINE,
+            )
+        }
+
     async def perform_cleanup_review(self) -> Optional[Dict]:
         """
         Perform a cleanup review of the accepted submissions database.
@@ -1186,8 +1212,8 @@ class ValidatorAgent:
             logger.info("CLEANUP DEBUG: ========== PHASE 1: CLEANUP REVIEW START ==========")
             logger.info("=" * 60)
             
-            # Get all submissions formatted
-            all_submissions = await shared_training_memory.get_all_content_formatted()
+            # Get all submissions formatted, as the model may see them
+            all_submissions = await self._cleanup_submissions_context()
             submission_count = await shared_training_memory.get_insights_count()
             
             logger.info(f"CLEANUP DEBUG: Database has {submission_count} submissions")
@@ -1364,6 +1390,13 @@ class ValidatorAgent:
                 logger.warning("Cleanup review: should_remove=true but no submission_number provided")
                 return None
 
+            if submission_number not in self._visible_submission_numbers(all_submissions):
+                logger.warning(
+                    f"Cleanup review: proposed submission #{submission_number} is not in the "
+                    "model-visible accepted memory for this run; keeping all submissions"
+                )
+                return None
+
             await enqueue_optional_update(
                 parsed,
                 self.solution_path_manager,
@@ -1428,8 +1461,8 @@ class ValidatorAgent:
             logger.debug(f"CLEANUP DEBUG: Submission content preview:\n{submission_content[:500]}...")
             logger.debug(f"CLEANUP DEBUG: Removal reasoning:\n{removal_reasoning}")
             
-            # Get all submissions for context
-            all_submissions = await shared_training_memory.get_all_content_formatted()
+            # Get all submissions for context, as the model may see them
+            all_submissions = await self._cleanup_submissions_context()
             logger.info(f"CLEANUP DEBUG: Full database context length: {len(all_submissions)} chars")
             
             # Use context allocator to handle large databases via RAG

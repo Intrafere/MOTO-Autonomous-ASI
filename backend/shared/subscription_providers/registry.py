@@ -3,8 +3,9 @@
 Each provider profile gets one ``SubscriptionApiKeyClient`` singleton and one
 ``ProviderAdapter`` registered with the shared provider-recovery registry, which
 the provider conformance suite exercises for every registered provider. A local
-server (vLLM) uses a client subclass and is routed like any other registered
-provider, but has its own setup routes instead of the API-key routes.
+server (vLLM) and the user-added OpenAI-compatible endpoints use client
+subclasses and are routed like any other registered provider, but have their
+own setup routes instead of the API-key routes.
 """
 from __future__ import annotations
 
@@ -27,7 +28,12 @@ from backend.shared.subscription_providers.errors import (
 from backend.shared.subscription_providers.kimi_code import KIMI_CODE_PROFILE
 from backend.shared.subscription_providers.metadata import (
     API_KEY_SUBSCRIPTION_PROVIDER_IDS,
+    CUSTOM_ENDPOINT_PROVIDER_IDS,
     LOCAL_SERVER_PROVIDER_IDS,
+)
+from backend.shared.subscription_providers.openai_compatible import (
+    OPENAI_COMPATIBLE_PROFILE,
+    OpenAICompatibleClient,
 )
 from backend.shared.subscription_providers.profile import ApiKeyProviderProfile
 from backend.shared.subscription_providers.sakana_fugu import SAKANA_FUGU_PROFILE
@@ -50,6 +56,10 @@ vllm_client = VllmClient(VLLM_PROFILE)
 if (vllm_client.provider_id,) != LOCAL_SERVER_PROVIDER_IDS:
     raise RuntimeError("Every local-server provider in metadata needs exactly one registered client.")
 _CLIENTS[vllm_client.provider_id] = vllm_client
+openai_compatible_client = OpenAICompatibleClient(OPENAI_COMPATIBLE_PROFILE)
+if (openai_compatible_client.provider_id,) != CUSTOM_ENDPOINT_PROVIDER_IDS:
+    raise RuntimeError("Every custom-endpoint provider in metadata needs exactly one registered client.")
+_CLIENTS[openai_compatible_client.provider_id] = openai_compatible_client
 
 
 class SubscriptionProviderAdapter:

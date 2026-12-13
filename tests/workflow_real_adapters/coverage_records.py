@@ -1018,15 +1018,15 @@ LINKED_EXISTING_TEST_COVERAGE = (
         invariants=("supercharge_creativity.routing_separation",),
         adapter="focused_production",
         result="passed",
-        test_file="tests/unit/test_supercharge_sibling_cancellation.py",
+        test_file="tests/unit/test_supercharge_sequential.py",
         evidence=(
-            "test_failed_lane_cancels_running_siblings",
+            "test_steps_run_in_order_until_depth_answers_are_accepted",
             "test_aggregator_prompt_adds_creativity_block_only_when_enabled",
             "test_aggregator_submitter_uses_every_fifth_valid_submission_slot",
         ),
         runner="pytest",
         test_selectors=(
-            "tests/unit/test_supercharge_sibling_cancellation.py::test_failed_lane_cancels_running_siblings",
+            "tests/unit/test_supercharge_sequential.py::test_steps_run_in_order_until_depth_answers_are_accepted",
             "tests/unit/test_creativity_emphasis_boost.py::CreativityEmphasisBoostTests::test_aggregator_prompt_adds_creativity_block_only_when_enabled",
             "tests/unit/test_creativity_emphasis_boost.py::CreativityEmphasisBoostTests::test_aggregator_submitter_uses_every_fifth_valid_submission_slot",
         ),
@@ -1038,8 +1038,9 @@ LINKED_EXISTING_TEST_COVERAGE = (
         ),
         faked_dependencies=("provider completions",),
         observed_transition=(
-            "a Supercharged role call runs four attempt lanes inside the router, while creativity "
-            "only adds a prompt block on every fifth slot of a submitter"
+            "a Supercharged role call runs successive answers inside the router, each accepted or "
+            "rejected by the workflow Validator until its Acceptance Depth is reached, while "
+            "creativity only adds a prompt block on every fifth slot of a submitter"
         ),
     ),
     InteractionCoverage(

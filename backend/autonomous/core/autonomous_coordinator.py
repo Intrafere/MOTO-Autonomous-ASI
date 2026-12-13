@@ -16,8 +16,10 @@ import aiofiles
 
 from backend.shared.config import rag_config, system_config
 from backend.shared.models import (
+    DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     AutonomousTerminalEvent,
     AutonomousResearchState,
+    BrainstormMetadata,
     ProofAttemptFeedback,
     ProofAttemptResult,
     ProofCandidate,
@@ -41,6 +43,8 @@ from backend.shared.context_overflow import (
     CONTEXT_OVERFLOW_RESOLUTION,
     CONTEXT_OVERFLOW_STOP_MESSAGE,
     CONTEXT_OVERFLOW_STOP_REASON,
+    context_overflow_model_payload,
+    context_overflow_token_payload,
 )
 from backend.shared.provider_pause import (
     is_provider_credit_pause_error,
@@ -52,7 +56,7 @@ from backend.shared.lean4_client import (
     LEAN_WORKSPACE_REPAIR_TITLE,
     LeanWorkspaceRepairRequiredError,
 )
-from backend.shared.provider_errors import ProviderRepairRequiredError
+from backend.shared.provider_errors import ProviderContextLengthError, ProviderRepairRequiredError
 from backend.shared.provider_route_identity import (
     is_model_provider,
     merge_route_identity,
@@ -147,6 +151,10 @@ logger = logging.getLogger(__name__)
 MAX_RUNTIME_STOP_REASON = "max_runtime_reached"
 DIRECT_ANSWER_COMPLETE_STOP_REASON = "direct_answer_complete"
 DIRECT_ANSWER_FAILED_STOP_REASON = "direct_answer_failed"
+# Unexpected errors that used to end a run without saying why. Both keep the
+# saved checkpoint, so Start (or opt-in auto-resume at boot) continues the run.
+INTERNAL_ERROR_STOP_REASON = "internal_error"
+PROOF_STAGE_ERROR_STOP_REASON = "proof_stage_error"
 # Why a direct answer was written; stored with the answer.
 DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE = "exploration_complete"
 DIRECT_ANSWER_REASON_TIME_LIMIT = "time_limit"
@@ -214,6 +222,13 @@ def _proof_recovery_config_fingerprint(config: Dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(config, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def _supercharge_depth_fingerprint(enabled: bool, depth: int) -> Dict[str, Any]:
+    """The Acceptance Depth fingerprint entry, empty when it changes nothing saved fingerprints knew."""
+    if enabled and depth != DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH:
+        return {"supercharge_acceptance_depth": depth}
+    return {}
 
 
 def _merge_route_fields(payload: Dict[str, Any], fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -327,6 +342,10 @@ class AutonomousCoordinator:
         self._stop_event = asyncio.Event()
         self._main_task: Optional[asyncio.Task] = None
         self.top_level_terminal_callback: Optional[Callable[[], Any]] = None
+        # Set by the 24/7 Director while it owns the run: awaited at each topic-cycle
+        # boundary; returns None to keep going, or {"reason", "message", "payload"}
+        # to end this episode's run with that terminal event.
+        self.director_boundary_callback: Optional[Callable[[], Any]] = None
         self._stop_broadcast_sent = False
         self._terminal_event: Optional[AutonomousTerminalEvent] = None
         self._run_id: str = ""
@@ -357,7 +376,9 @@ class AutonomousCoordinator:
         self._validator_openrouter_reasoning_effort: str = "auto"
         self._validator_lm_studio_fallback: Optional[str] = None
         self._validator_supercharge_enabled: bool = False
+        self._validator_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
         self._validator_temperature: Optional[float] = None
+        self._validator_max_call_seconds: Optional[int] = None
         
         # Compiler models (separate from aggregator submitters)
         self._writer_model: str = ""
@@ -371,13 +392,17 @@ class AutonomousCoordinator:
         self._writer_openrouter_reasoning_effort: str = "auto"
         self._writer_lm_studio_fallback: Optional[str] = None
         self._writer_supercharge_enabled: bool = False
+        self._writer_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
         self._writer_temperature: Optional[float] = None
+        self._writer_max_call_seconds: Optional[int] = None
         self._high_param_provider: str = "lm_studio"
         self._high_param_openrouter_provider: Optional[str] = None
         self._high_param_openrouter_reasoning_effort: str = "auto"
         self._high_param_lm_studio_fallback: Optional[str] = None
         self._high_param_supercharge_enabled: bool = False
+        self._high_param_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
         self._high_param_temperature: Optional[float] = None
+        self._high_param_max_call_seconds: Optional[int] = None
         self._critique_submitter_model: str = ""
         self._critique_submitter_context: int = 0
         self._critique_submitter_max_tokens: int = 0
@@ -386,7 +411,9 @@ class AutonomousCoordinator:
         self._critique_submitter_openrouter_reasoning_effort: str = "auto"
         self._critique_submitter_lm_studio_fallback: Optional[str] = None
         self._critique_submitter_supercharge_enabled: bool = False
+        self._critique_submitter_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
         self._critique_submitter_temperature: Optional[float] = None
+        self._critique_submitter_max_call_seconds: Optional[int] = None
         self._assistant_provider: str = "lm_studio"
         self._assistant_model: str = ""
         self._assistant_openrouter_provider: Optional[str] = None
@@ -395,7 +422,9 @@ class AutonomousCoordinator:
         self._assistant_context: int = 0
         self._assistant_max_tokens: int = 0
         self._assistant_supercharge_enabled: bool = False
+        self._assistant_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
         self._assistant_temperature: Optional[float] = None
+        self._assistant_max_call_seconds: Optional[int] = None
         
         # Agents (initialized during setup)
         self._topic_selector: Optional[TopicSelectorAgent] = None
@@ -568,6 +597,17 @@ class AutonomousCoordinator:
             payload=details,
         )
 
+    def _mark_context_overflow_error_stop(self, error: ProviderContextLengthError) -> None:
+        """Explain a mandatory-context overflow that ended the research loop."""
+        role_id = error.route.role_id
+        config = api_client_manager.get_role_config(role_id) if role_id else None
+        self._mark_context_overflow_stop({
+            "role_id": role_id or None,
+            **context_overflow_model_payload(config, route=error.route),
+            **context_overflow_token_payload(error, config=config),
+            "error_detail": redact_log_text(error, 1000),
+        })
+
     def _mark_lean_workspace_repair_stop(self, payload: Optional[Dict[str, Any]] = None) -> None:
         """Explain that Lean must be repaired; Start resumes the saved proof checkpoint."""
         details = dict(payload or {})
@@ -600,6 +640,74 @@ class AutonomousCoordinator:
             message=message,
             payload=payload,
         )
+
+    def _mark_internal_error_stop(self, error: BaseException) -> None:
+        """Name an unexpected error that ended the run, unless a cause is already set.
+
+        Only the exception type is shown; its text may name local paths. An error
+        raised while a requested stop or an ownership handoff tears the run down is
+        not an unexpected stop.
+        """
+        if (
+            self._terminal_event is not None
+            or self._stop_event.is_set()
+            or self._ownership_handoff_active
+        ):
+            return
+        self._mark_terminal_stop(
+            reason=INTERNAL_ERROR_STOP_REASON,
+            message=(
+                "Autonomous research stopped because of an unexpected error "
+                f"({type(error).__name__}). Progress is saved."
+            ),
+            payload={
+                "title": "Unexpected error",
+                "recoverable": True,
+                "fatal": False,
+                "error_detail": type(error).__name__,
+                "terminal_guidance": (
+                    "Start Autonomous Research again to continue from the last saved "
+                    "checkpoint. If the same error keeps returning, check the backend log."
+                ),
+            },
+        )
+
+    def _mark_proof_stage_error_stop(self, detail: str) -> None:
+        """Name a proof-stage error that stopped the run, unless a cause is already set."""
+        if self._terminal_event is not None:
+            return
+        self._mark_terminal_stop(
+            reason=PROOF_STAGE_ERROR_STOP_REASON,
+            message=(
+                f"Autonomous research stopped because {detail}. "
+                "The proof checkpoint is saved."
+            ),
+            payload={
+                "title": "Proof check error",
+                "recoverable": True,
+                "fatal": False,
+                "terminal_guidance": (
+                    "Start Autonomous Research again to resume the proof check from its "
+                    "checkpoint. If the same error keeps returning, check the backend log."
+                ),
+            },
+        )
+
+    def _notify_top_level_terminal(self) -> None:
+        """Tell the route layer the run ended (releases the lease, informs auto-resume)."""
+        if self.top_level_terminal_callback is None:
+            return
+        try:
+            self.top_level_terminal_callback()
+        except Exception:
+            logger.exception("Autonomous top-level terminal callback failed")
+
+    def _stop_for_proof_stage_error(self, detail: str) -> None:
+        """Stop the run for a preserved proof-stage error that no stop request caused."""
+        if self._stop_event.is_set():
+            return
+        self._mark_proof_stage_error_stop(detail)
+        self._stop_event.set()
 
     def _mark_provider_repair_stop(
         self,
@@ -865,7 +973,9 @@ class AutonomousCoordinator:
             context_window=self._high_param_context,
             max_output_tokens=self._high_param_max_tokens,
             supercharge_enabled=self._high_param_supercharge_enabled,
+            supercharge_acceptance_depth=self._high_param_supercharge_acceptance_depth,
             temperature=self._high_param_temperature,
+            max_call_seconds=self._high_param_max_call_seconds,
         )
         validator_config = ProofRoleConfigSnapshot(
             provider=self._validator_provider,
@@ -876,7 +986,9 @@ class AutonomousCoordinator:
             context_window=self._validator_context,
             max_output_tokens=self._validator_max_tokens,
             supercharge_enabled=self._validator_supercharge_enabled,
+            supercharge_acceptance_depth=self._validator_supercharge_acceptance_depth,
             temperature=self._validator_temperature,
+            max_call_seconds=self._validator_max_call_seconds,
         )
         assistant_config = ProofRoleConfigSnapshot(
             provider=self._assistant_provider,
@@ -887,7 +999,9 @@ class AutonomousCoordinator:
             context_window=self._assistant_context,
             max_output_tokens=self._assistant_max_tokens,
             supercharge_enabled=self._assistant_supercharge_enabled,
+            supercharge_acceptance_depth=self._assistant_supercharge_acceptance_depth,
             temperature=self._assistant_temperature,
+            max_call_seconds=self._assistant_max_call_seconds,
         )
         return ProofRuntimeConfigSnapshot(
             brainstorm=rigor_config,
@@ -1236,6 +1350,10 @@ class AutonomousCoordinator:
                 "context": submitter_context,
                 "max_output": submitter_max_tokens,
                 "supercharge_enabled": self._high_param_supercharge_enabled,
+                # Left out unless it changes what a Supercharged call does, so earlier fingerprints still match.
+                **_supercharge_depth_fingerprint(
+                    self._high_param_supercharge_enabled, self._high_param_supercharge_acceptance_depth
+                ),
                 # Left out when blank so fingerprints saved before roles had a temperature still match.
                 **({"temperature": self._high_param_temperature} if self._high_param_temperature is not None else {}),
                 "recovery_policy_version": "proof-truncation-v1",
@@ -1251,6 +1369,10 @@ class AutonomousCoordinator:
                 "context": self._validator_context,
                 "max_output": self._validator_max_tokens,
                 "supercharge_enabled": self._validator_supercharge_enabled,
+                # Left out unless it changes what a Supercharged call does, so earlier fingerprints still match.
+                **_supercharge_depth_fingerprint(
+                    self._validator_supercharge_enabled, self._validator_supercharge_acceptance_depth
+                ),
                 # Left out when blank so fingerprints saved before roles had a temperature still match.
                 **({"temperature": self._validator_temperature} if self._validator_temperature is not None else {}),
             }
@@ -1742,6 +1864,16 @@ class AutonomousCoordinator:
                     )
             return "stopped", None
 
+        async def reserve_source(
+            reserved_source_type: str,
+            reserved_source_id: str,
+        ) -> str:
+            # A user-started proof check may run on this source too; both go ahead.
+            return await ProofVerificationStage.reserve_source(
+                reserved_source_type,
+                reserved_source_id,
+            )
+
         async def release_source(
             reserved_source_type: str,
             reserved_source_id: str,
@@ -1760,7 +1892,7 @@ class AutonomousCoordinator:
             base_trigger=trigger,
             execute_round=run_single_proof_round,
             should_stop=self._stop_event.is_set,
-            reserve_source=ProofVerificationStage.reserve_source,
+            reserve_source=reserve_source,
             release_source=release_source,
             initial_round_memory=self._restored_proof_round_memory(
                 await research_metadata.get_proof_checkpoint(source_type, source_id),
@@ -1780,6 +1912,10 @@ class AutonomousCoordinator:
             self._manual_paper_writing_triggered = False
             self._manual_paper_writing_task = None
             if not prepared:
+                if self._running:
+                    self._stop_for_proof_stage_error(
+                        "the forced paper-writing handoff could not be prepared"
+                    )
                 return "error_preserved"
             if not self._running or self._stop_event.is_set():
                 return "stopped"
@@ -1808,8 +1944,10 @@ class AutonomousCoordinator:
         )
 
         if proof_status != "complete":
-            if proof_status == "error_preserved" and not self._stop_event.is_set():
-                self._stop_event.set()
+            if proof_status == "error_preserved":
+                self._stop_for_proof_stage_error(
+                    "the proof check of the completed brainstorm ran into an error"
+                )
             return proof_status
 
         if self._stop_event.is_set():
@@ -1822,13 +1960,28 @@ class AutonomousCoordinator:
         )
         return "complete"
 
+    @staticmethod
+    def _brainstorm_accepted_event_total(metadata: BrainstormMetadata) -> int:
+        """Monotonic accepted-event count for a brainstorm topic.
+
+        ``submission_count`` is the post-cleanup database size; legacy metadata
+        may lack a maintained ``total_acceptances``, so never report less than
+        what the database still retains.
+        """
+        return max(
+            0,
+            int(getattr(metadata, "total_acceptances", 0) or 0),
+            int(metadata.submission_count or 0),
+        )
+
     async def _recover_brainstorm_acceptance_count(self, topic_id: Optional[str]) -> int:
         """Recover a non-zero brainstorm acceptance count from durable files.
 
         Older workflow states can be stale around the proof handoff.  Use the
-        current workflow count when present, but fall back to brainstorm metadata
-        and finally to the database file so resume/status never shows a completed
-        brainstorm as starting from zero.
+        current workflow count when present, but fall back to the monotonic
+        accepted-event total in brainstorm metadata and finally to the database
+        file so resume/status never shows a completed brainstorm as starting
+        from zero.
         """
         if not topic_id:
             return self._acceptance_count
@@ -1836,8 +1989,9 @@ class AutonomousCoordinator:
         recovered_count = max(0, int(self._acceptance_count or 0))
         metadata = await brainstorm_memory.get_metadata(topic_id)
         if metadata is not None:
-            recovered_count = max(recovered_count, int(metadata.submission_count or 0))
+            recovered_count = max(recovered_count, self._brainstorm_accepted_event_total(metadata))
 
+        file_count = 0
         try:
             content = await self._get_brainstorm_model_context(topic_id)
             file_count = len(
@@ -1856,11 +2010,18 @@ class AutonomousCoordinator:
             )
             self._acceptance_count = recovered_count
 
-        if metadata is not None and recovered_count > int(metadata.submission_count or 0):
-            try:
-                await brainstorm_memory.update_metadata(topic_id, submission_count=recovered_count)
-            except Exception as exc:
-                logger.debug("Failed to update recovered brainstorm count for %s: %s", topic_id, exc)
+        if metadata is not None:
+            updates: Dict[str, int] = {}
+            if recovered_count > int(getattr(metadata, "total_acceptances", 0) or 0):
+                updates["total_acceptances"] = recovered_count
+            # submission_count is the retained database size, never an event total.
+            if file_count > int(metadata.submission_count or 0):
+                updates["submission_count"] = file_count
+            if updates:
+                try:
+                    await brainstorm_memory.update_metadata(topic_id, **updates)
+                except Exception as exc:
+                    logger.debug("Failed to update recovered brainstorm count for %s: %s", topic_id, exc)
 
         return self._acceptance_count
 
@@ -1888,6 +2049,7 @@ class AutonomousCoordinator:
                 await brainstorm_memory.update_metadata(
                     self._current_topic_id,
                     submission_count=shared_training_size or self._acceptance_count,
+                    total_acceptances=self._acceptance_count,
                 )
             except Exception as exc:
                 logger.debug("Failed to update hard-limit brainstorm metadata: %s", exc)
@@ -1957,15 +2119,25 @@ class AutonomousCoordinator:
         allow_research_papers: bool = True,
         proof_competition: Optional[ProofCompetitionConfig] = None,
         validator_supercharge_enabled: bool = False,
+        validator_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         validator_temperature: Optional[float] = None,
+        validator_max_call_seconds: Optional[int] = None,
         writer_supercharge_enabled: bool = False,
+        writer_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         writer_temperature: Optional[float] = None,
+        writer_max_call_seconds: Optional[int] = None,
         high_param_supercharge_enabled: bool = False,
+        high_param_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         high_param_temperature: Optional[float] = None,
+        high_param_max_call_seconds: Optional[int] = None,
         critique_submitter_supercharge_enabled: bool = False,
+        critique_submitter_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         critique_submitter_temperature: Optional[float] = None,
+        critique_submitter_max_call_seconds: Optional[int] = None,
         assistant_supercharge_enabled: bool = False,
+        assistant_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         assistant_temperature: Optional[float] = None,
+        assistant_max_call_seconds: Optional[int] = None,
     ) -> None:
         """Initialize the coordinator with configuration."""
         # Use first submitter config for autonomous agents (topic selector, etc.)
@@ -2056,8 +2228,14 @@ class AutonomousCoordinator:
         self._assistant_supercharge_enabled = (
             assistant_supercharge_enabled if assistant_model else validator_supercharge_enabled
         )
+        self._assistant_supercharge_acceptance_depth = (
+            assistant_supercharge_acceptance_depth if assistant_model else validator_supercharge_acceptance_depth
+        )
         self._assistant_temperature = (
             assistant_temperature if assistant_model else validator_temperature
+        )
+        self._assistant_max_call_seconds = (
+            assistant_max_call_seconds if assistant_model else validator_max_call_seconds
         )
         self._allow_mathematical_proofs = bool(allow_mathematical_proofs)
         self._proof_competition = (
@@ -2074,13 +2252,21 @@ class AutonomousCoordinator:
         self._tier3_enabled = bool(tier3_enabled and self._allow_research_papers)
         self._creativity_emphasis_boost_enabled = creativity_emphasis_boost_enabled
         self._validator_supercharge_enabled = validator_supercharge_enabled
+        self._validator_supercharge_acceptance_depth = validator_supercharge_acceptance_depth
         self._validator_temperature = validator_temperature
+        self._validator_max_call_seconds = validator_max_call_seconds
         self._writer_supercharge_enabled = writer_supercharge_enabled
+        self._writer_supercharge_acceptance_depth = writer_supercharge_acceptance_depth
         self._writer_temperature = writer_temperature
+        self._writer_max_call_seconds = writer_max_call_seconds
         self._high_param_supercharge_enabled = high_param_supercharge_enabled
+        self._high_param_supercharge_acceptance_depth = high_param_supercharge_acceptance_depth
         self._high_param_temperature = high_param_temperature
+        self._high_param_max_call_seconds = high_param_max_call_seconds
         self._critique_submitter_supercharge_enabled = self._high_param_supercharge_enabled
+        self._critique_submitter_supercharge_acceptance_depth = self._high_param_supercharge_acceptance_depth
         self._critique_submitter_temperature = self._high_param_temperature
+        self._critique_submitter_max_call_seconds = self._high_param_max_call_seconds
         
         logger.info(f"Autonomous coordinator initializing with {len(submitter_configs)} submitters")
         for config in submitter_configs:
@@ -2263,7 +2449,11 @@ class AutonomousCoordinator:
         # Configure first submitter (used by topic selector, completion reviewer, reference selector, title selector)
         first_config = submitter_configs[0] if submitter_configs else SubmitterConfig(submitter_id=1, model_id=first_submitter_model)
         first_supercharge_enabled = first_config.supercharge_enabled if hasattr(first_config, 'supercharge_enabled') else False
+        first_supercharge_acceptance_depth = getattr(
+            first_config, "supercharge_acceptance_depth", DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+        )
         first_temperature = getattr(first_config, 'temperature', None)
+        first_max_call_seconds = getattr(first_config, 'max_call_seconds', None)
         first_reasoning_effort = getattr(first_config, "openrouter_reasoning_effort", "auto")
         api_client_manager.configure_role(
             "autonomous_topic_selector",
@@ -2277,7 +2467,9 @@ class AutonomousCoordinator:
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
                 supercharge_enabled=first_supercharge_enabled,
-                temperature=first_temperature
+                supercharge_acceptance_depth=first_supercharge_acceptance_depth,
+                temperature=first_temperature,
+                max_call_seconds=first_max_call_seconds,
             )
         )
         
@@ -2293,7 +2485,9 @@ class AutonomousCoordinator:
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
                 supercharge_enabled=first_supercharge_enabled,
-                temperature=first_temperature
+                supercharge_acceptance_depth=first_supercharge_acceptance_depth,
+                temperature=first_temperature,
+                max_call_seconds=first_max_call_seconds,
             )
         )
         
@@ -2309,7 +2503,9 @@ class AutonomousCoordinator:
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
                 supercharge_enabled=first_supercharge_enabled,
-                temperature=first_temperature
+                supercharge_acceptance_depth=first_supercharge_acceptance_depth,
+                temperature=first_temperature,
+                max_call_seconds=first_max_call_seconds,
             )
         )
         
@@ -2325,7 +2521,9 @@ class AutonomousCoordinator:
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
                 supercharge_enabled=first_supercharge_enabled,
-                temperature=first_temperature
+                supercharge_acceptance_depth=first_supercharge_acceptance_depth,
+                temperature=first_temperature,
+                max_call_seconds=first_max_call_seconds,
             )
         )
         api_client_manager.configure_role(
@@ -2340,7 +2538,9 @@ class AutonomousCoordinator:
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
                 supercharge_enabled=validator_supercharge_enabled,
-                temperature=validator_temperature
+                supercharge_acceptance_depth=validator_supercharge_acceptance_depth,
+                temperature=validator_temperature,
+                max_call_seconds=validator_max_call_seconds,
             )
         )
         
@@ -2357,7 +2557,9 @@ class AutonomousCoordinator:
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
                 supercharge_enabled=validator_supercharge_enabled,
-                temperature=validator_temperature
+                supercharge_acceptance_depth=validator_supercharge_acceptance_depth,
+                temperature=validator_temperature,
+                max_call_seconds=validator_max_call_seconds,
             )
         )
         
@@ -2373,7 +2575,9 @@ class AutonomousCoordinator:
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
                 supercharge_enabled=validator_supercharge_enabled,
-                temperature=validator_temperature
+                supercharge_acceptance_depth=validator_supercharge_acceptance_depth,
+                temperature=validator_temperature,
+                max_call_seconds=validator_max_call_seconds,
             )
         )
 
@@ -2387,7 +2591,9 @@ class AutonomousCoordinator:
             context_window=self._assistant_context,
             max_output_tokens=self._assistant_max_tokens,
             supercharge_enabled=self._assistant_supercharge_enabled,
+            supercharge_acceptance_depth=self._assistant_supercharge_acceptance_depth,
             temperature=self._assistant_temperature,
+            max_call_seconds=self._assistant_max_call_seconds,
         )
         api_client_manager.configure_role("autonomous_assistant", autonomous_assistant_config)
         # Autonomous topic/title/Tier 1 brainstorm phases use child Aggregator
@@ -2408,7 +2614,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2424,7 +2632,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2440,7 +2650,9 @@ class AutonomousCoordinator:
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
                 supercharge_enabled=first_supercharge_enabled,
-                temperature=first_temperature
+                supercharge_acceptance_depth=first_supercharge_acceptance_depth,
+                temperature=first_temperature,
+                max_call_seconds=first_max_call_seconds,
             )
         )
 
@@ -2456,7 +2668,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2472,7 +2686,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2488,7 +2704,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2504,7 +2722,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2518,7 +2738,9 @@ class AutonomousCoordinator:
             context_window=validator_context_window,
             max_output_tokens=validator_max_tokens,
             supercharge_enabled=validator_supercharge_enabled,
+            supercharge_acceptance_depth=validator_supercharge_acceptance_depth,
             temperature=validator_temperature,
+            max_call_seconds=validator_max_call_seconds,
         )
         # ProofVerificationStage scopes automatic validator calls by source type.
         # Configure every ID it can emit so a scoped call cannot silently fall
@@ -2546,7 +2768,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2562,7 +2786,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2578,7 +2804,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2594,7 +2822,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2610,7 +2840,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2626,7 +2858,9 @@ class AutonomousCoordinator:
                 context_window=self._high_param_context,
                 max_output_tokens=self._high_param_max_tokens,
                 supercharge_enabled=high_param_supercharge_enabled,
-                temperature=high_param_temperature
+                supercharge_acceptance_depth=high_param_supercharge_acceptance_depth,
+                temperature=high_param_temperature,
+                max_call_seconds=high_param_max_call_seconds,
             )
         )
 
@@ -2646,7 +2880,9 @@ class AutonomousCoordinator:
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
                 supercharge_enabled=first_supercharge_enabled,
-                temperature=first_temperature
+                supercharge_acceptance_depth=first_supercharge_acceptance_depth,
+                temperature=first_temperature,
+                max_call_seconds=first_max_call_seconds,
             )
         )
         tier3_validator_config = ModelConfig(
@@ -2659,7 +2895,9 @@ class AutonomousCoordinator:
             context_window=validator_context_window,
             max_output_tokens=validator_max_tokens,
             supercharge_enabled=validator_supercharge_enabled,
+            supercharge_acceptance_depth=validator_supercharge_acceptance_depth,
             temperature=validator_temperature,
+            max_call_seconds=validator_max_call_seconds,
         )
         api_client_manager.configure_role(
             "autonomous_certainty_assessor_validator",
@@ -2678,7 +2916,9 @@ class AutonomousCoordinator:
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
                 supercharge_enabled=first_supercharge_enabled,
-                temperature=first_temperature
+                supercharge_acceptance_depth=first_supercharge_acceptance_depth,
+                temperature=first_temperature,
+                max_call_seconds=first_max_call_seconds,
             )
         )
         api_client_manager.configure_role(
@@ -2698,7 +2938,9 @@ class AutonomousCoordinator:
                 context_window=first_submitter_context,
                 max_output_tokens=first_submitter_max_tokens,
                 supercharge_enabled=first_supercharge_enabled,
-                temperature=first_temperature
+                supercharge_acceptance_depth=first_supercharge_acceptance_depth,
+                temperature=first_temperature,
+                max_call_seconds=first_max_call_seconds,
             )
         )
         api_client_manager.configure_role(
@@ -3604,6 +3846,65 @@ class AutonomousCoordinator:
     # Direct answer (one model call that answers the user's question)
     # ------------------------------------------------------------------
 
+    def director_role_configs(self) -> Optional[Dict[str, Any]]:
+        """Main Submitter 1, Validator and Rigor & Proofs settings, for the 24/7 Director."""
+        primary = next(
+            (config for config in self._submitter_configs if config.submitter_id == 1), None
+        )
+        if primary is None or not self._validator_model:
+            return None
+
+        def model_config(provider, model_id, openrouter_provider, effort, fallback,
+                         context, max_tokens, supercharge, supercharge_depth, temperature,
+                         max_call_seconds):
+            return ModelConfig(
+                provider=provider,
+                model_id=model_id,
+                openrouter_model_id=model_id if provider == "openrouter" else None,
+                openrouter_provider=openrouter_provider,
+                openrouter_reasoning_effort=effort,
+                lm_studio_fallback_id=fallback,
+                context_window=context,
+                max_output_tokens=max_tokens,
+                supercharge_enabled=supercharge,
+                supercharge_acceptance_depth=supercharge_depth,
+                temperature=temperature,
+                max_call_seconds=max_call_seconds,
+            )
+
+        return {
+            "director": model_config(
+                primary.provider, primary.model_id, primary.openrouter_provider,
+                primary.openrouter_reasoning_effort, primary.lm_studio_fallback_id,
+                primary.context_window, primary.max_output_tokens, primary.supercharge_enabled,
+                primary.supercharge_acceptance_depth, primary.temperature, primary.max_call_seconds,
+            ),
+            "verifier": model_config(
+                self._validator_provider, self._validator_model,
+                self._validator_openrouter_provider, self._validator_openrouter_reasoning_effort,
+                self._validator_lm_studio_fallback, self._validator_context,
+                self._validator_max_tokens, self._validator_supercharge_enabled,
+                self._validator_supercharge_acceptance_depth, self._validator_temperature, self._validator_max_call_seconds,
+            ),
+            "adversary": model_config(
+                self._high_param_provider, self._high_param_model,
+                self._high_param_openrouter_provider, self._high_param_openrouter_reasoning_effort,
+                self._high_param_lm_studio_fallback, self._high_param_context,
+                self._high_param_max_tokens, self._high_param_supercharge_enabled,
+                self._high_param_supercharge_acceptance_depth, self._high_param_temperature, self._high_param_max_call_seconds,
+            ),
+        }
+
+    def director_run_context(self) -> Dict[str, Any]:
+        """What the Director needs to know about the run it is directing."""
+        return {
+            "run_id": self._run_id or getattr(session_manager, "session_id", "") or "",
+            "allow_mathematical_proofs": bool(self._allow_mathematical_proofs),
+            "allow_research_papers": bool(self._allow_research_papers),
+            "current_topic_id": self._current_topic_id,
+            "current_tier": getattr(self._state, "current_tier", None),
+        }
+
     def set_direct_answer_enabled(self, enabled: bool) -> None:
         """Choose whether this Start ends with a direct answer to the user's question."""
         self._direct_answer_enabled = bool(enabled)
@@ -3677,7 +3978,11 @@ class AutonomousCoordinator:
                 basis["topics_left_out"].append(topic.topic_id)
                 continue
             content, used_retrieval = await autonomous_rag_manager.get_brainstorm_context(
-                topic.topic_id, room, query=question
+                topic.topic_id,
+                room,
+                query=question,
+                include_sources=[f"brainstorm_{topic.topic_id}"],
+                requesting_run_id=self._run_id or getattr(session_manager, "session_id", "") or "",
             )
             if not content.strip() or not await add_block(header + content):
                 basis["topics_left_out"].append(topic.topic_id)
@@ -3716,7 +4021,9 @@ class AutonomousCoordinator:
                 context_window=primary.context_window,
                 max_output_tokens=primary.max_output_tokens,
                 supercharge_enabled=primary.supercharge_enabled,
+                supercharge_acceptance_depth=primary.supercharge_acceptance_depth,
                 temperature=primary.temperature,
+                max_call_seconds=primary.max_call_seconds,
             ),
         )
         question = self._base_user_research_prompt or self._user_research_prompt
@@ -4058,7 +4365,9 @@ class AutonomousCoordinator:
                 context_window=primary.context_window,
                 max_output_tokens=primary.max_output_tokens,
                 supercharge_enabled=primary.supercharge_enabled,
+                supercharge_acceptance_depth=primary.supercharge_acceptance_depth,
                 temperature=primary.temperature,
+                max_call_seconds=primary.max_call_seconds,
             ),
         )
 
@@ -4182,6 +4491,11 @@ class AutonomousCoordinator:
             self._mark_provider_repair_stop(e)
             await self._save_workflow_state()
             raise
+        except ProviderContextLengthError as e:
+            logger.error("AutonomousCoordinator stopped for context overflow: %s", e)
+            self._mark_context_overflow_error_stop(e)
+            await self._save_workflow_state()
+            raise
         except LeanWorkspaceRepairRequiredError as e:
             logger.error("AutonomousCoordinator stopped because Lean 4 needs repair: %s", e)
             self._mark_lean_workspace_repair_stop(e.to_payload())
@@ -4189,6 +4503,7 @@ class AutonomousCoordinator:
             raise
         except Exception as e:
             logger.error(f"AutonomousCoordinator error: {e}")
+            self._mark_internal_error_stop(e)
             await self._save_workflow_state()
             raise
         finally:
@@ -4563,6 +4878,21 @@ class AutonomousCoordinator:
                 await self._finish_exploration_with_direct_answer()
                 break
 
+            if self.director_boundary_callback is not None and (
+                not resume_state or resume_state.get("paper_phase") == "topic_exploration"
+            ):
+                director_action = await self.director_boundary_callback()
+                if self._stop_event.is_set():
+                    break
+                if director_action:
+                    # The Director ends this episode (new focus, new session, or solved).
+                    self._mark_terminal_stop(
+                        reason=str(director_action["reason"]),
+                        message=str(director_action["message"]),
+                        payload=director_action.get("payload"),
+                    )
+                    break
+
             # Check if resuming from interrupted state (CHECK THIS FIRST)
             if resume_state:
                 resume_tier = resume_state.get("current_tier")
@@ -4783,8 +5113,10 @@ class AutonomousCoordinator:
                                 source_brainstorm_ids=paper_metadata.source_brainstorm_ids,
                             )
                             if proof_status != "complete":
-                                if proof_status == "error_preserved" and not self._stop_event.is_set():
-                                    self._stop_event.set()
+                                if proof_status == "error_preserved":
+                                    self._stop_for_proof_stage_error(
+                                        "the proof check of the completed paper ran into an error"
+                                    )
                                 break
                             if self._stop_event.is_set():
                                 break
@@ -5377,7 +5709,10 @@ class AutonomousCoordinator:
         generating brainstorms and papers until the next Tier 3 trigger.
         """
         logger.info("Resuming research loop after Tier 3 no_answer_known")
-        
+        # This loop reports its own ending, as a new Start would.
+        self._terminal_event = None
+        self._stop_broadcast_sent = False
+
         # Broadcast resume event
         await self._broadcast("auto_research_resumed", {
             "tier": "tier1_aggregation",
@@ -5393,12 +5728,17 @@ class AutonomousCoordinator:
             logger.error("Resumed Autonomous research stopped for provider repair: %s", e)
             self._mark_provider_repair_stop(e)
             await self._save_workflow_state()
+        except ProviderContextLengthError as e:
+            logger.error("Resumed Autonomous research stopped for context overflow: %s", e)
+            self._mark_context_overflow_error_stop(e)
+            await self._save_workflow_state()
         except LeanWorkspaceRepairRequiredError as e:
             logger.error("Resumed Autonomous research stopped because Lean 4 needs repair: %s", e)
             self._mark_lean_workspace_repair_stop(e.to_payload())
             await self._save_workflow_state()
         except Exception as e:
             logger.error(f"Error in resumed research loop: {e}")
+            self._mark_internal_error_stop(e)
             await self._save_workflow_state()
         finally:
             if self._proof_pruning_coordinator is not None:
@@ -5413,16 +5753,15 @@ class AutonomousCoordinator:
             self._running = False
             self._state.is_running = False
             token_tracker.stop_timer()
-            from backend.api.routes.autonomous import _release_autonomous_workflow_lease
-            if not self._running and not self._ownership_handoff_active:
-                _release_autonomous_workflow_lease()
-            
+
             shared_training_memory.insights.clear()
             shared_training_memory.submission_count = 0
             shared_training_memory.last_ragged_submission_count = 0
             logger.info("Cleared shared_training_memory in-memory data (will reload from file when needed)")
             
             await self._broadcast_stopped_once()
+            if not self._running and not self._ownership_handoff_active:
+                self._notify_top_level_terminal()
             logger.info("Resumed research loop completed")
     
     def get_state(self) -> AutonomousResearchState:
@@ -5448,7 +5787,9 @@ class AutonomousCoordinator:
             "validator_openrouter_provider": self._validator_openrouter_provider,
             "validator_openrouter_reasoning_effort": self._validator_openrouter_reasoning_effort,
             "validator_supercharge_enabled": self._validator_supercharge_enabled,
+            "validator_supercharge_acceptance_depth": self._validator_supercharge_acceptance_depth,
             "validator_temperature": self._validator_temperature,
+            "validator_max_call_seconds": self._validator_max_call_seconds,
         }
 
     def get_proof_runtime_config(self) -> Optional[Dict[str, Any]]:
@@ -5529,7 +5870,9 @@ class AutonomousCoordinator:
                 validator_openrouter_reasoning_effort=self._validator_openrouter_reasoning_effort,
                 validator_lm_studio_fallback=self._validator_lm_studio_fallback,
                 validator_supercharge_enabled=self._validator_supercharge_enabled,
+                validator_supercharge_acceptance_depth=self._validator_supercharge_acceptance_depth,
                 validator_temperature=self._validator_temperature,
+                validator_max_call_seconds=self._validator_max_call_seconds,
                 creativity_emphasis_boost_enabled=self._creativity_emphasis_boost_enabled,
                 enable_cleanup_review=False,
                 proof_database_store=proof_database,
@@ -5889,7 +6232,11 @@ class AutonomousCoordinator:
                     return None
                 
                 self._current_topic_id = topic_id
-                self._reset_brainstorm_counters(acceptance_count=metadata.submission_count)
+                # The 30-cap and review cadence count accepted events, not the
+                # post-cleanup database size.
+                self._reset_brainstorm_counters(
+                    acceptance_count=self._brainstorm_accepted_event_total(metadata)
+                )
                 
                 logger.info(f"Continuing brainstorm: {topic_id}")
                 return topic_id
@@ -5918,8 +6265,7 @@ class AutonomousCoordinator:
             build_continuation_validation_prompt
         )
         from backend.shared.prompt_feedback_budget import fit_prompt_with_feedback
-        from backend.shared.provider_errors import ProviderContextLengthError
-        
+
         api_client_manager.set_autonomous_phase("brainstorm_continuation")
         
         await self._broadcast("brainstorm_continuation_started", {
@@ -6533,7 +6879,9 @@ class AutonomousCoordinator:
                 validator_openrouter_reasoning_effort=self._validator_openrouter_reasoning_effort,
                 validator_lm_studio_fallback=self._validator_lm_studio_fallback,
                 validator_supercharge_enabled=self._validator_supercharge_enabled,
+                validator_supercharge_acceptance_depth=self._validator_supercharge_acceptance_depth,
                 validator_temperature=self._validator_temperature,
+                validator_max_call_seconds=self._validator_max_call_seconds,
                 creativity_emphasis_boost_enabled=self._creativity_emphasis_boost_enabled,
                 max_total_acceptances=_BRAINSTORM_ACCEPTANCE_HARD_LIMIT,
                 acceptance_count_offset=max(0, self._acceptance_count),
@@ -6739,12 +7087,14 @@ class AutonomousCoordinator:
                     # Increment total submissions accepted stat for acceptance rate calculation
                     await research_metadata.increment_stat("total_submissions_accepted", new_acceptances)
                     
-                    # Update brainstorm metadata with live count (accounts for prune)
+                    # Update brainstorm metadata with the live retained size (accounts
+                    # for prune) and the monotonic accepted-event total.
                     await brainstorm_memory.update_metadata(
                         self._current_topic_id,
-                        submission_count=status.shared_training_size
+                        submission_count=status.shared_training_size,
+                        total_acceptances=self._acceptance_count,
                     )
-                    
+
                     # NOTE: Don't broadcast here - the aggregator already broadcasts 
                     # individual 'submission_accepted' events with submitter_id per submission
                     
@@ -7150,8 +7500,7 @@ class AutonomousCoordinator:
                     self._running = False
                     self._stop_event.set()
                     self._ownership_handoff_active = False
-                    from backend.api.routes.autonomous import _release_autonomous_workflow_lease
-                    _release_autonomous_workflow_lease()
+                    self._notify_top_level_terminal()
                     logger.info("Force Tier 3: Flags reset to stopped state after successful completion")
                     
                     try:
@@ -7190,8 +7539,7 @@ class AutonomousCoordinator:
         except Exception as e:
             self._ownership_handoff_active = False
             if not self.is_active:
-                from backend.api.routes.autonomous import _release_autonomous_workflow_lease
-                _release_autonomous_workflow_lease()
+                self._notify_top_level_terminal()
             logger.error(f"Error forcing Tier 3: {e}", exc_info=True)
             return {"success": False, "result": "error", "message": "An internal error occurred during Tier 3 processing"}
     
@@ -7688,7 +8036,9 @@ class AutonomousCoordinator:
                     validator_openrouter_reasoning_effort=self._validator_openrouter_reasoning_effort,
                     validator_lm_studio_fallback=self._validator_lm_studio_fallback,
                     validator_supercharge_enabled=self._validator_supercharge_enabled,
+                    validator_supercharge_acceptance_depth=self._validator_supercharge_acceptance_depth,
                     validator_temperature=self._validator_temperature,
+                    validator_max_call_seconds=self._validator_max_call_seconds,
                     creativity_emphasis_boost_enabled=self._creativity_emphasis_boost_enabled,
                     enable_cleanup_review=False,
                     proof_database_store=proof_database,
@@ -7942,13 +8292,21 @@ class AutonomousCoordinator:
                 critique_submitter_openrouter_reasoning_effort=self._critique_submitter_openrouter_reasoning_effort,
                 critique_submitter_lm_studio_fallback=self._critique_submitter_lm_studio_fallback,
                 validator_supercharge_enabled=self._validator_supercharge_enabled,
+                validator_supercharge_acceptance_depth=self._validator_supercharge_acceptance_depth,
                 validator_temperature=self._validator_temperature,
+                validator_max_call_seconds=self._validator_max_call_seconds,
                 writer_supercharge_enabled=self._writer_supercharge_enabled,
+                writer_supercharge_acceptance_depth=self._writer_supercharge_acceptance_depth,
                 writer_temperature=self._writer_temperature,
+                writer_max_call_seconds=self._writer_max_call_seconds,
                 high_param_supercharge_enabled=self._high_param_supercharge_enabled,
+                high_param_supercharge_acceptance_depth=self._high_param_supercharge_acceptance_depth,
                 high_param_temperature=self._high_param_temperature,
+                high_param_max_call_seconds=self._high_param_max_call_seconds,
                 critique_submitter_supercharge_enabled=self._critique_submitter_supercharge_enabled,
+                critique_submitter_supercharge_acceptance_depth=self._critique_submitter_supercharge_acceptance_depth,
                 critique_submitter_temperature=self._critique_submitter_temperature,
+                critique_submitter_max_call_seconds=self._critique_submitter_max_call_seconds,
                 proof_context_requesting_run_id=(
                     self._run_id or getattr(session_manager, "session_id", "") or ""
                 ),
@@ -8390,8 +8748,10 @@ class AutonomousCoordinator:
                     source_brainstorm_ids=paper_metadata.source_brainstorm_ids,
                 )
                 if proof_status != "complete":
-                    if proof_status == "error_preserved" and not self._stop_event.is_set():
-                        self._stop_event.set()
+                    if proof_status == "error_preserved":
+                        self._stop_for_proof_stage_error(
+                            "the proof check of the completed paper ran into an error"
+                        )
                     logger.info(
                         "Paper proof verification for %s did not complete (%s); preserving paper state",
                         paper_id,
@@ -8487,8 +8847,10 @@ class AutonomousCoordinator:
         )
 
         if self._stop_event.is_set() or proof_status != "complete":
-            if proof_status == "error_preserved" and not self._stop_event.is_set():
-                self._stop_event.set()
+            if proof_status == "error_preserved":
+                self._stop_for_proof_stage_error(
+                    "the proof check of the completed paper ran into an error"
+                )
             return "stopped" if self._stop_event.is_set() else proof_status
 
         await research_metadata.clear_proof_checkpoint("paper", paper_id)
@@ -8561,7 +8923,9 @@ class AutonomousCoordinator:
                     context_window=self._validator_context,
                     max_output_tokens=self._validator_max_tokens,
                     supercharge_enabled=self._validator_supercharge_enabled,
-                    temperature=self._validator_temperature
+                    supercharge_acceptance_depth=self._validator_supercharge_acceptance_depth,
+                    temperature=self._validator_temperature,
+                    max_call_seconds=self._validator_max_call_seconds,
                 )
             )
             
@@ -9629,13 +9993,21 @@ class AutonomousCoordinator:
                 critique_submitter_openrouter_reasoning_effort=self._critique_submitter_openrouter_reasoning_effort,
                 critique_submitter_lm_studio_fallback=self._critique_submitter_lm_studio_fallback,
                 validator_supercharge_enabled=self._validator_supercharge_enabled,
+                validator_supercharge_acceptance_depth=self._validator_supercharge_acceptance_depth,
                 validator_temperature=self._validator_temperature,
+                validator_max_call_seconds=self._validator_max_call_seconds,
                 writer_supercharge_enabled=self._writer_supercharge_enabled,
+                writer_supercharge_acceptance_depth=self._writer_supercharge_acceptance_depth,
                 writer_temperature=self._writer_temperature,
+                writer_max_call_seconds=self._writer_max_call_seconds,
                 high_param_supercharge_enabled=self._high_param_supercharge_enabled,
+                high_param_supercharge_acceptance_depth=self._high_param_supercharge_acceptance_depth,
                 high_param_temperature=self._high_param_temperature,
+                high_param_max_call_seconds=self._high_param_max_call_seconds,
                 critique_submitter_supercharge_enabled=self._critique_submitter_supercharge_enabled,
+                critique_submitter_supercharge_acceptance_depth=self._critique_submitter_supercharge_acceptance_depth,
                 critique_submitter_temperature=self._critique_submitter_temperature,
+                critique_submitter_max_call_seconds=self._critique_submitter_max_call_seconds,
                 proof_context_requesting_run_id=(
                     self._run_id or getattr(session_manager, "session_id", "") or ""
                 ),
@@ -10246,17 +10618,6 @@ class AutonomousCoordinator:
         except Exception as e:
             logger.error(f"Failed to refresh workflow predictions: {e}")
             self.workflow_tasks = []
-    
-    def _is_single_model_mode(self) -> bool:
-        """Check if all submitters and validator use the same model."""
-        if not self._submitter_configs or not self._validator_model:
-            return False
-        
-        # Check if all submitter models match the validator model
-        all_models = [config.model_id for config in self._submitter_configs]
-        all_models.append(self._validator_model)
-        
-        return len(set(all_models)) == 1
     
     async def get_next_task(self) -> Optional['WorkflowTask']:
         """Get the next uncompleted task from workflow queue."""

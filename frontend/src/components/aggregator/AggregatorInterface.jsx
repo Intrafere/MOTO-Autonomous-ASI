@@ -3,6 +3,8 @@ import { api } from '../../services/api';
 import TextFileUploader from '../TextFileUploader';
 import { normalizeOpenRouterReasoningEffort } from '../../utils/openRouterSelection';
 import { normalizeRoleTemperature } from '../../utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from '../../utils/roleMaxCallTime';
+import { normalizeSuperchargeAcceptanceDepth } from '../../utils/superchargeDepth';
 import '../autonomous/AutonomousResearch.css';
 import '../settings-common.css';
 
@@ -121,7 +123,9 @@ export default function AggregatorInterface({
         context_window: s.contextWindow,
         max_output_tokens: s.maxOutputTokens,
         supercharge_enabled: Boolean(s.superchargeEnabled),
+        supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(s.superchargeAcceptanceDepth),
         temperature: normalizeRoleTemperature(s.temperature),
+        max_call_seconds: normalizeRoleMaxCallSeconds(s.maxCallSeconds),
       }));
 
       const assistantMemoryEnabled = connectivityStatus?.skills?.agent_conversation_memory?.enabled !== false;
@@ -138,7 +142,9 @@ export default function AggregatorInterface({
         validator_context_size: config.validatorContextSize,
         validator_max_output_tokens: config.validatorMaxOutput,
         validator_supercharge_enabled: Boolean(config.validatorSuperchargeEnabled),
+        validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(config.validatorSuperchargeAcceptanceDepth),
         validator_temperature: normalizeRoleTemperature(config.validatorTemperature),
+        validator_max_call_seconds: normalizeRoleMaxCallSeconds(config.validatorMaxCallSeconds),
         assistant_provider: assistantMemoryEnabled
           ? (lmStudioEnabled ? (config.assistantProvider || config.validatorProvider || 'lm_studio') : 'openrouter')
           : (lmStudioEnabled ? (config.validatorProvider || 'lm_studio') : 'openrouter'),
@@ -155,8 +161,12 @@ export default function AggregatorInterface({
         assistant_context_size: assistantMemoryEnabled ? (config.assistantContextSize || config.validatorContextSize) : 0,
         assistant_max_output_tokens: assistantMemoryEnabled ? (config.assistantMaxOutput || config.validatorMaxOutput) : 0,
         assistant_supercharge_enabled: assistantMemoryEnabled && Boolean(config.assistantSuperchargeEnabled),
+        assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(config.assistantSuperchargeAcceptanceDepth ?? config.validatorSuperchargeAcceptanceDepth),
         assistant_temperature: assistantMemoryEnabled
           ? normalizeRoleTemperature(config.assistantTemperature)
+          : null,
+        assistant_max_call_seconds: assistantMemoryEnabled
+          ? normalizeRoleMaxCallSeconds(config.assistantMaxCallSeconds)
           : null,
         uploaded_files: config.uploadedFiles,
       });

@@ -86,6 +86,20 @@ export const USAGE_FEATURES = Object.freeze({
       'Paper writing runs one sequential outline, construction, review, critique, '
       + 'and validation loop per paper.',
   }),
+  'modalities.autonomous_director': Object.freeze({
+    label: 'Autonomous Director',
+    level: 'very_high',
+    reason:
+      'Runs continuously, around the clock, starting one research episode after another '
+      + 'until an independent check verifies the whole goal is solved.',
+  }),
+  'modalities.creativity_emphasis_boost': Object.freeze({
+    label: 'Creativity Emphasis Boost',
+    level: 'medium',
+    reason:
+      'Adds a creativity prompt to every fifth brainstorm submission per submitter, '
+      + 'which makes those prompts a little longer.',
+  }),
   'brainstorm.submitter_count': Object.freeze({
     label: 'Number of Submitters',
     level: ({ count } = {}) => usageLevelForParallelCount(count),
@@ -107,8 +121,8 @@ export const USAGE_FEATURES = Object.freeze({
   'roles.supercharge': Object.freeze({
     label: 'Supercharge',
     level: 'very_high',
-    reason: 'Every call this role makes becomes five calls: four full answer attempts plus a '
-      + 'synthesis call, so this role uses about five times the API calls.',
+    reason: 'Every answer this role gives takes at least Acceptance Depth role calls plus as many '
+      + 'Validator calls, and more when answers are rejected.',
   }),
   'proofs.competition': Object.freeze({
     label: 'Proof model competition',

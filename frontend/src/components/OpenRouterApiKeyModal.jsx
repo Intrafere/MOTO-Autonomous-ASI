@@ -36,6 +36,8 @@ export default function OpenRouterApiKeyModal({
   onCloudAccessChanged,
   reason = 'setup',
   capabilities,
+  openAICompatibleConfigured = false,
+  onOpenOpenAICompatible,
 }) {
   const [apiKey, setApiKey] = useState('');
   const [testing, setTesting] = useState(false);
@@ -1152,6 +1154,25 @@ export default function OpenRouterApiKeyModal({
             />
           )}
         </div>
+
+        {!genericMode && capabilities?.openaiCompatibleAvailable !== false && onOpenOpenAICompatible && (
+          <div className="submitter-config-section" style={{ marginBottom: '1rem' }}>
+            <h3 style={{ marginTop: 0, color: '#fff', fontSize: '1rem' }}>Manual OpenAI-Compatible Endpoint Setup</h3>
+            <p className="settings-hint">
+              Add any provider's OpenAI-compatible Chat Completions API, hosted or self-run, with its base URL, an optional API key, and the models you want. Each model then appears under the OpenAI-Compatible provider button in every role.
+            </p>
+            <p className="settings-hint" data-testid="openai-compatible-setup-state">
+              {openAICompatibleConfigured ? 'Endpoints are set up.' : 'No endpoints set up yet.'}
+            </p>
+            <button
+              type="button"
+              className="secondary"
+              onClick={onOpenOpenAICompatible}
+            >
+              {openAICompatibleConfigured ? 'Edit Manual Endpoints' : 'Set Up Manual Endpoint'}
+            </button>
+          </div>
+        )}
 
         {/* Error Message */}
         {error && (

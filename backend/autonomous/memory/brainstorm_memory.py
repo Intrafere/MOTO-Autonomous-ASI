@@ -258,14 +258,20 @@ class BrainstormMemory:
         await asyncio.to_thread(atomic_write_text, metadata_path, json.dumps(data, indent=2))
     
     async def update_metadata(self, topic_id: str, **kwargs) -> Optional[BrainstormMetadata]:
-        """Update specific fields in brainstorm metadata."""
+        """Update specific fields in brainstorm metadata.
+
+        ``total_acceptances`` is the monotonic accepted-event count, so an
+        update can only raise it; cleanup removals never lower it.
+        """
         async with autonomous_session_write(self._base_dir), self._lock:
             metadata = await self.get_metadata(topic_id)
             if metadata is None:
                 return None
-            
+
             # Update fields
             for key, value in kwargs.items():
+                if key == "total_acceptances":
+                    value = max(int(metadata.total_acceptances or 0), int(value or 0))
                 if hasattr(metadata, key):
                     setattr(metadata, key, value)
             

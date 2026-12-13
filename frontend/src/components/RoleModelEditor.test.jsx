@@ -328,6 +328,31 @@ test('Supercharge shows without developer mode and is never rendered when showSu
   expect(screen.queryByRole('button', { name: 'Learn about Supercharge' })).not.toBeInTheDocument();
 });
 
+test('Acceptance Depth shows only while Supercharge is checked and commits positive whole numbers', () => {
+  const unchecked = renderEditor();
+  expect(screen.queryByLabelText('Acceptance Depth')).not.toBeInTheDocument();
+  unchecked.unmount();
+
+  const { onChange, props } = renderEditor({
+    config: { provider: 'lm_studio', modelId: '', contextWindow: 131072, maxOutputTokens: 25000, superchargeEnabled: true },
+  });
+  const depth = screen.getByLabelText('Acceptance Depth');
+  expect(depth).toHaveAttribute('type', 'number');
+  expect(depth).toHaveAttribute('min', '1');
+  expect(depth).toHaveAttribute('step', '1');
+  expect(depth).not.toHaveAttribute('max');
+  expect(depth).toHaveValue(3);
+
+  fireEvent.change(depth, { target: { value: '5' } });
+  expect(onChange).toHaveBeenLastCalledWith({ ...props.config, superchargeAcceptanceDepth: 5 });
+
+  onChange.mockClear();
+  fireEvent.change(depth, { target: { value: '0' } });
+  expect(onChange).not.toHaveBeenCalled();
+  fireEvent.blur(depth);
+  expect(depth).toHaveValue(3);
+});
+
 test('context window and max output inputs report parsed integers', () => {
   const { container, onChange } = renderEditor();
   const contextInput = inputFor(container, 'Context Window');
@@ -427,7 +452,7 @@ test('places the Advanced section last on the card, below Supercharge', () => {
   expect(card.lastElementChild).toBe(advanced);
 });
 
-test('a card without Supercharge never mentions Supercharge in the temperature hint', () => {
+test('the temperature hint never mentions Supercharge, with or without the checkbox', () => {
   const config = {
     provider: 'lm_studio',
     modelId: 'lm-one',
@@ -443,5 +468,5 @@ test('a card without Supercharge never mentions Supercharge in the temperature h
 
   renderEditor({ config });
   expandRoleAdvancedSettings();
-  expect(screen.getByText(/Sends temperature 0\.3 for this role\. With Supercharge on/)).toBeInTheDocument();
+  expect(screen.getByText('Sends temperature 0.3 for this role.')).toBeInTheDocument();
 });

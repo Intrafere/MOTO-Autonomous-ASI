@@ -21,7 +21,7 @@ from backend.shared.models import (
     ProofCandidateListValidation,
 )
 from backend.shared.proof_kind_policy import ProofKindPolicy
-from backend.shared.response_extraction import extract_message_text
+from backend.shared.response_extraction import empty_reply_message, extract_message_text
 from backend.shared.utils import count_tokens
 
 
@@ -97,7 +97,10 @@ class ProofCandidateListValidator:
             raise ValueError("Proof candidate-list Validator returned no model choices.")
         content = extract_message_text(response["choices"][0].get("message", {}))
         if not content:
-            raise ValueError("Proof candidate-list Validator returned empty model output.")
+            # A contract error keeps this message in the repair prompt.
+            raise ProofCandidateListContractError(
+                empty_reply_message("Proof candidate-list Validator", response),
+            )
         return content
 
     @staticmethod
@@ -171,8 +174,10 @@ class ProofCandidateListValidator:
             messages=[{"role": "user", "content": prompt}],
             max_tokens=self.max_output_tokens,
         )
-        content = self._extract_content(response)
+        content = ""
         try:
+            # An empty reply gets the same one bounded repair as a broken contract.
+            content = self._extract_content(response)
             return self.parse_response(content, expected_candidate_ids=expected_ids)
         except (ValueError, TypeError, ValidationError) as first_parse_error:
             first_error = _list_contract_error(first_parse_error, role=self.role_id)

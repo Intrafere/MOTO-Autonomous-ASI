@@ -36,6 +36,10 @@ _PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\r?\n(?:[ \t]*\r?\n)*")
 _HEADING_RE = re.compile(r"^(#{1,6})\s")
 _BULLET_RE = re.compile(r"^[-*+]\s")
 _ORDERED_RE = re.compile(r"^(\d+)[.)]\s")
+_ORDINAL_DOT_RE = re.compile(r"^(\d+)\.\s")
+# A whole number written in running text: not part of a word, placeholder token
+# such as [[M1]], decimal, or grouped number.
+_RUNNING_NUMBER_RE = re.compile(r"(?<![\w.,])\d+(?!\d|[.,]\d)")
 _QUOTE_RE = re.compile(r"^>")
 
 _LINE_RE = re.compile(r"[^\n]*\n|[^\n]+")
@@ -179,6 +183,22 @@ def _paragraph_marker(paragraph: str) -> str:
     if _QUOTE_RE.match(first_line):
         return "quote"
     return ""
+
+
+def is_ordinal_opening(source_paragraph: str, text_paragraph: str) -> bool:
+    """Whether a translated paragraph opens with an ordinal, not a numbered-list marker.
+
+    Many languages write ordinals with a dot ("2027. gada", "3. Oktober"), which reads
+    like a numbered-list marker. It is an ordinal when the source paragraph has no
+    marker and writes the same number in its running text.
+    """
+    if _paragraph_marker(source_paragraph) or not text_paragraph.strip():
+        return False
+    ordinal = _ORDINAL_DOT_RE.match(text_paragraph.lstrip().splitlines()[0])
+    if not ordinal:
+        return False
+    number = int(ordinal.group(1))
+    return any(int(found.group(0)) == number for found in _RUNNING_NUMBER_RE.finditer(source_paragraph))
 
 
 def paragraph_markers(text: str) -> Tuple[str, ...]:

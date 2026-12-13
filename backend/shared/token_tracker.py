@@ -38,6 +38,10 @@ class TokenTracker:
 
     def track(self, model_id: str, prompt_tokens: int, completion_tokens: int) -> None:
         """Record token usage for one successful API call."""
+        # Spend counts every call, background services included: they cost money too.
+        from backend.shared.spend_meter import spend_meter
+
+        spend_meter.record(model_id, prompt_tokens, completion_tokens)
         # Background services (Auto Top-p Translate) keep their own usage counters.
         if current_background_service():
             return
@@ -75,6 +79,7 @@ class TokenTracker:
             "total_output": self._total_output,
             "by_model": dict(self._by_model),
             "elapsed_seconds": round(self.get_elapsed_seconds(), 1),
+            "spend": spend_meter_summary(),
         }
 
     def reset(self) -> None:
@@ -85,6 +90,25 @@ class TokenTracker:
         self._start_time = None
         self._stopped_elapsed = 0.0
         logger.info("TokenTracker reset")
+
+
+def spend_meter_summary() -> Dict[str, Any]:
+    """Compact spend figures carried with every token-usage update."""
+    from backend.shared.spend_meter import spend_meter
+
+    try:
+        snapshot = spend_meter.snapshot()
+    except Exception:
+        logger.debug("Spend meter snapshot failed", exc_info=True)
+        return {}
+    return {
+        "total_cost_usd": snapshot["total_cost_usd"],
+        "today_cost_usd": snapshot["today_cost_usd"],
+        "daily_target_usd": snapshot["daily_target_usd"],
+        "target_progress": snapshot["target_progress"],
+        "expected_by_now_usd": snapshot["expected_by_now_usd"],
+        "unpriced_models": snapshot["unpriced_models"],
+    }
 
 
 token_tracker = TokenTracker()

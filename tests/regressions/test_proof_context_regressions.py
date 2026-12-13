@@ -86,6 +86,10 @@ class _FakeActiveProofDatabase:
     def inject_into_prompt(self, prompt):
         return f"ACTIVE_DB::{prompt}"
 
+    def stores_in(self, _directory):
+        # The fake active store is never a history session's store.
+        return False
+
 
 class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
     def test_inline_brainstorm_proof_projection_is_owner_run_scoped(self):
@@ -392,6 +396,9 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
             "high_param_openrouter_reasoning_effort": getattr(proofs_route.compiler_coordinator, "high_param_openrouter_reasoning_effort", None),
             "high_param_lm_studio_fallback": getattr(proofs_route.compiler_coordinator, "high_param_lm_studio_fallback", None),
             "high_param_supercharge_enabled": getattr(proofs_route.compiler_coordinator, "high_param_supercharge_enabled", None),
+            "high_param_supercharge_acceptance_depth": getattr(
+                proofs_route.compiler_coordinator, "high_param_supercharge_acceptance_depth", 3
+            ),
             "high_param_temperature": getattr(proofs_route.compiler_coordinator, "high_param_temperature", None),
             "validator_provider": getattr(proofs_route.compiler_coordinator, "validator_provider", None),
             "validator_openrouter_provider": getattr(proofs_route.compiler_coordinator, "validator_openrouter_provider", None),
@@ -412,6 +419,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
             proofs_route.compiler_coordinator.high_param_openrouter_reasoning_effort = "xhigh"
             proofs_route.compiler_coordinator.high_param_lm_studio_fallback = "rigor-fallback"
             proofs_route.compiler_coordinator.high_param_supercharge_enabled = True
+            proofs_route.compiler_coordinator.high_param_supercharge_acceptance_depth = 8
             proofs_route.compiler_coordinator.high_param_temperature = 0.6
             proofs_route.compiler_coordinator.validator_provider = "openrouter"
             proofs_route.compiler_coordinator.validator_openrouter_provider = "ValidatorHost"
@@ -445,6 +453,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.paper.context_window, 8192)
         self.assertEqual(snapshot.paper.max_output_tokens, 1024)
         self.assertTrue(snapshot.paper.supercharge_enabled)
+        self.assertEqual(snapshot.paper.supercharge_acceptance_depth, 8)
         self.assertEqual(snapshot.paper.temperature, 0.6)
         self.assertEqual(snapshot.validator.model_id, "validator-model")
         self.assertIsNone(snapshot.validator.temperature)
@@ -1786,6 +1795,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
                     writer_context_size=4000,
                     writer_max_output_tokens=1000,
                     writer_supercharge_enabled=False,
+                    writer_supercharge_acceptance_depth=3,
                     writer_temperature=None,
                     high_param_provider="lm_studio",
                     high_param_model="rigor-model",
@@ -1795,7 +1805,9 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
                     high_param_context_size=5000,
                     high_param_max_output_tokens=1200,
                     high_param_supercharge_enabled=False,
+                    high_param_supercharge_acceptance_depth=3,
                     high_param_temperature=None,
+                    high_param_max_call_seconds=None,
                     validator_provider="lm_studio",
                     validator_model="validator-model",
                     validator_openrouter_provider=None,
@@ -1804,7 +1816,9 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
                     validator_context_size=4000,
                     validator_max_output_tokens=1000,
                     validator_supercharge_enabled=False,
+                    validator_supercharge_acceptance_depth=3,
                     validator_temperature=None,
+                    validator_max_call_seconds=None,
                     assistant_provider="lm_studio",
                     assistant_model=None,
                     assistant_openrouter_provider=None,
@@ -1813,7 +1827,9 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
                     assistant_context_size=4000,
                     assistant_max_output_tokens=1000,
                     assistant_supercharge_enabled=False,
+                    assistant_supercharge_acceptance_depth=3,
                     assistant_temperature=None,
+                    assistant_max_call_seconds=None,
                 )
             )
         finally:
@@ -1901,6 +1917,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
             "validator_context": 8192,
             "validator_max_tokens": 1024,
             "validator_supercharge_enabled": True,
+            "validator_supercharge_acceptance_depth": 5,
         }
 
         class FakeStage:
@@ -1969,6 +1986,7 @@ class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(novelty_role.context_window, 8192)
         self.assertEqual(novelty_role.max_output_tokens, 1024)
         self.assertTrue(novelty_role.supercharge_enabled)
+        self.assertEqual(novelty_role.supercharge_acceptance_depth, 5)
         self.assertNotIn("autonomous_proof_novelty", configured_roles)
         self.assertEqual(stage_calls["role_suffix_override"], "compiler_manual_paper")
 

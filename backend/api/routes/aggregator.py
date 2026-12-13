@@ -388,10 +388,20 @@ async def start_aggregator(request: AggregatorStartRequest):
                 if request.assistant_model
                 else request.validator_supercharge_enabled
             )
+            assistant_supercharge_acceptance_depth = (
+                request.assistant_supercharge_acceptance_depth
+                if request.assistant_model
+                else request.validator_supercharge_acceptance_depth
+            )
             assistant_temperature = (
                 request.assistant_temperature
                 if request.assistant_model
                 else request.validator_temperature
+            )
+            assistant_max_call_seconds = (
+                request.assistant_max_call_seconds
+                if request.assistant_model
+                else request.validator_max_call_seconds
             )
             for config in request.submitter_configs:
                 label = "Main submitter" if config.submitter_id == 1 else f"Submitter {config.submitter_id}"
@@ -424,7 +434,9 @@ async def start_aggregator(request: AggregatorStartRequest):
                     context_window=assistant_context_size,
                     max_output_tokens=assistant_max_output_tokens,
                     supercharge_enabled=assistant_supercharge_enabled,
+                    supercharge_acceptance_depth=assistant_supercharge_acceptance_depth,
                     temperature=assistant_temperature,
+                    max_call_seconds=assistant_max_call_seconds,
                 ),
             )
 
@@ -468,7 +480,9 @@ async def start_aggregator(request: AggregatorStartRequest):
                     context_window=primary_submitter.context_window,
                     max_output_tokens=primary_submitter.max_output_tokens,
                     supercharge_enabled=primary_submitter.supercharge_enabled,
+                    supercharge_acceptance_depth=primary_submitter.supercharge_acceptance_depth,
                     temperature=primary_submitter.temperature,
+                    max_call_seconds=primary_submitter.max_call_seconds,
                 ),
             )
 
@@ -525,7 +539,9 @@ async def start_aggregator(request: AggregatorStartRequest):
                     context_window=assistant_context_size,
                     max_output_tokens=assistant_max_output_tokens,
                     supercharge_enabled=assistant_supercharge_enabled,
+                    supercharge_acceptance_depth=assistant_supercharge_acceptance_depth,
                     temperature=assistant_temperature,
+                    max_call_seconds=assistant_max_call_seconds,
                 ),
             )
 
@@ -543,7 +559,9 @@ async def start_aggregator(request: AggregatorStartRequest):
                 validator_openrouter_reasoning_effort=request.validator_openrouter_reasoning_effort,
                 validator_lm_studio_fallback=request.validator_lm_studio_fallback,
                 validator_supercharge_enabled=request.validator_supercharge_enabled,
+                validator_supercharge_acceptance_depth=request.validator_supercharge_acceptance_depth,
                 validator_temperature=request.validator_temperature,
+                validator_max_call_seconds=request.validator_max_call_seconds,
                 creativity_emphasis_boost_enabled=request.creativity_emphasis_boost_enabled,
                 proof_database_store=manual_proof_database,
                 proof_context_requesting_run_id=(

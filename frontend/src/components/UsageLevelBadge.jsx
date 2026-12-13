@@ -20,6 +20,7 @@ export default function UsageLevelBadge({
   context,
   id,
   compact = false,
+  labelSuffix = '',
   className = '',
 }) {
   const resolved = featureId
@@ -48,6 +49,9 @@ export default function UsageLevelBadge({
         ))}
       </span>
       {!compact && <span className="usage-level-label" aria-hidden="true">{level.label}</span>}
+      {!compact && labelSuffix && (
+        <span className="usage-level-suffix" aria-hidden="true">{labelSuffix}</span>
+      )}
       <span className="visually-hidden">{description}</span>
     </span>
   );
