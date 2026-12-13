@@ -113,7 +113,10 @@ export default function ConnectivityPanel({
   const isStarting = !connectivityStatus;
   const inference = connectivityStatus?.inference || {};
   const skills = connectivityStatus?.skills || {};
-  const openRouterStatus = inference.openrouter_oauth?.status || (isStarting ? 'starting' : 'inactive');
+  // Manual OpenAI-compatible endpoints are set up from this same window.
+  const openRouterStatus = inference.openai_compatible?.active
+    ? 'ACTIVE'
+    : (inference.openrouter_oauth?.status || (isStarting ? 'starting' : 'inactive'));
   const lmStudioStatus = capabilities?.lmStudioEnabled === false
     ? 'inactive'
     : (inference.lm_studio?.status || (isStarting ? 'starting' : 'inactive'));
@@ -168,7 +171,7 @@ export default function ConnectivityPanel({
               label="OpenRouter & Cloud Subscriptions"
               status={openRouterStatus}
               onOpen={onOpenOpenRouterOAuth}
-              title="Configure OpenRouter, OAuth providers, and direct cloud provider API keys"
+              title="Configure OpenRouter, OAuth providers, direct cloud provider API keys, and manual OpenAI-compatible endpoints"
             />
             <ConnectivityRow
               label="LM Studio"
@@ -187,7 +190,7 @@ export default function ConnectivityPanel({
           </section>
 
           <section className="connectivity-section">
-            <div className="connectivity-section__title">Skills And Enhancements</div>
+            <div className="connectivity-section__title">Agent Tools</div>
             {syntheticLibPresentation.showComingSoon ? (
               <ConnectivityRow
                 checkbox

@@ -539,6 +539,13 @@ class ProofDatabase:
                 await self._save_index()
             return run_id
 
+    async def peek_active_run_id(self) -> str:
+        """Return the active run ID if one exists, without creating or saving one."""
+        async with self._lock:
+            if self._index_data is None:
+                await self._load_index()
+            return str(self._index_data.get("active_run_id") or "").strip()
+
     async def get_live_context_run_id(self) -> str:
         """Return the run identity used to filter this store's model context."""
         session_manager = self._session_manager
@@ -744,14 +751,26 @@ class ProofDatabase:
 
     async def initialize(self) -> None:
         """Ensure storage exists and load the index."""
+        # Several proof checks may share this store; reloading the index must
+        # not interleave with another check's write.
+        async with self._lock:
+            if self._session_manager and self._session_manager.is_session_active:
+                self._base_dir = self._session_manager.get_proofs_dir()
+            else:
+                self._refresh_runtime_root()
+
+            self._base_dir.mkdir(parents=True, exist_ok=True)
+            self._get_failed_dir().mkdir(parents=True, exist_ok=True)
+            await self._load_index()
+
+    def stores_in(self, directory: Path) -> bool:
+        """Return whether this database currently reads and writes ``directory``."""
         if self._session_manager and self._session_manager.is_session_active:
-            self._base_dir = self._session_manager.get_proofs_dir()
+            current = Path(self._session_manager.get_proofs_dir())
         else:
             self._refresh_runtime_root()
-
-        self._base_dir.mkdir(parents=True, exist_ok=True)
-        self._get_failed_dir().mkdir(parents=True, exist_ok=True)
-        await self._load_index()
+            current = self._base_dir
+        return current.resolve(strict=False) == Path(directory).resolve(strict=False)
 
     async def _load_index(self) -> None:
         index_path = self._get_index_path()

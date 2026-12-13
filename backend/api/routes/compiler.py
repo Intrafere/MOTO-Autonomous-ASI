@@ -2,6 +2,7 @@
 Compiler API routes.
 """
 import asyncio
+import uuid
 import hashlib
 from fastapi import APIRouter, HTTPException
 import logging
@@ -10,8 +11,15 @@ from datetime import datetime
 import aiofiles
 
 from backend.api.routes import websocket
+from backend.shared.chat_log_recorder import set_task_run_scope
 from backend.shared.cli_control import remember_start_request
-from backend.shared.models import CompilerStartRequest, CompilerState, CritiqueRequest, ModelConfig
+from backend.shared.models import (
+    DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+    CompilerStartRequest,
+    CompilerState,
+    CritiqueRequest,
+    ModelConfig,
+)
 from backend.shared.config import system_config
 from backend.shared.credential_locks import wolfram_credential_mutation
 from backend.shared.embedding_readiness import require_embedding_provider_ready
@@ -161,8 +169,17 @@ async def _build_saved_compiler_proof_content(full_content: str) -> str:
     return "\n\n---\n\n".join(part for part in parts if part.strip())
 
 
+# Proof checks of differently saved papers can append to the one saved file at once.
+_saved_paper_proof_append_lock = asyncio.Lock()
+
+
 async def _append_proof_to_saved_compiler_paper(output_path: Path, proof_record) -> bool:
     """Append a novel verified proof to the saved manual compiler paper file."""
+    async with _saved_paper_proof_append_lock:
+        return await _append_proof_to_saved_compiler_paper_locked(output_path, proof_record)
+
+
+async def _append_proof_to_saved_compiler_paper_locked(output_path: Path, proof_record) -> bool:
     try:
         existing_content = await asyncio.to_thread(output_path.read_text, encoding="utf-8")
         updated_content = paper_library.attach_verified_proofs_to_content(
@@ -237,7 +254,12 @@ async def _run_saved_compiler_paper_proof_check(
             context_window=_positive_int_setting(submitter_context, "submitter proof context window"),
             max_output_tokens=_positive_int_setting(submitter_max_tokens, "submitter proof max output tokens"),
             supercharge_enabled=bool(proof_config.get("submitter_supercharge_enabled", False)),
+            supercharge_acceptance_depth=(
+                proof_config.get("submitter_supercharge_acceptance_depth")
+                or DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+            ),
             temperature=proof_config.get("submitter_temperature"),
+            max_call_seconds=proof_config.get("submitter_max_call_seconds"),
         )
         validator_config = ModelConfig(
             provider=str(proof_config.get("validator_provider") or "lm_studio"),
@@ -248,7 +270,12 @@ async def _run_saved_compiler_paper_proof_check(
             context_window=_positive_int_setting(validator_context, "validator proof context window"),
             max_output_tokens=_positive_int_setting(validator_max_tokens, "validator proof max output tokens"),
             supercharge_enabled=bool(proof_config.get("validator_supercharge_enabled", False)),
+            supercharge_acceptance_depth=(
+                proof_config.get("validator_supercharge_acceptance_depth")
+                or DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+            ),
             temperature=proof_config.get("validator_temperature"),
+            max_call_seconds=proof_config.get("validator_max_call_seconds"),
         )
         _configure_proof_stage_roles(
             role_suffix,
@@ -256,6 +283,11 @@ async def _run_saved_compiler_paper_proof_check(
             validator_config,
         )
 
+        set_task_run_scope(
+            "manual_proof_check",
+            f"compiler-saved-paper-{uuid.uuid4().hex[:12]}",
+            label=f"Proof check of saved paper {source_title or source_id}",
+        )
         stage = ProofVerificationStage()
         try:
             await stage.run(
@@ -355,7 +387,9 @@ async def _run_compiler_aggregator_proof_check(
             context_window=request.high_param_context_size,
             max_output_tokens=request.high_param_max_output_tokens,
             supercharge_enabled=request.high_param_supercharge_enabled,
+            supercharge_acceptance_depth=request.high_param_supercharge_acceptance_depth,
             temperature=request.high_param_temperature,
+            max_call_seconds=request.high_param_max_call_seconds,
         )
         validator_config = ModelConfig(
             provider=request.validator_provider,
@@ -366,7 +400,9 @@ async def _run_compiler_aggregator_proof_check(
             context_window=request.validator_context_size,
             max_output_tokens=request.validator_max_output_tokens,
             supercharge_enabled=request.validator_supercharge_enabled,
+            supercharge_acceptance_depth=request.validator_supercharge_acceptance_depth,
             temperature=request.validator_temperature,
+            max_call_seconds=request.validator_max_call_seconds,
         )
         _configure_proof_stage_roles(
             role_suffix,
@@ -404,10 +440,20 @@ async def _run_compiler_aggregator_proof_check(
                     if request.assistant_model
                     else request.validator_supercharge_enabled
                 ),
+                supercharge_acceptance_depth=(
+                    request.assistant_supercharge_acceptance_depth
+                    if request.assistant_model
+                    else request.validator_supercharge_acceptance_depth
+                ),
                 temperature=(
                     request.assistant_temperature
                     if request.assistant_model
                     else request.validator_temperature
+                ),
+                max_call_seconds=(
+                    request.assistant_max_call_seconds
+                    if request.assistant_model
+                    else request.validator_max_call_seconds
                 ),
             ),
         )
@@ -415,6 +461,11 @@ async def _run_compiler_aggregator_proof_check(
         await websocket.broadcast_event(
             "compiler_proof_check_started",
             {"source_type": "brainstorm", "source_id": source_id},
+        )
+        set_task_run_scope(
+            "manual_proof_check",
+            f"compiler-aggregator-{uuid.uuid4().hex[:12]}",
+            label="Proof check of the manual Aggregator database",
         )
         stage = ProofVerificationStage()
         get_active_run_id = getattr(
@@ -586,13 +637,10 @@ async def start_compiler(request: CompilerStartRequest):
                         },
                     )
                 async with get_manual_proof_context_lock():
-                    try:
-                        reservation_token = await ProofVerificationStage.reserve_source(
-                            "brainstorm",
-                            MANUAL_AGGREGATOR_SOURCE_ID,
-                        )
-                    except RuntimeError:
-                        raise HTTPException(status_code=409, detail="A proof verification is already running for the manual Aggregator database.")
+                    reservation_token = await ProofVerificationStage.reserve_source(
+                        "brainstorm",
+                        MANUAL_AGGREGATOR_SOURCE_ID,
+                    )
                     try:
                         _compiler_proof_only_lease = workflow_start_guard.commit(
                             COMPILER_PROOF_ONLY_OWNER
@@ -664,10 +712,20 @@ async def start_compiler(request: CompilerStartRequest):
                         if request.assistant_model
                         else request.validator_supercharge_enabled
                     ),
+                    supercharge_acceptance_depth=(
+                        request.assistant_supercharge_acceptance_depth
+                        if request.assistant_model
+                        else request.validator_supercharge_acceptance_depth
+                    ),
                     temperature=(
                         request.assistant_temperature
                         if request.assistant_model
                         else request.validator_temperature
+                    ),
+                    max_call_seconds=(
+                        request.assistant_max_call_seconds
+                        if request.assistant_model
+                        else request.validator_max_call_seconds
                     ),
                 ),
             )
@@ -782,13 +840,21 @@ async def start_compiler(request: CompilerStartRequest):
                 critique_submitter_openrouter_reasoning_effort=request.high_param_openrouter_reasoning_effort,
                 critique_submitter_lm_studio_fallback=request.high_param_lm_studio_fallback,
                 validator_supercharge_enabled=request.validator_supercharge_enabled,
+                validator_supercharge_acceptance_depth=request.validator_supercharge_acceptance_depth,
                 validator_temperature=request.validator_temperature,
+                validator_max_call_seconds=request.validator_max_call_seconds,
                 writer_supercharge_enabled=request.writer_supercharge_enabled,
+                writer_supercharge_acceptance_depth=request.writer_supercharge_acceptance_depth,
                 writer_temperature=request.writer_temperature,
+                writer_max_call_seconds=request.writer_max_call_seconds,
                 high_param_supercharge_enabled=request.high_param_supercharge_enabled,
+                high_param_supercharge_acceptance_depth=request.high_param_supercharge_acceptance_depth,
                 high_param_temperature=request.high_param_temperature,
+                high_param_max_call_seconds=request.high_param_max_call_seconds,
                 critique_submitter_supercharge_enabled=request.high_param_supercharge_enabled,
+                critique_submitter_supercharge_acceptance_depth=request.high_param_supercharge_acceptance_depth,
                 critique_submitter_temperature=request.high_param_temperature,
+                critique_submitter_max_call_seconds=request.high_param_max_call_seconds,
                 allow_mathematical_proofs=effective_allow_mathematical_proofs
             )
 
@@ -1125,7 +1191,13 @@ async def _save_paper_unlocked():
                 "submitter_context": system_config.compiler_high_param_context_window,
                 "submitter_max_tokens": system_config.compiler_high_param_max_output_tokens,
                 "submitter_supercharge_enabled": getattr(compiler_coordinator, "high_param_supercharge_enabled", False),
+                "submitter_supercharge_acceptance_depth": getattr(
+                    compiler_coordinator,
+                    "high_param_supercharge_acceptance_depth",
+                    DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+                ),
                 "submitter_temperature": getattr(compiler_coordinator, "high_param_temperature", None),
+                "submitter_max_call_seconds": getattr(compiler_coordinator, "high_param_max_call_seconds", None),
                 "validator_model": compiler_coordinator.validator_model,
                 "validator_provider": compiler_coordinator.validator_provider,
                 "validator_openrouter_provider": compiler_coordinator.validator_openrouter_provider,
@@ -1134,14 +1206,20 @@ async def _save_paper_unlocked():
                 "validator_context": compiler_coordinator.validator_context_window,
                 "validator_max_tokens": compiler_coordinator.validator_max_tokens,
                 "validator_supercharge_enabled": getattr(compiler_coordinator, "validator_supercharge_enabled", False),
+                "validator_supercharge_acceptance_depth": getattr(
+                    compiler_coordinator,
+                    "validator_supercharge_acceptance_depth",
+                    DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+                ),
                 "validator_temperature": getattr(compiler_coordinator, "validator_temperature", None),
+                "validator_max_call_seconds": getattr(compiler_coordinator, "validator_max_call_seconds", None),
             }
-            try:
-                reservation_token = await ProofVerificationStage.reserve_source(
-                    "paper",
-                    proof_source_id,
-                )
-            except RuntimeError:
+            # The same saved content would only repeat a check already running.
+            reservation_token = await ProofVerificationStage.reserve_source_if_free(
+                "paper",
+                proof_source_id,
+            )
+            if not reservation_token:
                 proof_check_scheduled = False
                 logger.info("Saved compiler paper proof check already running for source %s", proof_source_id)
                 return {
@@ -1373,7 +1451,9 @@ async def request_compiler_critique(critique_request: CritiqueRequest = None):
         validator_openrouter_provider = critique_request.validator_openrouter_provider
         validator_openrouter_reasoning_effort = critique_request.validator_openrouter_reasoning_effort
         validator_supercharge_enabled = bool(critique_request.validator_supercharge_enabled)
+        validator_supercharge_acceptance_depth = critique_request.validator_supercharge_acceptance_depth
         validator_temperature = critique_request.validator_temperature
+        validator_max_call_seconds = critique_request.validator_max_call_seconds
         
         # If validator config not provided in request, fall back to coordinator config
         if not validator_model:
@@ -1384,7 +1464,13 @@ async def request_compiler_critique(critique_request: CritiqueRequest = None):
             validator_openrouter_provider = getattr(compiler_coordinator, 'validator_openrouter_provider', None)
             validator_openrouter_reasoning_effort = getattr(compiler_coordinator, 'validator_openrouter_reasoning_effort', 'auto')
             validator_supercharge_enabled = bool(getattr(compiler_coordinator, 'validator_supercharge_enabled', False))
+            validator_supercharge_acceptance_depth = getattr(
+                compiler_coordinator,
+                'validator_supercharge_acceptance_depth',
+                DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+            )
             validator_temperature = getattr(compiler_coordinator, 'validator_temperature', None)
+            validator_max_call_seconds = getattr(compiler_coordinator, 'validator_max_call_seconds', None)
         
         if not validator_model:
             raise HTTPException(
@@ -1454,7 +1540,9 @@ async def request_compiler_critique(critique_request: CritiqueRequest = None):
                 context_window=validator_context_window,
                 max_output_tokens=validator_max_tokens,
                 supercharge_enabled=validator_supercharge_enabled,
-                temperature=validator_temperature
+                supercharge_acceptance_depth=validator_supercharge_acceptance_depth,
+                temperature=validator_temperature,
+                max_call_seconds=validator_max_call_seconds,
             )
         )
         

@@ -39,6 +39,13 @@ RoleReasoningEffort = Annotated[
 # Per-role sampling temperature. None sends no temperature, so the provider
 # applies the model's own default; a number is sent as is where the route accepts one.
 RoleTemperature = Optional[Annotated[float, Field(ge=0.0, le=2.0)]]
+# Per-role Max call time in seconds. None (the default) never stops a call; a number
+# stops one role call (with its own provider retries) after that long and retries it.
+RoleMaxCallSeconds = Optional[Annotated[int, Field(ge=60, le=86400)]]
+# Per-role Supercharge Acceptance Depth: how many validator-accepted successive
+# answers a Supercharged role call needs before it returns. Any positive integer.
+DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH = 3
+SuperchargeAcceptanceDepth = Annotated[int, Field(ge=1)]
 # Compatibility name for the existing provider-aware role fields below.
 OpenRouterReasoningEffort = RoleReasoningEffort
 ModelProvider = Literal[MODEL_PROVIDER_IDS]
@@ -153,7 +160,9 @@ class ModelConfig(BaseModel):
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     supercharge_enabled: bool = False
+    supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     temperature: RoleTemperature = None
+    max_call_seconds: RoleMaxCallSeconds = None
 
 
 class BoostConfig(BaseModel):
@@ -197,7 +206,9 @@ class SubmitterConfig(BaseModel):
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     supercharge_enabled: bool = False
+    supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     temperature: RoleTemperature = None
+    max_call_seconds: RoleMaxCallSeconds = None
 
 
 class AggregatorStartRequest(BaseModel):
@@ -214,7 +225,9 @@ class AggregatorStartRequest(BaseModel):
     validator_context_size: int = DEFAULT_CONTEXT_WINDOW
     validator_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     validator_supercharge_enabled: bool = False
+    validator_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     validator_temperature: RoleTemperature = None
+    validator_max_call_seconds: RoleMaxCallSeconds = None
     # Parallel Assistant proof-retrieval role (defaults hydrate from Validator in routes/UI)
     assistant_provider: ModelProvider = "lm_studio"
     assistant_model: str = ""
@@ -224,7 +237,9 @@ class AggregatorStartRequest(BaseModel):
     assistant_context_size: int = DEFAULT_CONTEXT_WINDOW
     assistant_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     assistant_supercharge_enabled: bool = False
+    assistant_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     assistant_temperature: RoleTemperature = None
+    assistant_max_call_seconds: RoleMaxCallSeconds = None
     uploaded_files: List[str] = Field(default_factory=list)
 
 
@@ -354,7 +369,9 @@ class CompilerStartRequest(BaseModel):
     validator_context_size: int = DEFAULT_CONTEXT_WINDOW
     validator_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     validator_supercharge_enabled: bool = False
+    validator_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     validator_temperature: RoleTemperature = None
+    validator_max_call_seconds: RoleMaxCallSeconds = None
     # Writing submitter config
     writer_provider: ModelProvider = Field(
         default="lm_studio",
@@ -388,7 +405,14 @@ class CompilerStartRequest(BaseModel):
         default=False,
         validation_alias=AliasChoices("writer_supercharge_enabled", _legacy_writer_field("supercharge_enabled")),
     )
+    writer_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = Field(
+        default=DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+        validation_alias=AliasChoices(
+            "writer_supercharge_acceptance_depth", _legacy_writer_field("supercharge_acceptance_depth")
+        ),
+    )
     writer_temperature: RoleTemperature = None
+    writer_max_call_seconds: RoleMaxCallSeconds = None
     # Rigor & Proofs submitter config (legacy field prefix: high_param_*)
     high_param_provider: ModelProvider = "lm_studio"
     high_param_model: str
@@ -398,7 +422,9 @@ class CompilerStartRequest(BaseModel):
     high_param_context_size: int = DEFAULT_CONTEXT_WINDOW
     high_param_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     high_param_supercharge_enabled: bool = False
+    high_param_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     high_param_temperature: RoleTemperature = None
+    high_param_max_call_seconds: RoleMaxCallSeconds = None
     # Deprecated compatibility aliases. Critique generation now uses the
     # Rigor & Proofs submitter config; routes may mirror high_param_* here for
     # older clients that still send/read critique_submitter_* fields.
@@ -410,7 +436,9 @@ class CompilerStartRequest(BaseModel):
     critique_submitter_context_window: int = DEFAULT_CONTEXT_WINDOW
     critique_submitter_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     critique_submitter_supercharge_enabled: bool = False
+    critique_submitter_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     critique_submitter_temperature: RoleTemperature = None
+    critique_submitter_max_call_seconds: RoleMaxCallSeconds = None
     # Parallel Assistant proof-retrieval role (defaults hydrate from Validator in routes/UI)
     assistant_provider: ModelProvider = "lm_studio"
     assistant_model: str = ""
@@ -420,7 +448,9 @@ class CompilerStartRequest(BaseModel):
     assistant_context_size: int = DEFAULT_CONTEXT_WINDOW
     assistant_max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     assistant_supercharge_enabled: bool = False
+    assistant_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     assistant_temperature: RoleTemperature = None
+    assistant_max_call_seconds: RoleMaxCallSeconds = None
 
 
 # ============================================================================
@@ -676,6 +706,7 @@ class AutonomousResearchStatusResponse(BaseModel):
     terminal_event: Optional[AutonomousTerminalEvent] = None
     runtime_limit: Optional[WorkflowRuntimeLimit] = None
     direct_answer: Optional[DirectAnswerStatus] = None
+    director: Optional[Dict[str, Any]] = None
 
 
 class ProofRoleRuntimeConfig(BaseModel):
@@ -690,7 +721,9 @@ class ProofRoleRuntimeConfig(BaseModel):
     context_window: int = Field(gt=0)
     max_output_tokens: int = Field(gt=0)
     supercharge_enabled: bool = False
+    supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     temperature: RoleTemperature = None
+    max_call_seconds: RoleMaxCallSeconds = None
 
     @model_validator(mode="after")
     def validate_input_budget(self):
@@ -726,7 +759,9 @@ class AutonomousResearchStartRequest(BaseModel):
     validator_context_window: int = DEFAULT_CONTEXT_WINDOW
     validator_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     validator_supercharge_enabled: bool = False
+    validator_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     validator_temperature: RoleTemperature = None
+    validator_max_call_seconds: RoleMaxCallSeconds = None
     # Compiler writer settings (separate from aggregator submitters)
     writer_provider: ModelProvider = Field(
         default="lm_studio",
@@ -763,7 +798,14 @@ class AutonomousResearchStartRequest(BaseModel):
         default=False,
         validation_alias=AliasChoices("writer_supercharge_enabled", _legacy_writer_field("supercharge_enabled")),
     )
+    writer_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = Field(
+        default=DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+        validation_alias=AliasChoices(
+            "writer_supercharge_acceptance_depth", _legacy_writer_field("supercharge_acceptance_depth")
+        ),
+    )
     writer_temperature: RoleTemperature = None
+    writer_max_call_seconds: RoleMaxCallSeconds = None
     # Compiler Rigor & Proofs settings (legacy field prefix: high_param_*)
     high_param_provider: ModelProvider = "lm_studio"
     high_param_model: str = ""  # Empty string allowed, will use submitter model as fallback
@@ -773,7 +815,9 @@ class AutonomousResearchStartRequest(BaseModel):
     high_param_context_window: int = DEFAULT_CONTEXT_WINDOW
     high_param_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     high_param_supercharge_enabled: bool = False
+    high_param_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     high_param_temperature: RoleTemperature = None
+    high_param_max_call_seconds: RoleMaxCallSeconds = None
     # Deprecated compatibility aliases. Critique generation now uses the
     # Rigor & Proofs submitter config; routes may mirror high_param_* here for
     # older clients that still send/read critique_submitter_* fields.
@@ -785,7 +829,9 @@ class AutonomousResearchStartRequest(BaseModel):
     critique_submitter_context_window: int = DEFAULT_CONTEXT_WINDOW
     critique_submitter_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     critique_submitter_supercharge_enabled: bool = False
+    critique_submitter_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     critique_submitter_temperature: RoleTemperature = None
+    critique_submitter_max_call_seconds: RoleMaxCallSeconds = None
     # Parallel Assistant proof-retrieval role (defaults hydrate from Validator in routes/UI)
     assistant_provider: ModelProvider = "lm_studio"
     assistant_model: str = ""
@@ -795,7 +841,9 @@ class AutonomousResearchStartRequest(BaseModel):
     assistant_context_window: int = DEFAULT_CONTEXT_WINDOW
     assistant_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     assistant_supercharge_enabled: bool = False
+    assistant_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     assistant_temperature: RoleTemperature = None
+    assistant_max_call_seconds: RoleMaxCallSeconds = None
     # Tier 3 Final Answer settings
     tier3_enabled: bool = False  # Default OFF — system stops at Tier 2 paper library
     # Optional user-set maximum runtime for this Start only. None runs until
@@ -805,6 +853,28 @@ class AutonomousResearchStartRequest(BaseModel):
     # was explored: when a topic's exploration finishes, at the runtime limit, or
     # on request. With it on, both allowed outputs may be off.
     direct_answer_enabled: bool = False
+    # 24/7 Director (desktop only): a supervising layer that runs Autonomous Research
+    # episodes until the goal is verified as solved or the user stops it.
+    autonomous_director_enabled: bool = False
+    director_no_progress_seconds: int = Field(default=3 * 3600, ge=1800, le=7 * 86400)
+    # Off by default: after a backend restart the Director leaves its run stopped
+    # unless the user chose to have it start the run again by itself.
+    director_resume_on_restart: bool = False
+
+
+class DirectorOptionsRequest(BaseModel):
+    """Change the running Director's options."""
+    model_config = ConfigDict(extra="forbid")
+
+    no_progress_seconds: Optional[int] = Field(default=None, ge=1800, le=7 * 86400)
+    resume_on_restart: Optional[bool] = None
+
+
+class DirectorControlRequest(BaseModel):
+    """One Director control action."""
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["review_now", "stop_after_episode", "cancel_stop_after_episode"]
 
 
 # ============================================================================
@@ -904,7 +974,9 @@ class ProofRoleConfigSnapshot(BaseModel):
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     supercharge_enabled: bool = False
+    supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     temperature: RoleTemperature = None
+    max_call_seconds: RoleMaxCallSeconds = None
 
 
 class ProofRuntimeConfigSnapshot(BaseModel):
@@ -2097,6 +2169,15 @@ class ProofCheckRequest(BaseModel):
     source_id: str
     proof_runtime_config: Optional[Dict[str, Any]] = None
     run_mode: ProofRunMode = "one_round"
+    # Optional proof-solving model for this run only: replaces the brainstorm
+    # and paper proof slots of the resolved runtime snapshot.
+    proof_model_override: Optional[ProofRoleConfigSnapshot] = None
+    # Optional Validator model for this run only: replaces the validator slot
+    # (candidate-list review, integrity, novelty, scaffold and pruning checks).
+    validator_model_override: Optional[ProofRoleConfigSnapshot] = None
+    # Continuous runs only: consecutive no-candidate rounds that end the run.
+    # None keeps the default (10); 0 means no limit.
+    no_discovery_round_limit: Optional[int] = Field(default=None, ge=0, le=1_000_000)
 
 
 class ProofSettingsUpdateRequest(BaseModel):
@@ -2175,7 +2256,9 @@ class LeanOJRoleConfig(BaseModel):
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     supercharge_enabled: bool = False
+    supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     temperature: RoleTemperature = None
+    max_call_seconds: RoleMaxCallSeconds = None
 
 
 class LeanOJStartRequest(BaseModel):
@@ -2504,4 +2587,6 @@ class CritiqueRequest(BaseModel):
     validator_openrouter_provider: Optional[str] = None  # Specific provider like "Anthropic"
     validator_openrouter_reasoning_effort: OpenRouterReasoningEffort = DEFAULT_OPENROUTER_REASONING_EFFORT
     validator_supercharge_enabled: bool = False
+    validator_supercharge_acceptance_depth: SuperchargeAcceptanceDepth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
     validator_temperature: RoleTemperature = None
+    validator_max_call_seconds: RoleMaxCallSeconds = None

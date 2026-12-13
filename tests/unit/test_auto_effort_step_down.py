@@ -12,6 +12,7 @@ from backend.shared.api_client_manager import APIClientManager
 from backend.shared.models import ModelConfig
 from backend.shared.openai_codex_client import OpenAICodexRequestError
 from backend.shared.reasoning_effort_ladder import next_lower_effort, sent_reasoning_effort
+from backend.shared.subscription_providers.vllm import VLLM_PROFILE, VllmModelSettings
 
 ROLE = "aggregator_submitter_1"
 CLAUDE = "claude-haiku-5-5"
@@ -133,6 +134,30 @@ async def test_routes_without_an_effort_setting_never_step_down(provider, model)
     assert await next_lower_effort(provider, model, "auto") is None
 
 
+_VLLM_MODELS = {
+    "gpt-oss": VllmModelSettings("gpt-oss", "reasoning_effort", ("low", "medium", "high")),
+    "obj": VllmModelSettings("obj", "reasoning_object", ("low", "xhigh", "max")),
+    "qwen3": VllmModelSettings("qwen3", "thinking_switch", (), "enable_thinking"),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,expected", [
+    ("gpt-oss", ["high", "medium", "low"]),
+    ("obj", ["max", "xhigh", "low"]),
+    ("qwen3", ["on"]),
+    ("local-model", [None]),
+])
+async def test_vllm_steps_down_only_through_a_models_listed_levels(model, expected):
+    with patch.object(VLLM_PROFILE, "client", SimpleNamespace(model_settings=_VLLM_MODELS.get)):
+        sent = [await sent_reasoning_effort("vllm", model, "auto")]
+        requested = "auto"
+        while (lower := await next_lower_effort("vllm", model, requested)) is not None:
+            _, requested, lower_sent = lower
+            sent.append(lower_sent)
+    assert sent == expected
+
+
 @pytest.mark.asyncio
 async def test_a_failed_effort_lookup_means_no_step_down():
     with patch.object(reasoning_effort_ladder, "get_api_key_subscription_client", side_effect=RuntimeError("boom")):
@@ -209,7 +234,7 @@ async def test_a_call_never_steps_back_above_what_a_parallel_call_already_reache
     async def routed(**kwargs) -> Dict[str, Any]:
         response = await route(**kwargs)
         if len(calls) == 1:
-            # A sibling Supercharge lane finished stepping down while this call ran at max.
+            # Another call on this role finished stepping down while this call ran at max.
             manager._remember_auto_effort_step(ROLE, "role", model=CLAUDE, effort="high")
         return response
 
@@ -274,12 +299,122 @@ async def test_a_caller_effort_override_is_never_stepped_down_or_remembered():
         assert calls[0].get("_moto_auto_effort_steps") is None
 
 
+def _boost(*, next_count: int = 0) -> SimpleNamespace:
+    """A Boost manager whose Boost route uses Auto effort; Boost Next uses its real decrement rule."""
+    boost = SimpleNamespace(
+        boost_config=SimpleNamespace(
+            boost_reasoning_effort="auto", boost_model_id="vendor/boost", enabled=True,
+        ),
+        boost_always_prefer=False,
+        boost_next_count=next_count,
+        boosted_categories=set(),
+        boosted_task_ids=set(),
+        _extract_role_prefix=lambda task_id: task_id.rsplit("_", 1)[0],
+    )
+
+    async def consume_boost_count() -> None:
+        if boost.boost_next_count > 0:
+            boost.boost_next_count -= 1
+
+    boost.consume_boost_count = consume_boost_count
+    return boost
+
+
+def _boost_route(manager: APIClientManager, calls: List[Dict[str, Any]], cut_off_at: set, *, boost_fails: bool = False):
+    """A routed call on the Boost route while Boost applies, else on the role's own route.
+
+    The Boost reply has no answer while the effort it sends is in ``cut_off_at``.
+    """
+    async def routed(*, task_id: str, role_id: str, **kwargs) -> Dict[str, Any]:
+        calls.append(kwargs)
+        steps = kwargs.get("_moto_auto_effort_steps") or {}
+        forced = kwargs.get("_moto_force_boost_mode")
+        mode = None if forced == "__none__" else forced
+        if mode and not boost_fails:
+            requested = manager._call_reasoning_effort("auto", override=None, auto_step=steps.get("boost"))
+            sent = await sent_reasoning_effort("openrouter", "vendor/boost", requested)
+            return _reply(
+                manager, requested=requested, answer="" if sent in cut_off_at else "{}",
+                provider="openrouter", model="vendor/boost", boosted=True,
+            )
+        return _reply(manager, requested="low", answer="{}")
+
+    return routed
+
+
+@pytest.mark.asyncio
+async def test_boost_next_step_down_stays_on_boost_and_uses_one_count():
+    manager, events = _manager("low")
+    boost = _boost(next_count=1)
+    calls: List[Dict[str, Any]] = []
+    with patch("backend.shared.api_client_manager.boost_manager", boost), \
+            patch.object(manager, "_generate_completion_once_routed",
+                         new=_boost_route(manager, calls, {"xhigh", "high"})):
+        response = await _call(manager)
+
+    assert response["choices"][0]["message"]["content"] == "{}"
+    assert manager.extract_call_metadata(response)["boosted"] is True
+    # Every resend keeps the first send's Boost decision, even after the last count is due.
+    assert [call["_moto_force_boost_mode"] for call in calls] == ["next_count"] * 3
+    assert all("_moto_consume_boost_count" not in call for call in calls)
+    assert [call.get("_moto_auto_effort_steps") for call in calls] == [None, {"boost": "high"}, {"boost": "medium"}]
+    assert len(_named(events, "provider_retry_cooldown")) == 2
+    assert boost.boost_next_count == 0
+
+
+@pytest.mark.asyncio
+async def test_boost_next_reply_cut_off_at_every_level_uses_one_count():
+    manager, events = _manager("low")
+    boost = _boost(next_count=3)
+    calls: List[Dict[str, Any]] = []
+    every_level = {"xhigh", "high", "medium", "low"}
+    with patch("backend.shared.api_client_manager.boost_manager", boost), \
+            patch.object(manager, "_generate_completion_once_routed",
+                         new=_boost_route(manager, calls, every_level)):
+        response = await _call(manager)
+
+    # The cut-off reply goes back unchanged as the one boosted answer of this call.
+    assert response["choices"][0]["message"]["content"] == ""
+    assert len(calls) == 4
+    assert [call["_moto_force_boost_mode"] for call in calls] == ["next_count"] * 4
+    assert len(_named(events, "model_output_contract_failed")) == 1
+    assert boost.boost_next_count == 2
+
+
+@pytest.mark.asyncio
+async def test_boost_next_count_is_kept_when_the_reply_comes_from_the_primary_route():
+    manager, _events = _manager("low")
+    boost = _boost(next_count=2)
+    calls: List[Dict[str, Any]] = []
+    with patch("backend.shared.api_client_manager.boost_manager", boost), \
+            patch.object(manager, "_generate_completion_once_routed",
+                         new=_boost_route(manager, calls, set(), boost_fails=True)):
+        response = await _call(manager)
+
+    assert manager.extract_call_metadata(response)["boosted"] is False
+    assert boost.boost_next_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forced,consume", [("next_count", False), ("__none__", True)])
+async def test_a_caller_pinned_boost_decision_and_count_ownership_are_kept(forced, consume):
+    manager, _events = _manager("low")
+    boost = _boost(next_count=2)
+    calls: List[Dict[str, Any]] = []
+    with patch("backend.shared.api_client_manager.boost_manager", boost), \
+            patch.object(manager, "_generate_completion_once_routed",
+                         new=_boost_route(manager, calls, {"xhigh"})):
+        await _call(manager, _moto_force_boost_mode=forced, _moto_consume_boost_count=consume)
+
+    assert {call["_moto_force_boost_mode"] for call in calls} == {forced}
+    # Supercharge consumes once for its whole answer; a Boost-free call never consumes.
+    assert boost.boost_next_count == 2
+
+
 @pytest.mark.asyncio
 async def test_boost_steps_down_its_own_auto_effort_without_touching_the_role():
     manager, events = _manager("low")
-    boost = SimpleNamespace(boost_config=SimpleNamespace(
-        boost_reasoning_effort="auto", boost_model_id="vendor/boost", enabled=True,
-    ))
+    boost = _boost()
     calls: List[Dict[str, Any]] = []
 
     async def routed(*, task_id: str, role_id: str, **kwargs) -> Dict[str, Any]:

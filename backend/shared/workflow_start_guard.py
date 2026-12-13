@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable
 
 from backend.shared.sleep_inhibitor import sleep_inhibitor
 
@@ -24,6 +24,12 @@ class WorkflowStartGuard:
         self._lock = asyncio.Lock()
         self._active_lease: WorkflowLease | None = None
         self._generation = 0
+        self._commit_observers: list[Callable[[str], None]] = []
+
+    def add_commit_observer(self, observer: Callable[[str], None]) -> None:
+        """Call ``observer(owner)`` after each committed workflow start."""
+        if observer not in self._commit_observers:
+            self._commit_observers.append(observer)
 
     @asynccontextmanager
     async def reserve(self) -> AsyncIterator[None]:
@@ -59,6 +65,14 @@ class WorkflowStartGuard:
             logging.getLogger(__name__).exception(
                 "Unable to request desktop sleep inhibition for %s", owner
             )
+        for observer in list(self._commit_observers):
+            try:
+                observer(owner)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception(
+                    "Workflow commit observer failed for %s", owner
+                )
         return lease
 
     def release(self, lease: WorkflowLease | str | None) -> bool:

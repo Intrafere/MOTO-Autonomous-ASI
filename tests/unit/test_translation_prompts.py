@@ -192,7 +192,7 @@ ASSESS EACH ATTEMPT INDEPENDENTLY
 - Fidelity: the same meaning, claims, hedges, and logical structure as the source units, with nothing added, omitted, summarized, or "corrected".
 - Completeness: every sentence of the units is translated.
 - Language: written in the target language, grammatical and natural, with standard technical and mathematical terminology.
-- Preservation: names, identifiers, LaTeX commands, Markdown markers, and placeholders such as [[M1]] are kept, and every number and mathematical expression outside placeholders (formulas, symbols, variable and function names, digits, and decimal and thousands separators) is copied exactly, never adapted to target-language conventions.
+- Preservation: names, identifiers, LaTeX commands, Markdown markers, and placeholders such as [[M1]] are kept, and every number and mathematical expression outside placeholders (formulas, symbols, variable and function names, digits, and decimal and thousands separators) is copied exactly, never adapted to target-language conventions. Ordinal punctuation and grammatical endings the target language requires with a number (such as the dot in "3. Oktober") are grammar, not a changed number.
 - Consistency: terminology agrees with the translation so far.
 - Edits: an attempt may also edit units that were translated earlier. Each edit must correct a real mistake or inconsistency without introducing a new one; judge the edits together with the attempt.
 """

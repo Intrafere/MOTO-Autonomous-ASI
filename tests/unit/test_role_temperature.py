@@ -1,4 +1,4 @@
-"""Per-role temperature: blank by default, spread only for duplicate copies and Supercharge."""
+"""Per-role temperature: blank by default, spread only for duplicate copies of a model."""
 import asyncio
 import time
 from types import SimpleNamespace
@@ -128,13 +128,26 @@ async def test_routes_without_temperature_never_get_one(openrouter_metadata):
 
 
 @pytest.mark.asyncio
-async def test_supercharge_spreads_candidates_and_keeps_the_answer_at_the_role_setting():
+async def test_supercharge_keeps_every_step_at_the_call_temperature():
     manager = APIClientManager()
+    role_config = ModelConfig(
+        model_id="m",
+        context_window=64000,
+        max_output_tokens=100,
+        supercharge_enabled=True,
+        supercharge_acceptance_depth=3,
+    )
+    manager.configure_role("aggregator_validator", role_config)
     variants = []
 
     async def fake_once(**kwargs):
-        variants.append((kwargs["task_id"], kwargs.get("temperature_variant", 0)))
-        return {"choices": [{"message": {"content": "answer"}}]}
+        task_id = kwargs["task_id"]
+        variants.append((task_id, kwargs.get("temperature_variant", 0)))
+        if "_supercharge_validation_" in task_id:
+            content = '{"decision": "accept", "reasoning": "ok"}'
+        else:
+            content = f"answer {len(variants)}"
+        return {"choices": [{"message": {"content": content}}]}
 
     with mock.patch.object(manager, "_generate_completion_once", side_effect=fake_once), \
             mock.patch.object(manager, "_determine_boost_mode", return_value=None):
@@ -143,13 +156,16 @@ async def test_supercharge_spreads_candidates_and_keeps_the_answer_at_the_role_s
             role_id="aggregator_validator",
             model="m",
             messages=[{"role": "user", "content": "q"}],
+            role_config=role_config,
+            temperature_variant=2,
             max_tokens=100,
         )
 
-    attempts = sorted(variant for task, variant in variants if "attempt" in task)
-    final = [variant for task, variant in variants if task.endswith("_supercharge_final")]
-    assert attempts == [0, 1, 2, 3]
-    assert final == [0]
+    steps = [variant for task, variant in variants if "_supercharge_step_" in task]
+    assert steps == [2, 2, 2]
+    # The validator decisions send the validator's own temperature, never a spread copy.
+    validations = [variant for task, variant in variants if "_supercharge_validation_" in task]
+    assert validations == [0, 0, 0]
 
 
 def test_role_configs_default_to_no_temperature():

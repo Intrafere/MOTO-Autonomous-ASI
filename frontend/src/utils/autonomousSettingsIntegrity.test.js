@@ -43,7 +43,14 @@ describe('Autonomous settings integrity', () => {
   it('rejects missing role limits instead of supplying default token budgets', () => {
     const config = settingsToAutonomousConfig(getStoredAutonomousSettings());
     config.writer_max_tokens = undefined;
-    expect(() => validateAutonomousConfig(config)).toThrow('writer: set positive');
+    expect(() => validateAutonomousConfig(config)).toThrow('Writing Submitter: set positive');
+  });
+
+  it('names a missing proof model by its settings name', () => {
+    const config = settingsToAutonomousConfig(getStoredAutonomousSettings());
+    config.high_param_model = '';
+    expect(() => validateAutonomousConfig(config)).toThrow('Rigor & Proofs Submitter: select a provider and model');
+    expect(() => validateAutonomousConfig(config)).not.toThrow(/high_param/);
   });
 
   it('rejects invalid user profiles before replacing saved selections', async () => {

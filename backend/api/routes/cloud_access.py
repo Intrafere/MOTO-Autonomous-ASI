@@ -24,7 +24,11 @@ from backend.shared.provider_notification_store import list_provider_notificatio
 from backend.shared.secret_store import SecretStoreError
 from backend.shared.subscription_providers.api_key_client import SubscriptionApiKeyClient
 from backend.shared.subscription_providers.errors import SubscriptionProviderError
-from backend.shared.subscription_providers.registry import api_key_subscription_clients, vllm_client
+from backend.shared.subscription_providers.registry import (
+    api_key_subscription_clients,
+    openai_compatible_client,
+    vllm_client,
+)
 from backend.shared.subscription_providers.vllm import normalize_vllm_servers
 from backend.shared.xai_grok_client import XAIGrokAuthError, xai_grok_client
 
@@ -122,6 +126,22 @@ class VllmTestRequest(BaseModel):
 
 class VllmConfigRequest(VllmTestRequest):
     clear_api_key: bool = False
+    # Per served model reasoning settings; omitted keeps the saved ones, a list replaces them.
+    model_settings: Optional[list[Dict[str, Any]]] = Field(default=None, max_length=64)
+
+
+class OpenAICompatibleCatalogRequest(BaseModel):
+    base_url: str = Field(max_length=2048)
+    # Omitted: use the stored key of ``endpoint_id`` (if any). Never stored here.
+    api_key: Optional[str] = Field(default=None, max_length=4096)
+    endpoint_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class OpenAICompatibleConfigRequest(BaseModel):
+    # Validated in detail by the client (ids, URLs, model limits, prices).
+    endpoints: list[Dict[str, Any]] = Field(max_length=16)
+    keys: Dict[str, str] = Field(default_factory=dict, max_length=16)
+    clear_keys: list[str] = Field(default_factory=list, max_length=16)
 
 
 class ProviderNotificationRecord(BaseModel):
@@ -935,6 +955,7 @@ async def set_vllm_config(request: VllmConfigRequest) -> Dict[str, Any]:
                 api_key=request.api_key,
                 clear_api_key=request.clear_api_key,
                 embedding_model=request.embedding_model,
+                model_settings=request.model_settings,
             )
         except (ValueError, SubscriptionProviderError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -970,3 +991,88 @@ async def clear_vllm_config() -> Dict[str, Any]:
             ) from exc
         reset_vllm_embedding_status_cache()
     return {"success": True, "message": "vLLM setup cleared"}
+
+
+_OPENAI_COMPATIBLE_UNAVAILABLE_STATUS = {"configured": False, "endpoints": [], "desktop_only": True}
+
+
+def _ensure_desktop_openai_compatible_allowed() -> None:
+    if system_config.generic_mode:
+        raise HTTPException(
+            status_code=501,
+            detail="OpenAI-compatible endpoints are a desktop-only provider. Hosted mode uses OpenRouter.",
+        )
+
+
+@router.get("/openai-compatible/status")
+async def get_openai_compatible_status() -> Dict[str, Any]:
+    """Return the saved endpoints and models (never a key) without contacting any endpoint."""
+    if system_config.generic_mode:
+        return {"success": True, "status": dict(_OPENAI_COMPATIBLE_UNAVAILABLE_STATUS)}
+    return {"success": True, "status": await openai_compatible_client.status()}
+
+
+@router.get("/openai-compatible/models")
+async def get_openai_compatible_models() -> Dict[str, Any]:
+    """Return the models added to the saved endpoints, as role-selector model records."""
+    _ensure_desktop_openai_compatible_allowed()
+    return {"success": True, "models": await openai_compatible_client.list_models()}
+
+
+@router.post("/openai-compatible/catalog")
+async def get_openai_compatible_catalog(request: OpenAICompatibleCatalogRequest) -> Dict[str, Any]:
+    """Read an endpoint's model list to help pick models. Stores nothing."""
+    _ensure_desktop_openai_compatible_allowed()
+    api_key = (request.api_key or "").strip() or None
+    if api_key is None and request.endpoint_id:
+        api_key = openai_compatible_client.endpoint_key(request.endpoint_id.strip().lower())
+    try:
+        models = await openai_compatible_client.fetch_catalog(request.base_url, api_key)
+    except (ValueError, SubscriptionProviderError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"success": True, "provider": openai_compatible_client.provider_id, "models": models}
+
+
+@router.put("/openai-compatible/config")
+async def set_openai_compatible_config(request: OpenAICompatibleConfigRequest) -> Dict[str, Any]:
+    """Validate and save the endpoint list, storing or clearing endpoint keys."""
+    _ensure_desktop_openai_compatible_allowed()
+    provider_id = openai_compatible_client.provider_id
+    async with subscription_api_key_lock(provider_id):
+        try:
+            await openai_compatible_client.configure(
+                request.endpoints,
+                keys=request.keys,
+                clear_keys=request.clear_keys,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SecretStoreError as exc:
+            logger.warning("An endpoint key could not be saved to the keyring: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=500,
+                detail="An endpoint API key could not be saved to the system keyring.",
+            ) from exc
+        await api_client_manager.reset_provider_fallbacks(provider_id)
+        return {
+            "success": True,
+            "provider": provider_id,
+            "status": await openai_compatible_client.status(),
+            "models": await openai_compatible_client.list_models(),
+        }
+
+
+@router.delete("/openai-compatible")
+async def clear_openai_compatible_config() -> Dict[str, Any]:
+    """Forget every saved OpenAI-compatible endpoint and its key."""
+    _ensure_desktop_openai_compatible_allowed()
+    async with subscription_api_key_lock(openai_compatible_client.provider_id):
+        try:
+            await openai_compatible_client.clear_configuration()
+        except SecretStoreError as exc:
+            logger.warning("An endpoint key could not be removed from the keyring: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=500,
+                detail="An endpoint API key could not be removed from the system keyring.",
+            ) from exc
+    return {"success": True, "message": "OpenAI-compatible endpoints cleared"}

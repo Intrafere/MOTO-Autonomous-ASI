@@ -241,7 +241,7 @@ describe('PaperProofViewer translation', () => {
     expect(screen.getByText(/^Spanish translation queued/)).toHaveTextContent(
       'Spanish translation queued — #2 in line. Showing the original until it is ready. To translate your whole '
         + 'library in the background, use Translate all older items in the Foreign Language Translation w/ '
-        + 'Top-p window (Skills And Enhancements).',
+        + 'Top-p window (Agent Tools).',
     );
 
     rerender(<PaperProofViewer documentId="paper:old:p1" content={content} />);

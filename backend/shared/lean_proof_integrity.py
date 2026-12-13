@@ -8,8 +8,9 @@ from typing import Optional
 
 from backend.autonomous.prompts.proof_prompts import build_proof_statement_alignment_prompt
 from backend.shared.api_client_manager import RetryableProviderError, api_client_manager
-from backend.shared.config import rag_config
+from backend.shared.config import rag_config, system_config
 from backend.shared.json_parser import parse_json
+from backend.shared.lean4_client import LeanAxiomAudit, get_lean4_client
 from backend.shared.response_extraction import extract_message_text
 from backend.shared.model_error_utils import is_non_retryable_model_error
 from backend.shared.utils import count_tokens
@@ -106,6 +107,87 @@ def validate_lean_proof_integrity(
             ),
         )
     return LeanProofIntegrityResult(valid=True)
+
+
+# The axioms Lean and Mathlib themselves rest on. A verified proof may depend
+# on these and on axioms its allowed baseline (a LeanOJ template) declares.
+STANDARD_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+_COMPILER_TRUST_AXIOMS = frozenset({"Lean.ofReduceBool", "Lean.trustCompiler"})
+
+
+def _is_compiler_trust_axiom(name: str) -> bool:
+    return name in _COMPILER_TRUST_AXIOMS or "native_decide" in name
+
+
+def classify_audited_axioms(
+    axioms: tuple[str, ...] | list[str],
+    *,
+    allowed_baseline: str = "",
+) -> LeanProofIntegrityResult:
+    """Judge the axioms the Lean kernel reported for an accepted source."""
+    baseline_names = {name for kind, name in find_declaration_devices(allowed_baseline) if kind == "axiom"}
+
+    def allowed(name: str) -> bool:
+        return name in STANDARD_LEAN_AXIOMS or any(
+            name == baseline or name.endswith(f".{baseline}") for baseline in baseline_names
+        )
+
+    extra = sorted(name for name in axioms if not allowed(name))
+    if not extra:
+        return LeanProofIntegrityResult(valid=True)
+    if "sorryAx" in extra:
+        detail = "it depends on `sorryAx`, so part of the proof is still a `sorry` placeholder."
+    elif all(_is_compiler_trust_axiom(name) for name in extra):
+        detail = (
+            "it relies on `native_decide` (compiled evaluation the Lean kernel does not check). "
+            "Prove the same step with `decide` or other kernel-checked tactics."
+        )
+    else:
+        detail = (
+            f"it depends on axioms outside Lean's standard ones: {', '.join(extra[:8])}. "
+            "Do not prove results from added assumptions; use kernel-checked Lean/Mathlib proofs."
+        )
+    return LeanProofIntegrityResult(
+        valid=False,
+        category="forbidden_axiom_dependency",
+        introduced_devices=[f"axiom {name}" for name in extra],
+        reason=(
+            "LEAN PROOF INTEGRITY REJECTED: Lean accepted the code, but the kernel's axiom audit "
+            f"shows {detail} Only `propext`, `Classical.choice`, and `Quot.sound` are allowed."
+        ),
+    )
+
+
+async def audit_lean_proof_axioms(
+    *,
+    lean_code: str,
+    allowed_baseline: str = "",
+) -> LeanProofIntegrityResult:
+    """Kernel-level axiom audit of Lean-accepted, placeholder-free code.
+
+    Only what Lean itself reports can reject a proof. When the audit cannot be
+    run or read, the Lean-accepted proof is kept and the gap is logged.
+    """
+    audit_axioms = getattr(get_lean4_client(), "audit_axioms", None)
+    audit = None
+    if audit_axioms is not None:
+        audit = await audit_axioms(lean_code, timeout=system_config.lean4_proof_timeout)
+    if not isinstance(audit, LeanAxiomAudit) or audit.status == "unavailable":
+        logger.warning(
+            "Lean axiom audit unavailable; keeping the Lean-accepted proof: %s",
+            getattr(audit, "detail", "") or "no audit result",
+        )
+        return LeanProofIntegrityResult(valid=True, category="axiom_audit_unavailable")
+    if audit.status == "blocked":
+        return LeanProofIntegrityResult(
+            valid=False,
+            category="axiom_audit_blocked",
+            reason=(
+                "LEAN PROOF INTEGRITY REJECTED: Lean stopped before the end of the file, so the "
+                "proof's axioms could not be audited. Remove any `#exit` and submit the complete file."
+            ),
+        )
+    return classify_audited_axioms(audit.axioms, allowed_baseline=allowed_baseline)
 
 
 def extract_primary_lean_theorem(lean_code: str) -> tuple[str, str]:
@@ -316,6 +398,12 @@ async def validate_full_lean_proof_integrity(
     )
     if not structural.valid:
         return structural
+    axiom_audit = await audit_lean_proof_axioms(
+        lean_code=lean_code,
+        allowed_baseline=allowed_baseline,
+    )
+    if not axiom_audit.valid:
+        return axiom_audit
     if not require_statement_alignment:
         return structural
     if not validator_model:

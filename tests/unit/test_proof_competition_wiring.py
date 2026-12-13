@@ -140,6 +140,7 @@ async def test_stage_names_the_proof_model_and_withdraws_an_integrity_rejected_w
     async def fake_pipeline(**kwargs):
         secondary = "_competition_" in kwargs["role_suffix"]
         seen.append((kwargs["base_event"]["competitor_index"], kwargs["base_event"]["competitor_model"]))
+        assert kwargs["base_event"]["proof_model"] == kwargs["base_event"]["competitor_model"]
         await kwargs["attempt_started_callback"](1, "full_script")
         return stage_module._LeanVerificationOutcome(
             candidate=candidate, proof_label=kwargs["proof_label"], success=secondary,

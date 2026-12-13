@@ -151,7 +151,7 @@ async def test_reinitialize_restores_the_duplicate_spread_of_a_disabled_lane(fak
 @pytest.mark.asyncio
 async def test_reinitialize_runs_a_previously_disabled_single_model_lane(fake_aggregator_runtime, monkeypatch):
     coordinator = Coordinator()
-    configs = [_submitter(i, "a/model") for i in (1, 2)]
+    configs = [_submitter(i, "a/model", "lm_studio") for i in (1, 2)]
     await _initialize(coordinator, configs)
     assert coordinator.single_model_mode is True
     coordinator.disabled_submitter_ids.add(1)
@@ -299,3 +299,17 @@ async def test_leanoj_call_json_forwards_the_copy_number_to_the_router(monkeypat
 
     assert parsed["submission"] == "Use rfl."
     assert generate.await_args.kwargs["temperature_variant"] == 1
+
+
+@pytest.mark.asyncio
+async def test_calls_beyond_the_loaded_copies_spread_over_every_copy(monkeypatch):
+    from backend.shared.lm_studio_client import LMStudioClient
+
+    client = LMStudioClient()
+    monkeypatch.setattr(
+        client, "get_loaded_instance_groups", mock.AsyncMock(return_value={"qwen": ["qwen", "qwen:2"]})
+    )
+    monkeypatch.setattr(client, "_inflight_by_model", {})
+    chosen = [(await client._select_completion_model("qwen"))[0] for _ in range(6)]
+    assert sorted(chosen) == ["qwen"] * 3 + ["qwen:2"] * 3
+    assert chosen[:2] == ["qwen", "qwen:2"]

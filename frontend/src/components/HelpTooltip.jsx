@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 export default function HelpTooltip({
@@ -16,6 +16,7 @@ export default function HelpTooltip({
   const [fixedPopupStyle, setFixedPopupStyle] = useState(null);
   const buttonRef = useRef(null);
   const popupRef = useRef(null);
+  const popupId = useId();
 
   const anchorClasses = ['help-tooltip-anchor', anchorClassName].filter(Boolean).join(' ');
   const buttonClasses = ['help-tooltip-btn', buttonClassName].filter(Boolean).join(' ');
@@ -98,6 +99,8 @@ export default function HelpTooltip({
   const tooltipPopup = isOpen ? (
     <span
       ref={popupRef}
+      id={popupId}
+      role="tooltip"
       className={popupClasses}
       style={
         useFixedPosition
@@ -124,6 +127,7 @@ export default function HelpTooltip({
         type="button"
         className={buttonClasses}
         aria-label={label}
+        aria-describedby={isOpen ? popupId : undefined}
         onMouseEnter={showTooltip}
         onMouseLeave={hideTooltip}
         onFocus={showTooltip}

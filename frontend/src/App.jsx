@@ -36,6 +36,11 @@ import { reconcileAutonomousLifecycle } from './utils/workflowLifecycle';
 import { getNoveltyGroupSize } from './utils/proofPresentation';
 import { MANUAL_AGGREGATOR_PROOF_SOURCE_ID } from './utils/manualProofSources';
 import { normalizeRoleTemperature } from './utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from './utils/roleMaxCallTime';
+import {
+  DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+  normalizeSuperchargeAcceptanceDepth,
+} from './utils/superchargeDepth';
 import BoostControlModal from './components/BoostControlModal';
 import StartupProviderSetupModal from './components/StartupProviderSetupModal';
 import StartupDisclaimerModal from './components/StartupDisclaimerModal';
@@ -48,6 +53,7 @@ import useDeveloperModeShortcut from './hooks/useDeveloperModeShortcut';
 import WolframAlphaAccessModal from './components/WolframAlphaAccessModal';
 import LMStudioConnectivityModal from './components/LMStudioConnectivityModal';
 import VllmConnectivityModal from './components/VllmConnectivityModal';
+import OpenAICompatibleModal from './components/OpenAICompatibleModal';
 import AgentConversationMemoryModal from './components/AgentConversationMemoryModal';
 import AutoTranslateProvider from './components/translation/AutoTranslateProvider';
 import AutoTranslateModal, { TranslationDeveloperModesGate } from './components/translation/AutoTranslateModal';
@@ -55,6 +61,9 @@ import { useAutoTranslate } from './hooks/useAutoTranslate';
 import OpenRouterPrivacyWarningModal from './components/OpenRouterPrivacyWarningModal';
 import CritiqueNotificationStack from './components/CritiqueNotificationStack';
 import ProofNotificationStack from './components/autonomous/ProofNotificationStack';
+import DirectorSolvedNotificationStack, { directorSolvedKey } from './components/autonomous/DirectorSolvedNotificationStack';
+import DirectorEpisodeHistory from './components/autonomous/DirectorEpisodeHistory';
+import DirectorSolutionModal from './components/autonomous/DirectorSolutionModal';
 import CreditExhaustionNotificationStack from './components/CreditExhaustionNotificationStack';
 import CodexOAuthNotificationStack from './components/CodexOAuthNotificationStack';
 import ModelErrorNotificationStack from './components/ModelErrorNotificationStack';
@@ -89,11 +98,13 @@ import {
   settingsToAutonomousConfig,
   persistAutonomousSettings,
   enabledCompetitionSecondaries,
+  buildDirectorStartFields,
 } from './utils/autonomousProfiles';
 import {
   getStoredLeanOJSettings,
   persistLeanOJSettings,
 } from './utils/leanojProfiles';
+import { normalizeFeaturesPayload } from './utils/featureCapabilities';
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -104,6 +115,7 @@ import {
   VLLM_PROVIDER,
   getCloudAccessProvider,
   isCloudAccessProvider,
+  isCustomEndpointProvider,
   isLocalServerProvider,
 } from './utils/oauthProviders';
 import { resolveOpenRouterKeyPresence } from './utils/credentialProviderRefresh';
@@ -118,6 +130,9 @@ import {
   formatProviderUsageLimitActivityMessage,
   formatProviderUsageLimitResumedMessage,
   formatProviderRetryCooldownMessage,
+  formatAutoResumeEventMessage,
+  DIRECTOR_EVENTS,
+  formatDirectorEventMessage,
   formatSolutionPathEventMessage,
   buildAutonomousProofProviderPauseActivity,
   buildRejectionFeedbackNoticeActivity,
@@ -187,6 +202,8 @@ const EMBEDDING_MODEL_HINTS = ['embed', 'embedding', 'nomic', 'bge', 'e5', 'gte'
 const AUTONOMOUS_ROLE_PREFIXES = ['validator', 'assistant', 'writer', 'high_param'];
 const HIGH_SCORE_CRITIQUE_THRESHOLD = 6.25;
 const SEEN_HIGH_SCORE_CRITIQUES_STORAGE_KEY = 'seenHighScoreCritiqueNotifications';
+const DISMISSED_DIRECTOR_SOLVED_STORAGE_KEY = 'dismissedDirectorSolvedNotifications';
+const MAX_DISMISSED_DIRECTOR_SOLVED = 50;
 const MAX_SEEN_HIGH_SCORE_CRITIQUES = 500;
 const AUTONOMOUS_LIVE_ACTIVITY_STORAGE_KEY = 'autonomous_live_activity_events';
 const LEANOJ_LIVE_ACTIVITY_STORAGE_KEY = 'leanoj_live_activity_events';
@@ -201,6 +218,7 @@ const DEFAULT_CAPABILITIES = Object.freeze({
   genericMode: false,
   lmStudioEnabled: true,
   pdfDownloadAvailable: true,
+  autonomousDirectorAvailable: true,
   ...Object.fromEntries(CLOUD_ACCESS_PROVIDERS.map((provider) => [provider.capabilityKey, true])),
   syntheticLibProductState: undefined,
   version: '',
@@ -313,6 +331,27 @@ function persistSeenHighScoreCritiques(seenSet) {
     window.localStorage.setItem(SEEN_HIGH_SCORE_CRITIQUES_STORAGE_KEY, JSON.stringify(values));
   } catch (error) {
     console.warn('Could not save seen high-score critique notifications:', error);
+  }
+}
+
+function readDismissedDirectorSolved() {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_DIRECTOR_SOLVED_STORAGE_KEY);
+    const values = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(values) ? values.filter(value => typeof value === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function persistDismissedDirectorSolved(dismissedSet) {
+  if (typeof window === 'undefined') return;
+  try {
+    const values = Array.from(dismissedSet).slice(-MAX_DISMISSED_DIRECTOR_SOLVED);
+    window.localStorage.setItem(DISMISSED_DIRECTOR_SOLVED_STORAGE_KEY, JSON.stringify(values));
+  } catch (error) {
+    console.warn('Could not save dismissed research goal notifications:', error);
   }
 }
 
@@ -560,7 +599,9 @@ const createDefaultAggregatorSubmitterConfigs = () => (
     contextWindow: DEFAULT_CONTEXT_WINDOW,
     maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
     superchargeEnabled: false,
+    superchargeAcceptanceDepth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     temperature: null,
+    maxCallSeconds: null,
   }))
 );
 
@@ -598,7 +639,9 @@ export function buildAggregatorConfigFromStorage() {
     validatorContextSize: settings.validatorContextSize ?? legacy.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW,
     validatorMaxOutput: settings.validatorMaxOutput ?? legacy.validatorMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS,
     validatorSuperchargeEnabled: Boolean(settings.validatorSuperchargeEnabled ?? legacy.validatorSuperchargeEnabled),
+    validatorSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(settings.validatorSuperchargeAcceptanceDepth ?? legacy.validatorSuperchargeAcceptanceDepth),
     validatorTemperature: settings.validatorTemperature ?? legacy.validatorTemperature ?? null,
+    validatorMaxCallSeconds: settings.validatorMaxCallSeconds ?? legacy.validatorMaxCallSeconds ?? null,
     assistantModel: settings.assistantModel ?? legacy.assistantModel ?? '',
     assistantProvider: settings.assistantProvider ?? legacy.assistantProvider ?? settings.validatorProvider ?? legacy.validatorProvider ?? 'lm_studio',
     assistantOpenrouterProvider: settings.assistantOpenrouterProvider ?? legacy.assistantOpenrouterProvider ?? null,
@@ -607,7 +650,9 @@ export function buildAggregatorConfigFromStorage() {
     assistantContextSize: settings.assistantContextSize ?? legacy.assistantContextSize ?? settings.validatorContextSize ?? legacy.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW,
     assistantMaxOutput: settings.assistantMaxOutput ?? legacy.assistantMaxOutput ?? settings.validatorMaxOutput ?? legacy.validatorMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS,
     assistantSuperchargeEnabled: Boolean(settings.assistantSuperchargeEnabled ?? legacy.assistantSuperchargeEnabled),
+    assistantSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(settings.assistantSuperchargeAcceptanceDepth ?? legacy.assistantSuperchargeAcceptanceDepth ?? settings.validatorSuperchargeAcceptanceDepth ?? legacy.validatorSuperchargeAcceptanceDepth),
     assistantTemperature: settings.assistantTemperature ?? legacy.assistantTemperature ?? null,
+    assistantMaxCallSeconds: settings.assistantMaxCallSeconds ?? legacy.assistantMaxCallSeconds ?? null,
     creativityEmphasisBoostEnabled: Boolean(settings.creativityEmphasisBoostEnabled ?? legacy.creativityEmphasisBoostEnabled),
     uploadedFiles: Array.isArray(settings.uploadedFiles)
       ? settings.uploadedFiles
@@ -649,25 +694,6 @@ function isLmStudioStartupReady({
     && lmStudioStatus?.has_usable_chat_model
     && lmStudioStatus?.has_embedding_model
   );
-}
-
-function normalizeFeaturesPayload(payload = {}) {
-  const genericMode = Boolean(payload.generic_mode);
-  return {
-    genericMode,
-    lmStudioEnabled: payload.lm_studio_enabled !== false,
-    pdfDownloadAvailable: payload.pdf_download_available !== false,
-    // Older backends omit a provider flag; desktop then treats it as available.
-    ...Object.fromEntries(CLOUD_ACCESS_PROVIDERS.map((provider) => [
-      provider.capabilityKey,
-      payload[provider.featureFlag] === undefined ? !genericMode : payload[provider.featureFlag] !== false,
-    ])),
-    syntheticLibProductState: payload.syntheticlib_product_state,
-    version: payload.version || '',
-    buildCommit: payload.build_commit || '',
-    updateChannel: payload.update_channel || 'main',
-    apiContractVersion: payload.api_contract_version || '',
-  };
 }
 
 function normalizeRuntimeProvider(provider, lmStudioEnabled) {
@@ -817,6 +843,7 @@ function App() {
   const [showWolframModal, setShowWolframModal] = useState(false);
   const [showLmStudioModal, setShowLmStudioModal] = useState(false);
   const [showVllmModal, setShowVllmModal] = useState(false);
+  const [showOpenAICompatibleModal, setShowOpenAICompatibleModal] = useState(false);
   const vllmStartupPendingRef = useRef(false);
   const [showAgentMemoryModal, setShowAgentMemoryModal] = useState(false);
   const [showAutoTranslateModal, setShowAutoTranslateModal] = useState(false);
@@ -943,7 +970,9 @@ function App() {
       validatorContextSize: config.validatorContextSize,
       validatorMaxOutput: config.validatorMaxOutput,
       validatorSuperchargeEnabled: config.validatorSuperchargeEnabled,
+      validatorSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.validatorSuperchargeAcceptanceDepth),
       validatorTemperature: config.validatorTemperature ?? null,
+      validatorMaxCallSeconds: config.validatorMaxCallSeconds ?? null,
       assistantModel: config.assistantModel,
       assistantProvider: config.assistantProvider,
       assistantOpenrouterProvider: config.assistantOpenrouterProvider,
@@ -952,7 +981,9 @@ function App() {
       assistantContextSize: config.assistantContextSize,
       assistantMaxOutput: config.assistantMaxOutput,
       assistantSuperchargeEnabled: config.assistantSuperchargeEnabled,
+      assistantSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.assistantSuperchargeAcceptanceDepth ?? config.validatorSuperchargeAcceptanceDepth),
       assistantTemperature: config.assistantTemperature ?? null,
+      assistantMaxCallSeconds: config.assistantMaxCallSeconds ?? null,
       creativityEmphasisBoostEnabled: config.creativityEmphasisBoostEnabled,
       uploadedFiles: config.uploadedFiles || [],
     };
@@ -963,7 +994,7 @@ function App() {
     } catch (error) {
       console.warn('Could not persist Aggregator settings to localStorage:', error);
     }
-  }, [config.userPrompt, config.submitterConfigs, config.validatorModel, config.validatorProvider, config.validatorOpenrouterProvider, config.validatorOpenrouterReasoningEffort, config.validatorLmStudioFallback, config.validatorContextSize, config.validatorMaxOutput, config.validatorSuperchargeEnabled, config.validatorTemperature, config.assistantModel, config.assistantProvider, config.assistantOpenrouterProvider, config.assistantOpenrouterReasoningEffort, config.assistantLmStudioFallback, config.assistantContextSize, config.assistantMaxOutput, config.assistantSuperchargeEnabled, config.assistantTemperature, config.creativityEmphasisBoostEnabled, config.uploadedFiles]);
+  }, [config.userPrompt, config.submitterConfigs, config.validatorModel, config.validatorProvider, config.validatorOpenrouterProvider, config.validatorOpenrouterReasoningEffort, config.validatorLmStudioFallback, config.validatorContextSize, config.validatorMaxOutput, config.validatorSuperchargeEnabled, config.validatorSuperchargeAcceptanceDepth, config.validatorTemperature, config.validatorMaxCallSeconds, config.assistantModel, config.assistantProvider, config.assistantOpenrouterProvider, config.assistantOpenrouterReasoningEffort, config.assistantLmStudioFallback, config.assistantContextSize, config.assistantMaxOutput, config.assistantSuperchargeEnabled, config.assistantSuperchargeAcceptanceDepth, config.assistantTemperature, config.assistantMaxCallSeconds, config.creativityEmphasisBoostEnabled, config.uploadedFiles]);
 
   // Autonomous mode state
   const [autonomousRunning, setAutonomousRunning] = useState(false);
@@ -1012,6 +1043,9 @@ function App() {
   
   // Critique notification stack state
   const [critiqueNotifications, setCritiqueNotifications] = useState([]);
+  const [directorSolvedNotifications, setDirectorSolvedNotifications] = useState([]);
+  const [showDirectorSolution, setShowDirectorSolution] = useState(false);
+  const dismissedDirectorSolvedRef = useRef(null);
   const [selectedCritiquePaper, setSelectedCritiquePaper] = useState(null);
   const [showCritiqueModal, setShowCritiqueModal] = useState(false);
   const [proofNotifications, setProofNotifications] = useState([]);
@@ -1220,7 +1254,9 @@ function App() {
         validator_context_window: autonomousConfig.validator_context_window,
         validator_max_tokens: autonomousConfig.validator_max_tokens,
         validator_supercharge_enabled: autonomousConfig.validator_supercharge_enabled,
+        validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.validator_supercharge_acceptance_depth),
         validator_temperature: autonomousConfig.validator_temperature ?? null,
+        validator_max_call_seconds: autonomousConfig.validator_max_call_seconds ?? null,
         assistant_provider: autonomousConfig.assistant_provider,
         assistant_model: autonomousConfig.assistant_model,
         assistant_openrouter_provider: autonomousConfig.assistant_openrouter_provider,
@@ -1229,7 +1265,9 @@ function App() {
         assistant_context_window: autonomousConfig.assistant_context_window,
         assistant_max_tokens: autonomousConfig.assistant_max_tokens,
         assistant_supercharge_enabled: autonomousConfig.assistant_supercharge_enabled,
+        assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.assistant_supercharge_acceptance_depth),
         assistant_temperature: autonomousConfig.assistant_temperature ?? null,
+        assistant_max_call_seconds: autonomousConfig.assistant_max_call_seconds ?? null,
         writer_provider: autonomousConfig.writer_provider,
         writer_model: autonomousConfig.writer_model,
         writer_openrouter_provider: autonomousConfig.writer_openrouter_provider,
@@ -1238,7 +1276,9 @@ function App() {
         writer_context_window: autonomousConfig.writer_context_window,
         writer_max_tokens: autonomousConfig.writer_max_tokens,
         writer_supercharge_enabled: autonomousConfig.writer_supercharge_enabled,
+        writer_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.writer_supercharge_acceptance_depth),
         writer_temperature: autonomousConfig.writer_temperature ?? null,
+        writer_max_call_seconds: autonomousConfig.writer_max_call_seconds ?? null,
         high_param_provider: autonomousConfig.high_param_provider,
         high_param_model: autonomousConfig.high_param_model,
         high_param_openrouter_provider: autonomousConfig.high_param_openrouter_provider,
@@ -1247,7 +1287,9 @@ function App() {
         high_param_context_window: autonomousConfig.high_param_context_window,
         high_param_max_tokens: autonomousConfig.high_param_max_tokens,
         high_param_supercharge_enabled: autonomousConfig.high_param_supercharge_enabled,
+        high_param_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.high_param_supercharge_acceptance_depth),
         high_param_temperature: autonomousConfig.high_param_temperature ?? null,
+        high_param_max_call_seconds: autonomousConfig.high_param_max_call_seconds ?? null,
         proof_competition: autonomousConfig.proof_competition || { enabled: false, secondaries: [] },
         critique_submitter_provider: autonomousConfig.high_param_provider,
         critique_submitter_model: autonomousConfig.high_param_model,
@@ -1257,12 +1299,17 @@ function App() {
         critique_submitter_context_window: autonomousConfig.high_param_context_window,
         critique_submitter_max_tokens: autonomousConfig.high_param_max_tokens,
         critique_submitter_supercharge_enabled: autonomousConfig.high_param_supercharge_enabled,
+        critique_submitter_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.high_param_supercharge_acceptance_depth),
         critique_submitter_temperature: autonomousConfig.high_param_temperature ?? null,
+        critique_submitter_max_call_seconds: autonomousConfig.high_param_max_call_seconds ?? null,
       },
       allowMathematicalProofs: autonomousConfig.allow_mathematical_proofs ?? existingSettings.allowMathematicalProofs ?? false,
       allowResearchPapers: autonomousConfig.allow_research_papers ?? existingSettings.allowResearchPapers ?? true,
       tier3Enabled: autonomousConfig.tier3_enabled ?? existingSettings.tier3Enabled ?? false,
       creativityEmphasisBoostEnabled: autonomousConfig.creativity_emphasis_boost_enabled ?? existingSettings.creativityEmphasisBoostEnabled ?? false,
+      directorEnabled: autonomousConfig.autonomous_director_enabled ?? existingSettings.directorEnabled ?? false,
+      directorNoProgressHours: autonomousConfig.director_no_progress_hours ?? existingSettings.directorNoProgressHours,
+      directorResumeOnRestart: autonomousConfig.director_resume_on_restart ?? existingSettings.directorResumeOnRestart ?? false,
     });
   }, [autonomousConfig]);
 
@@ -1746,6 +1793,26 @@ function App() {
   }, [hydrateScopedProviderActivity]);
 
   // Autonomous WebSocket event listeners
+  // The 24/7 Director's solved popup stays until dismissed, also across reloads.
+  const directorStatusForPopup = autonomousStatus?.director;
+  useEffect(() => {
+    const key = directorSolvedKey(directorStatusForPopup);
+    if (!key) return;
+    if (!dismissedDirectorSolvedRef.current) {
+      dismissedDirectorSolvedRef.current = readDismissedDirectorSolved();
+    }
+    if (dismissedDirectorSolvedRef.current.has(key)) return;
+    setDirectorSolvedNotifications(prev => (
+      prev.some(item => item.key === key)
+        ? prev
+        : [...prev, {
+          key,
+          goal: directorStatusForPopup.goal || '',
+          solved_at: directorStatusForPopup.solved_at,
+        }]
+    ));
+  }, [directorStatusForPopup]);
+
   useEffect(() => {
     const unsubscribers = [];
     
@@ -2672,6 +2739,35 @@ function App() {
       }).catch(console.error);
     }));
     
+    DIRECTOR_EVENTS.forEach((eventName) => {
+      unsubscribers.push(websocket.on(eventName, (data = {}) => {
+        addActivity({
+          event: eventName,
+          timestamp: getTimestamp(data),
+          message: formatDirectorEventMessage(eventName, data),
+          data
+        });
+        // Refresh status so the Director card (and the solved popup) update; the
+        // request fence keeps an older reply from overwriting a newer one.
+        const requestId = ++autonomousStatusRequestRef.current;
+        autonomousAPI.getStatus()
+          .then((status) => applyAutonomousStatus(status, requestId))
+          .catch(console.error);
+      }));
+    });
+
+    ['autonomous_auto_resume_scheduled', 'autonomous_auto_resume_started', 'autonomous_auto_resume_failed']
+      .forEach((eventName) => {
+        unsubscribers.push(websocket.on(eventName, (data = {}) => {
+          addActivity({
+            event: eventName,
+            timestamp: getTimestamp(data),
+            message: formatAutoResumeEventMessage(eventName, data),
+            data
+          });
+        }));
+      });
+
     unsubscribers.push(websocket.on('auto_research_stopped', (data = {}) => {
       autonomousLifecycleGenerationRef.current += 1;
       if (data.terminal_event_id) {
@@ -3696,7 +3792,9 @@ function App() {
         context_window: coercePositiveIntegerSetting(cfg.contextWindow, DEFAULT_CONTEXT_WINDOW),
         max_output_tokens: coercePositiveIntegerSetting(cfg.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS),
         supercharge_enabled: Boolean(cfg.superchargeEnabled || cfg.supercharge_enabled),
+        supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(cfg.superchargeAcceptanceDepth ?? cfg.supercharge_acceptance_depth),
         temperature: normalizeRoleTemperature(cfg.temperature),
+        max_call_seconds: normalizeRoleMaxCallSeconds(cfg.maxCallSeconds),
       })) || [];
 
       await autonomousAPI.start({
@@ -3717,7 +3815,9 @@ function App() {
         validator_context_window: coercePositiveIntegerSetting(autonomousConfig.validator_context_window, DEFAULT_CONTEXT_WINDOW),
         validator_max_tokens: coercePositiveIntegerSetting(autonomousConfig.validator_max_tokens, DEFAULT_MAX_OUTPUT_TOKENS),
         validator_supercharge_enabled: Boolean(autonomousConfig.validator_supercharge_enabled),
+        validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.validator_supercharge_acceptance_depth),
         validator_temperature: normalizeRoleTemperature(autonomousConfig.validator_temperature),
+        validator_max_call_seconds: normalizeRoleMaxCallSeconds(autonomousConfig.validator_max_call_seconds),
         // Writing submitter config with OpenRouter support
         writer_provider: normalizeRuntimeProvider(
           autonomousConfig.writer_provider,
@@ -3732,7 +3832,9 @@ function App() {
         writer_context_window: coercePositiveIntegerSetting(autonomousConfig.writer_context_window, DEFAULT_CONTEXT_WINDOW),
         writer_max_tokens: coercePositiveIntegerSetting(autonomousConfig.writer_max_tokens, DEFAULT_MAX_OUTPUT_TOKENS),
         writer_supercharge_enabled: Boolean(autonomousConfig.writer_supercharge_enabled),
+        writer_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.writer_supercharge_acceptance_depth),
         writer_temperature: normalizeRoleTemperature(autonomousConfig.writer_temperature),
+        writer_max_call_seconds: normalizeRoleMaxCallSeconds(autonomousConfig.writer_max_call_seconds),
         // Rigor & Proofs Submitter config with OpenRouter support
         high_param_provider: normalizeRuntimeProvider(
           autonomousConfig.high_param_provider,
@@ -3747,7 +3849,9 @@ function App() {
         high_param_context_window: coercePositiveIntegerSetting(autonomousConfig.high_param_context_window, DEFAULT_CONTEXT_WINDOW),
         high_param_max_tokens: coercePositiveIntegerSetting(autonomousConfig.high_param_max_tokens, DEFAULT_MAX_OUTPUT_TOKENS),
         high_param_supercharge_enabled: Boolean(autonomousConfig.high_param_supercharge_enabled),
+        high_param_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.high_param_supercharge_acceptance_depth),
         high_param_temperature: normalizeRoleTemperature(autonomousConfig.high_param_temperature),
+        high_param_max_call_seconds: normalizeRoleMaxCallSeconds(autonomousConfig.high_param_max_call_seconds),
         proof_competition: {
           enabled: Boolean(autonomousConfig.proof_competition?.enabled),
           secondaries: enabledCompetitionSecondaries(autonomousConfig.proof_competition).map(({ max_tokens, ...route }) => ({
@@ -3756,7 +3860,9 @@ function App() {
             provider: normalizeRuntimeProvider(route.provider, lmStudioEnabled),
             lm_studio_fallback_id: lmStudioEnabled ? route.lm_studio_fallback_id || null : null,
             supercharge_enabled: Boolean(route.supercharge_enabled),
+            supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(route.supercharge_acceptance_depth),
             temperature: normalizeRoleTemperature(route.temperature),
+            max_call_seconds: normalizeRoleMaxCallSeconds(route.max_call_seconds),
           })),
         },
         // Deprecated critique fields mirror Rigor & Proofs for compatibility.
@@ -3773,7 +3879,9 @@ function App() {
         critique_submitter_context_window: coercePositiveIntegerSetting(autonomousConfig.high_param_context_window, DEFAULT_CONTEXT_WINDOW),
         critique_submitter_max_tokens: coercePositiveIntegerSetting(autonomousConfig.high_param_max_tokens, DEFAULT_MAX_OUTPUT_TOKENS),
         critique_submitter_supercharge_enabled: Boolean(autonomousConfig.high_param_supercharge_enabled),
+        critique_submitter_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.high_param_supercharge_acceptance_depth),
         critique_submitter_temperature: normalizeRoleTemperature(autonomousConfig.high_param_temperature),
+        critique_submitter_max_call_seconds: normalizeRoleMaxCallSeconds(autonomousConfig.high_param_max_call_seconds),
         assistant_provider: assistantMemoryEnabled
           ? normalizeRuntimeProvider(
               autonomousConfig.assistant_provider,
@@ -3803,10 +3911,16 @@ function App() {
             )
           : 0,
         assistant_supercharge_enabled: assistantMemoryEnabled && Boolean(autonomousConfig.assistant_supercharge_enabled),
+        assistant_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(autonomousConfig.assistant_supercharge_acceptance_depth ?? autonomousConfig.validator_supercharge_acceptance_depth),
         assistant_temperature: assistantMemoryEnabled ? normalizeRoleTemperature(autonomousConfig.assistant_temperature) : null,
+        assistant_max_call_seconds: assistantMemoryEnabled ? normalizeRoleMaxCallSeconds(autonomousConfig.assistant_max_call_seconds) : null,
         allow_mathematical_proofs: !capabilities.genericMode && (autonomousConfig.allow_mathematical_proofs ?? false),
         allow_research_papers: autonomousConfig.allow_research_papers ?? true,
-        tier3_enabled: autonomousConfig.tier3_enabled ?? false
+        tier3_enabled: autonomousConfig.tier3_enabled ?? false,
+        ...buildDirectorStartFields(autonomousConfig, {
+          genericMode: capabilities.genericMode,
+          directorAvailable: capabilities.autonomousDirectorAvailable,
+        })
       });
       if (startGeneration !== autonomousLifecycleGenerationRef.current) {
         return false;
@@ -3898,7 +4012,9 @@ function App() {
       openrouter_provider: shouldResetLmState ? null : (roleConfig.openrouter_provider || null),
       lm_studio_fallback_id: lmStudioEnabled ? (roleConfig.lm_studio_fallback_id || null) : null,
       supercharge_enabled: Boolean(roleConfig.supercharge_enabled),
+      supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(roleConfig.supercharge_acceptance_depth),
       temperature: normalizeRoleTemperature(roleConfig.temperature),
+      max_call_seconds: normalizeRoleMaxCallSeconds(roleConfig.max_call_seconds),
     };
   };
 
@@ -4070,6 +4186,20 @@ function App() {
     setSelectedCritiquePaper(null);
   };
 
+  const markDirectorSolvedDismissed = (key) => {
+    if (!dismissedDirectorSolvedRef.current) {
+      dismissedDirectorSolvedRef.current = readDismissedDirectorSolved();
+    }
+    dismissedDirectorSolvedRef.current.add(key);
+    persistDismissedDirectorSolved(dismissedDirectorSolvedRef.current);
+    setDirectorSolvedNotifications(prev => prev.filter(item => item.key !== key));
+  };
+
+  const handleOpenDirectorSolvedNotification = (notification) => {
+    markDirectorSolvedDismissed(notification.key);
+    setShowDirectorSolution(true);
+  };
+
   const handleDismissProofNotification = (notificationId) => {
     setProofNotifications(prev => prev.filter(n => n.id !== notificationId));
   };
@@ -4163,6 +4293,10 @@ function App() {
   };
 
   const handleOpenCloudAccessFromCodexNotification = (notification) => {
+    if (isCustomEndpointProvider(notification?.provider)) {
+      setShowOpenAICompatibleModal(true);
+      return;
+    }
     if (isLocalServerProvider(notification?.provider)) {
       setShowVllmModal(true);
       return;
@@ -4439,6 +4573,11 @@ function App() {
     } catch (error) {
       console.debug('Failed to refresh vLLM availability:', error);
     }
+    setCredentialStatusRefreshToken((token) => token + 1);
+    await refreshConnectivityStatus();
+  };
+
+  const handleOpenAICompatibleChanged = async () => {
     setCredentialStatusRefreshToken((token) => token + 1);
     await refreshConnectivityStatus();
   };
@@ -4843,11 +4982,16 @@ function App() {
             />
           )}
           {activeTab === 'auto-brainstorms' && (
-            <BrainstormList
-              brainstorms={brainstorms}
-              onRefresh={refreshBrainstorms}
-              api={autonomousAPI}
-            />
+            <>
+              <BrainstormList
+                brainstorms={brainstorms}
+                onRefresh={refreshBrainstorms}
+                api={autonomousAPI}
+              />
+              {capabilities.autonomousDirectorAvailable && (
+                <DirectorEpisodeHistory kind="brainstorms" api={autonomousAPI} episode={autonomousStatus?.director?.episode} />
+              )}
+            </>
           )}
           {activeTab === 'auto-papers' && (
             <PaperLibrary
@@ -4865,6 +5009,9 @@ function App() {
               }}
             />
           )}
+          {activeTab === 'auto-papers' && capabilities.autonomousDirectorAvailable && (
+            <DirectorEpisodeHistory kind="papers" api={autonomousAPI} episode={autonomousStatus?.director?.episode} />
+          )}
           {activeTab === 'auto-proofs' && (
             <MathematicalProofs
               api={autonomousAPI}
@@ -4872,6 +5019,9 @@ function App() {
               selectedProofId={selectedProofScope === 'autonomous' ? selectedProofId : null}
               latestDependencyEvent={latestProofDependencyEvent}
             />
+          )}
+          {activeTab === 'auto-proofs' && capabilities.autonomousDirectorAvailable && (
+            <DirectorEpisodeHistory kind="proofs" api={autonomousAPI} episode={autonomousStatus?.director?.episode} />
           )}
           {activeTab === 'auto-final-answer' && (
             <FinalAnswerView
@@ -5145,6 +5295,12 @@ function App() {
         }}
         collapsed={workflowPanelCollapsed}
         onCollapseChange={setWorkflowPanelCollapsed}
+        directorStatus={autonomousStatus?.director || null}
+        onOpenDirectorSolution={() => setShowDirectorSolution(true)}
+      />
+      <DirectorSolutionModal
+        open={showDirectorSolution}
+        onClose={() => setShowDirectorSolution(false)}
       />
       {solutionPathSnapshot && (
         <SolutionPathModal
@@ -5215,6 +5371,11 @@ function App() {
         onCloudAccessChanged={handleCloudAccessChanged}
         reason={openRouterKeyReason}
         capabilities={capabilities}
+        openAICompatibleConfigured={Boolean(connectivityStatus?.inference?.openai_compatible?.configured)}
+        onOpenOpenAICompatible={() => {
+          handleCloseOpenRouterKeyModal();
+          setShowOpenAICompatibleModal(true);
+        }}
       />
 
       <LMStudioConnectivityModal
@@ -5232,6 +5393,13 @@ function App() {
         capabilities={capabilities}
         onChanged={handleVllmChanged}
         onRefresh={handleRefreshVllmStatus}
+      />
+
+      <OpenAICompatibleModal
+        isOpen={showOpenAICompatibleModal}
+        onClose={() => setShowOpenAICompatibleModal(false)}
+        capabilities={capabilities}
+        onChanged={handleOpenAICompatibleChanged}
       />
 
       {!syntheticLibSurface.privateSurfaceOpen ? (
@@ -5301,6 +5469,12 @@ function App() {
           transition: 'right 0.15s ease',
         }}
       >
+        <DirectorSolvedNotificationStack
+          notifications={directorSolvedNotifications}
+          onDismiss={markDirectorSolvedDismissed}
+          onOpen={handleOpenDirectorSolvedNotification}
+        />
+
         <ProofNotificationStack
           notifications={proofNotifications}
           onDismiss={handleDismissProofNotification}

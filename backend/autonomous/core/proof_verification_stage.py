@@ -316,11 +316,20 @@ class ProofVerificationProviderPause(Exception):
         self.remaining_candidates = remaining_candidates or []
 
 
+# How often a proof waiting for another check's master proof looks again.
+MASTER_PROOF_WAIT_POLL_SECONDS = 2.0
+
+
 class ProofVerificationStage:
     """Run the full proof-verification checkpoint pipeline."""
 
-    _active_sources: dict[str, str] = {}
+    # Source key -> owner tokens of every proof check running on that source.
+    # Several checks may share a source; the tokens only mark it as in use.
+    _active_sources: dict[str, set[str]] = {}
     _active_sources_lock: Optional[asyncio.Lock] = None
+    # Master proof key -> lock, so two checks on the same master theorem take
+    # turns on its saved scaffold instead of overwriting each other.
+    _master_proof_locks: dict[str, asyncio.Lock] = {}
 
     def __init__(self, solution_path_manager: Any = None) -> None:
         self._novelty_task_sequence = 0
@@ -485,10 +494,31 @@ class ProofVerificationStage:
         source_id: str,
         owner_token: str = "",
     ) -> str:
-        """Reserve a source before background execution begins."""
+        """Mark a source as in use by one more proof check.
+
+        Checks on the same source run side by side: shared writes (proof
+        records, the source's proof appendix, pruning commits) are serialized
+        where they happen, and a master proof two checks both pick is queued.
+        """
         resolved_token = owner_token or uuid.uuid4().hex
-        await cls._acquire_source(source_type, source_id, resolved_token)
+        async with cls._get_active_sources_lock():
+            source_key = cls._source_key(source_type, source_id)
+            cls._active_sources.setdefault(source_key, set()).add(resolved_token)
         return resolved_token
+
+    @classmethod
+    async def reserve_source_if_free(cls, source_type: str, source_id: str) -> str:
+        """Reserve a source only when no check runs on it; return "" otherwise.
+
+        For callers that would only repeat an identical check already running.
+        """
+        async with cls._get_active_sources_lock():
+            source_key = cls._source_key(source_type, source_id)
+            if cls._active_sources.get(source_key):
+                return ""
+            token = uuid.uuid4().hex
+            cls._active_sources[source_key] = {token}
+            return token
 
     @classmethod
     async def release_source(
@@ -498,40 +528,52 @@ class ProofVerificationStage:
         owner_token: str = "",
     ) -> bool:
         """Release a reservation only when the caller presents its owner token."""
-        return await cls._release_source(source_type, source_id, owner_token)
-
-    @classmethod
-    async def _acquire_source(
-        cls,
-        source_type: str,
-        source_id: str,
-        owner_token: str = "",
-    ) -> None:
         async with cls._get_active_sources_lock():
             source_key = cls._source_key(source_type, source_id)
-            if source_key in cls._active_sources:
-                raise RuntimeError(f"Proof verification already running for {source_type} {source_id}")
-            cls._active_sources[source_key] = owner_token or uuid.uuid4().hex
-
-    @classmethod
-    async def _release_source(
-        cls,
-        source_type: str,
-        source_id: str,
-        owner_token: str = "",
-    ) -> bool:
-        async with cls._get_active_sources_lock():
-            source_key = cls._source_key(source_type, source_id)
-            current_owner = cls._active_sources.get(source_key)
-            if current_owner is None:
+            owners = cls._active_sources.get(source_key)
+            if not owners or not owner_token or owner_token not in owners:
                 return False
-            if not owner_token or owner_token != current_owner:
-                return False
-            cls._active_sources.pop(source_key, None)
+            owners.discard(owner_token)
+            if not owners:
+                cls._active_sources.pop(source_key, None)
             return True
+
+    @classmethod
+    def _master_proof_lock(cls, key: str) -> asyncio.Lock:
+        lock = cls._master_proof_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            cls._master_proof_locks[key] = lock
+        return lock
+
+    @classmethod
+    async def _acquire_master_proof_turn(
+        cls,
+        key: str,
+        *,
+        should_stop: Optional[ShouldStopFn],
+        on_wait: Callable[[], Awaitable[None]],
+    ) -> asyncio.Lock:
+        """Wait, stop-aware, until no other check is working on this master proof."""
+        lock = cls._master_proof_lock(key)
+        announced = False
+        while True:
+            if should_stop and should_stop():
+                raise asyncio.CancelledError()
+            if not lock.locked():
+                await lock.acquire()
+                return lock
+            if not announced:
+                announced = True
+                await on_wait()
+            # Checking and acquiring without an await in between keeps the turn
+            # atomic; polling keeps the wait free of stray lock waiters.
+            await asyncio.sleep(MASTER_PROOF_WAIT_POLL_SECONDS)
 
     async def _broadcast(self, broadcast_fn: BroadcastFn, event: str, data: dict[str, Any]) -> None:
         if broadcast_fn:
+            if data.get("competitor_model") and not data.get("proof_model"):
+                data = {**data, "proof_model": data["competitor_model"]}
             semantic_events = {
                 "proof_candidate_list_review_accepted",
                 "proof_candidate_list_review_rejected",
@@ -780,7 +822,7 @@ class ProofVerificationStage:
         if any(token in text for token in ("real", "linear", "inequal", "≤", "≥", "<", ">")):
             suggestions.extend(["linarith", "polyrith"])
         if "=" in text or "decidable" in text:
-            suggestions.extend(["nativeDecide", "decide"])
+            suggestions.append("decide")
 
         deduped: list[str] = []
         for suggestion in suggestions:
@@ -1401,12 +1443,7 @@ class ProofVerificationStage:
             )
         owned_reservation_token = source_reservation_token
         if not source_reserved:
-            owned_reservation_token = uuid.uuid4().hex
-            await self._acquire_source(
-                source_type,
-                source_id,
-                owned_reservation_token,
-            )
+            owned_reservation_token = await self.reserve_source(source_type, source_id)
         try:
             base_event = {
                 "source_type": source_type,
@@ -1416,6 +1453,9 @@ class ProofVerificationStage:
                 "trigger": trigger,
                 "proof_round_index": proof_round_index,
                 "proof_max_rounds": proof_max_rounds,
+                # Live Activity names the proof model and the Validator model.
+                "proof_model": submitter_model,
+                "validator_model": validator_model,
                 **dict(proof_run_context or {}),
             }
             if system_config.lean4_enabled:
@@ -1927,8 +1967,9 @@ class ProofVerificationStage:
                     theorem_candidate=(ProofCandidate.model_validate(local_state["prepared_candidate"])
                         if local_state and local_state.get("prepared_candidate") else theorem_candidate),
                     # Attempt activity names the proof model that made the attempt.
-                    base_event={**base_event, **({"competitor_index": competitor_index,
-                                                  "competitor_model": local_model} if competition.enabled else {})},
+                    base_event={**base_event, "proof_model": local_model,
+                                **({"competitor_index": competitor_index,
+                                    "competitor_model": local_model} if competition.enabled else {})},
                     proof_label=proof_label,
                     user_prompt=(canonical_user_prompt if competitor_index else phase_a_user_prompt),
                     source_type=source_type,
@@ -2919,7 +2960,7 @@ class ProofVerificationStage:
             return result
         finally:
             if release_source_on_exit:
-                await self._release_source(
+                await self.release_source(
                     source_type,
                     source_id,
                     owned_reservation_token,
@@ -3487,13 +3528,6 @@ class ProofVerificationStage:
             source_id=source_id,
             statement=candidate.statement,
         )
-        state = await store.load(key)
-        if state is None or (state.status == "failed" and restart_if_failed):
-            state = MasterProofState(
-                master_key=key,
-                theorem_id=candidate.theorem_id,
-                statement=candidate.statement,
-            )
         solver_role_id = f"autonomous_proof_formalization_{role_suffix}"
 
         async def emit(kind: str, payload: dict[str, Any]) -> None:
@@ -3512,6 +3546,73 @@ class ProofVerificationStage:
                 },
             )
 
+        async def announce_wait() -> None:
+            await emit(
+                "waiting",
+                {
+                    "message": (
+                        "Another proof check is building this same master proof; "
+                        "this one waits its turn and then continues from the saved scaffold."
+                    ),
+                },
+            )
+
+        # Another check on the same source may be building this master proof.
+        # Take turns on its saved state; the later check resumes from it.
+        turn = await self._acquire_master_proof_turn(
+            key, should_stop=should_stop, on_wait=announce_wait
+        )
+        try:
+            state = await store.load(key)
+            if state is None or (state.status == "failed" and restart_if_failed):
+                state = MasterProofState(
+                    master_key=key,
+                    theorem_id=candidate.theorem_id,
+                    statement=candidate.statement,
+                )
+            return await self._solve_master_proof(
+                state=state,
+                store=store,
+                candidate=candidate,
+                user_prompt=user_prompt,
+                source_type=source_type,
+                source_title=source_title,
+                source_content=source_content,
+                submitter_model=submitter_model,
+                submitter_context=submitter_context,
+                submitter_max_tokens=submitter_max_tokens,
+                validator_model=validator_model,
+                validator_context=validator_context,
+                validator_max_tokens=validator_max_tokens,
+                role_suffix=role_suffix,
+                solver_role_id=solver_role_id,
+                emit=emit,
+                should_stop=should_stop,
+            )
+        finally:
+            turn.release()
+
+    async def _solve_master_proof(
+        self,
+        *,
+        state: MasterProofState,
+        store: MasterProofStore,
+        candidate: ProofCandidate,
+        user_prompt: str,
+        source_type: str,
+        source_title: str,
+        source_content: str,
+        submitter_model: str,
+        submitter_context: int,
+        submitter_max_tokens: int,
+        validator_model: str,
+        validator_context: int,
+        validator_max_tokens: int,
+        role_suffix: str,
+        solver_role_id: str,
+        emit: Callable[[str, dict[str, Any]], Awaitable[None]],
+        should_stop: ShouldStopFn,
+    ):
         max_parallel_raw = getattr(system_config, "proof_max_parallel_candidates", 6)
         solver = MasterProofSolver(
             state=state,

@@ -29,7 +29,7 @@ const PRUNED = {
   status: 'pruned',
 };
 const TRANSLATE_ALL_HINT = 'To translate your whole library in the background, use Translate all older items in '
-  + 'the Foreign Language Translation w/ Top-p window (Skills And Enhancements).';
+  + 'the Foreign Language Translation w/ Top-p window (Agent Tools).';
 
 function contextValue(translateAll = null, status = { enabled: true, state: 'translating' }) {
   return {
@@ -116,8 +116,7 @@ test('older final answers and pruned papers point to Translate all while they wa
 test('while Autonomous Research is unchecked the hint says to check it in Current runs first', async () => {
   renderLibrary(contextValue(null, { enabled: true, state: 'translating', modes: ['compiler'] }));
   const check = 'To translate your whole library in the background, check Autonomous Research in Current runs, '
-    + 'then use Translate all older items in the Foreign Language Translation w/ Top-p window (Skills And '
-    + 'Enhancements).';
+    + 'then use Translate all older items in the Foreign Language Translation w/ Top-p window (Agent Tools).';
   fireEvent.click(await screen.findByText(/Older Final Answer/));
   expect(await screen.findByText(/^Spanish translation queued/, {}, { timeout: 3000 })).toHaveTextContent(check);
 

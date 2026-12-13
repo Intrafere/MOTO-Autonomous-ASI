@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -14,7 +14,13 @@ from backend.shared.boost_manager import boost_manager
 from backend.shared.config import rag_config, system_config
 from backend.shared.embedding_readiness import check_lm_studio_embedding_ready, check_vllm_availability
 from backend.shared.lm_studio_client import lm_studio_client
-from backend.shared.subscription_providers.metadata import CLOUD_PROVIDER_IDS, LOCAL_SERVER_PROVIDER_IDS
+from backend.shared.subscription_providers.metadata import (
+    CLOUD_PROVIDER_IDS,
+    CUSTOM_ENDPOINT_PROVIDER_IDS,
+    LOCAL_SERVER_PROVIDER_IDS,
+)
+from backend.shared.subscription_providers.registry import openai_compatible_client
+from backend.shared.proof_search.models import default_proof_search_corpora
 from backend.shared.proof_search.search_service import proof_search_service
 from backend.shared.proof_search.assistant_coordinator import assistant_proof_search_coordinator
 from backend.shared.runtime_settings import (
@@ -36,6 +42,37 @@ class ConnectivityToggleRequest(BaseModel):
     syntheticlib4_enabled: bool | None = None
     agent_conversation_memory_enabled: bool | None = None
     wolfram_alpha_enabled: bool | None = None
+
+
+class _BackgroundStatus:
+    """Last result of a status probe that contacts a local server, refreshed off the request path.
+
+    The status route is a fast lane: it only reads this in-memory value. Each read
+    starts one refresh when none is running, so the following poll sees the newer result.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        probe: Callable[[], Awaitable[dict[str, Any]]],
+        starting: dict[str, Any],
+    ) -> None:
+        self._name = name
+        self._probe = probe
+        self._starting = starting
+        self._value: dict[str, Any] | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    def read(self) -> dict[str, Any]:
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._refresh())
+        return dict(self._value if self._value is not None else self._starting)
+
+    async def _refresh(self) -> None:
+        try:
+            self._value = await self._probe()
+        except Exception as exc:
+            logger.warning("Connectivity %s status refresh failed: %s", self._name, type(exc).__name__)
 
 
 async def _lm_studio_status() -> dict[str, Any]:
@@ -99,6 +136,77 @@ async def _vllm_status() -> dict[str, Any]:
     return {"status": "ACTIVE" if active else "inactive", "active": active, **availability}
 
 
+_lm_studio_snapshot = _BackgroundStatus(
+    "LM Studio",
+    lambda: _lm_studio_status(),
+    {
+        "status": "starting",
+        "active": False,
+        "available": False,
+        "model_count": 0,
+        "models": [],
+        "has_embedding_model": False,
+        "embedding_ready": False,
+        "message": "Checking LM Studio.",
+    },
+)
+_vllm_snapshot = _BackgroundStatus(
+    "vLLM",
+    lambda: _vllm_status(),
+    {
+        "status": "starting",
+        "active": False,
+        "configured": False,
+        "available": False,
+        "model_count": 0,
+        "models": [],
+        "has_usable_chat_model": False,
+        "has_embedding_model": False,
+        "embedding_ready": False,
+        "message": "Checking the vLLM servers.",
+    },
+)
+
+
+async def _cached_lm_studio_status() -> dict[str, Any]:
+    if system_config.generic_mode:
+        return await _lm_studio_status()
+    return _lm_studio_snapshot.read()
+
+
+async def _cached_vllm_status() -> dict[str, Any]:
+    if system_config.generic_mode:
+        return await _vllm_status()
+    return _vllm_snapshot.read()
+
+
+def _openai_compatible_status() -> dict[str, Any]:
+    """Saved endpoint setup only; never contacts an endpoint."""
+    if system_config.generic_mode:
+        return {
+            "status": "inactive",
+            "active": False,
+            "configured": False,
+            "endpoint_count": 0,
+            "model_count": 0,
+            "message": "OpenAI-compatible endpoints are disabled in hosted/generic mode.",
+        }
+    try:
+        endpoints = openai_compatible_client.endpoints()
+    except Exception as exc:
+        logger.warning("Connectivity OpenAI-compatible status failed: %s", type(exc).__name__)
+        endpoints = ()
+    model_count = sum(len(endpoint.models) for endpoint in endpoints)
+    active = bool(endpoints) and model_count > 0
+    return {
+        "status": "ACTIVE" if active else "inactive",
+        "active": active,
+        "configured": bool(endpoints),
+        "endpoint_count": len(endpoints),
+        "model_count": model_count,
+    }
+
+
 async def _openrouter_oauth_status() -> dict[str, Any]:
     try:
         cloud_status = await get_cloud_access_status()
@@ -110,7 +218,7 @@ async def _openrouter_oauth_status() -> dict[str, Any]:
     oauth_configured = any(
         bool((providers.get(provider_id) or {}).get("configured"))
         for provider_id in CLOUD_PROVIDER_IDS
-        if provider_id not in LOCAL_SERVER_PROVIDER_IDS
+        if provider_id not in LOCAL_SERVER_PROVIDER_IDS and provider_id not in CUSTOM_ENDPOINT_PROVIDER_IDS
     )
     active = openrouter_configured or oauth_configured
     return {
@@ -120,6 +228,20 @@ async def _openrouter_oauth_status() -> dict[str, Any]:
         "oauth_configured": oauth_configured,
         "providers": providers,
     }
+
+
+def _indexed_corpus_counts() -> dict[str, int] | None:
+    """Return in-memory indexed record counts for the enabled corpora, or None before the first count.
+
+    Never walks the proof stores or rebuilds the index on the request path; it
+    schedules that freshness check in the background for the next poll.
+    """
+    proof_search_service.refresh_corpus_counts_in_background()
+    counts = proof_search_service.cached_corpus_counts()
+    if counts is None:
+        return None
+    enabled = set(default_proof_search_corpora())
+    return {corpus: count for corpus, count in counts.items() if corpus in enabled}
 
 
 async def _syntheticlib4_status() -> dict[str, Any]:
@@ -140,13 +262,28 @@ async def _syntheticlib4_status() -> dict[str, Any]:
             "ready": False,
             "message": "SyntheticLib4 proof-corpus retrieval is disabled for new runs.",
         }
+    corpus_counts = _indexed_corpus_counts()
+    index_failure = proof_search_service.corpus_count_refresh_failure()
+    if index_failure is not None:
+        return {
+            "status": "error",
+            "enabled": True,
+            "ready": False,
+            "message": f"SyntheticLib4 status failed: {index_failure}",
+        }
+    if corpus_counts is None:
+        return {
+            "status": "starting",
+            "enabled": True,
+            "ready": False,
+            "message": "Checking the SyntheticLib4 proof-search index.",
+        }
     try:
-        account_status, manifest, proof_count, validation, overview = await asyncio.gather(
+        account_status, manifest, proof_count, validation = await asyncio.gather(
             asyncio.to_thread(syntheticlib4_client.get_status),
             asyncio.to_thread(syntheticlib4_client.get_release_manifest),
             asyncio.to_thread(lambda: len(syntheticlib4_client.load_proof_metadata())),
             asyncio.to_thread(syntheticlib4_client.validate_local_snapshot),
-            proof_search_service.overview(),
         )
     except Exception as exc:
         return {
@@ -155,11 +292,7 @@ async def _syntheticlib4_status() -> dict[str, Any]:
             "ready": False,
             "message": f"SyntheticLib4 status failed: {exc}",
         }
-    synthetic_corpus = next(
-        (corpus for corpus in overview.corpora if corpus.get("id") == "syntheticlib4"),
-        {},
-    )
-    indexed_records = int(synthetic_corpus.get("count") or 0)
+    indexed_records = int(corpus_counts.get("syntheticlib4") or 0)
     validation_ok = bool(validation.get("valid", False))
     ready = proof_count > 0 and validation_ok and indexed_records > 0
     outdated = _syntheticlib4_is_outdated(account_status, ready=ready)
@@ -247,20 +380,26 @@ async def _agent_conversation_memory_status() -> dict[str, Any]:
             "ready": False,
             "message": "Local agent proof/history memory is disabled for new runs.",
         }
-    try:
-        overview = await proof_search_service.overview()
-    except Exception as exc:
+    corpus_counts = _indexed_corpus_counts()
+    index_failure = proof_search_service.corpus_count_refresh_failure()
+    if index_failure is not None:
         return {
             "status": "error",
             "enabled": True,
             "ready": False,
-            "message": f"Local agent proof/history memory status failed: {exc}",
+            "message": f"Local agent proof/history memory status failed: {index_failure}",
         }
-    local_corpora = {"moto", "manual", "leanoj"}
+    if corpus_counts is None:
+        return {
+            "status": "ready",
+            "enabled": True,
+            "ready": True,
+            "message": "All stored proofs in memory are ready for AI proof-search retrieval.",
+        }
     local_counts = {
-        str(corpus.get("id")): int(corpus.get("count") or 0)
-        for corpus in overview.corpora
-        if corpus.get("id") in local_corpora
+        corpus: count
+        for corpus, count in corpus_counts.items()
+        if corpus in {"moto", "manual", "leanoj"}
     }
     return {
         "status": "ready",
@@ -328,8 +467,8 @@ async def get_connectivity_status() -> dict[str, Any]:
     """Return non-secret provider and optional-skill connectivity state."""
     openrouter_oauth, lm_studio, vllm, syntheticlib4, agent_memory = await asyncio.gather(
         _openrouter_oauth_status(),
-        _lm_studio_status(),
-        _vllm_status(),
+        _cached_lm_studio_status(),
+        _cached_vllm_status(),
         _syntheticlib4_status(),
         _agent_conversation_memory_status(),
     )
@@ -340,6 +479,7 @@ async def get_connectivity_status() -> dict[str, Any]:
             "openrouter_oauth": openrouter_oauth,
             "lm_studio": lm_studio,
             "vllm": vllm,
+            "openai_compatible": _openai_compatible_status(),
         },
         "skills": {
             "syntheticlib4": syntheticlib4,

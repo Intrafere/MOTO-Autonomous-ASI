@@ -61,8 +61,6 @@ export const contextLabel = (revision) => {
     : `verified proofs at revision ${revision}`;
 };
 
-/** Supercharge runs four candidate calls plus one synthesis call per answer. */
-const SUPERCHARGE_CALLS = 5;
 
 /**
  * 95% Wilson score interval for a solve rate. With few problems the true rate
@@ -186,8 +184,8 @@ export function buildBenchmarkStats(records = []) {
     const failed = started.filter((row) => COMPLETED_LOSSES.has(row.outcome));
     const finished = [...verified, ...failed];
     const firstStart = Math.min(...started.map((row) => timeOf(row.started_at) ?? Infinity), Infinity);
-    // Calls per attempt come from recorded calls; older rows fall back to the
-    // fixed Supercharge call count, and otherwise stay unknown.
+    // Calls per attempt come only from recorded calls; rows without them stay
+    // unknown (a Supercharge answer's call count varies with its depth and rejections).
     const counted = started.filter((row) => row.model_calls != null && row.attempts_consumed > 0);
     const countedAttempts = counted.reduce((total, row) => total + row.attempts_consumed, 0);
     const recordedCalls = countedAttempts
@@ -204,8 +202,7 @@ export function buildBenchmarkStats(records = []) {
       solveRange: wilsonInterval(verified.length, finished.length),
       match: matchCounts(verified),
       modelCalls: sumKnown(started, 'model_calls'),
-      callsPerAttempt: recordedCalls ?? (lane.route?.supercharge ? SUPERCHARGE_CALLS : null),
-      callsPerAttemptRecorded: recordedCalls != null,
+      callsPerAttempt: recordedCalls,
       averageAttempts: finished.length
         ? finished.reduce((total, row) => total + (row.attempts_consumed || 0), 0) / finished.length
         : null,

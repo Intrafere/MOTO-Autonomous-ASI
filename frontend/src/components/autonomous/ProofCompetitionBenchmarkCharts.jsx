@@ -204,7 +204,7 @@ function LaneChart({ stats, tooltip }) {
       {lanes.map((lane) => {
         const rate = formatPercent(lane.solveRate);
         const calls = lane.callsPerAttempt == null ? null
-          : `${Number.isInteger(lane.callsPerAttempt) ? lane.callsPerAttempt : lane.callsPerAttempt.toFixed(1)} model ${lane.callsPerAttempt === 1 ? 'call' : 'calls'} per attempt${lane.callsPerAttemptRecorded ? '' : ' (Supercharge)'}`;
+          : `${Number.isInteger(lane.callsPerAttempt) ? lane.callsPerAttempt : lane.callsPerAttempt.toFixed(1)} model ${lane.callsPerAttempt === 1 ? 'call' : 'calls'} per attempt`;
         return <div className="pcb-row pcb-lane-row" key={lane.key}>
           <div className="pcb-row-label">
             <strong><span className={`pcb-swatch pcb-role-${lane.slot}`} aria-hidden="true" />{lane.role}</strong>

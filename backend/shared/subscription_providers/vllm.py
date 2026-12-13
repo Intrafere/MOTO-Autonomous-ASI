@@ -31,6 +31,7 @@ from backend.shared.secret_store import SecretStoreError
 from backend.shared.subscription_providers.api_key_client import (
     RetryCallback,
     SubscriptionApiKeyClient,
+    chat_base_url_for_call,
     moto_user_agent,
 )
 from backend.shared.subscription_providers.errors import (
@@ -46,6 +47,12 @@ from backend.shared.subscription_providers.profile import (
     ApiKeyProviderSettings,
     EndpointRegion,
 )
+from backend.shared.subscription_providers.reasoning_style import (
+    EFFORT_ALIASES,
+    EFFORT_LEVELS,
+    choose_effort,
+    normalize_efforts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +63,13 @@ VLLM_BASE_URL_ENV_VAR = "MOTO_VLLM_BASE_URL"
 MAX_VLLM_SERVERS = 8
 SETUP_LOCATION = "Inference Connectivity > vLLM"
 TOOLS_UNSUPPORTED_CODE = "tools_unsupported"
+# How each served model takes a reasoning setting; "none" sends nothing.
+REASONING_STYLES = ("none", "reasoning_effort", "reasoning_object", "thinking_switch")
+LEVEL_REASONING_STYLES = ("reasoning_effort", "reasoning_object")
+# chat_template_kwargs switch names: Qwen3 hybrid / GLM use "enable_thinking", DeepSeek V3.1+ "thinking".
+THINKING_KEYS = ("enable_thinking", "thinking")
+MAX_MODEL_SETTINGS = 64
+MAX_MODEL_ID_CHARS = 300
 # Tokens left for the answer below which a too-large request is not worth resending.
 _MIN_REFIT_OUTPUT_TOKENS = 512
 _REFIT_SAFETY_TOKENS = 32
@@ -140,12 +154,87 @@ def normalize_vllm_servers(raw_servers: Any) -> Tuple[str, ...]:
 
 
 @dataclass(frozen=True)
+class VllmModelSettings:
+    """How one served model takes a reasoning setting (kept even while it is not served)."""
+
+    model_id: str
+    reasoning_style: str = "none"
+    # Accepted levels, lowest to highest (level styles only).
+    reasoning_efforts: Tuple[str, ...] = ()
+    # The chat_template_kwargs switch name (thinking_switch only).
+    thinking_key: str = ""
+
+    def to_payload(self) -> Dict[str, Any]:
+        return {
+            "model_id": self.model_id,
+            "reasoning_style": self.reasoning_style,
+            "reasoning_efforts": list(self.reasoning_efforts),
+            "thinking_key": self.thinking_key,
+        }
+
+
+def normalize_vllm_model_setting(raw: Any) -> VllmModelSettings:
+    """Validate one model's reasoning settings or raise ``ValueError``."""
+    if not isinstance(raw, dict):
+        raise ValueError("Each vLLM model setting must be an object.")
+    model_id = str(raw.get("model_id") or "").strip()
+    if not model_id:
+        raise ValueError("Each vLLM model setting needs the model id the server serves.")
+    if len(model_id) > MAX_MODEL_ID_CHARS:
+        raise ValueError(f"A vLLM model id may be at most {MAX_MODEL_ID_CHARS} characters.")
+    style = str(raw.get("reasoning_style") or "none").strip().lower()
+    if style not in REASONING_STYLES:
+        raise ValueError(f"Reasoning style for '{model_id}' must be one of: {', '.join(REASONING_STYLES)}.")
+    if style in LEVEL_REASONING_STYLES:
+        return VllmModelSettings(model_id, style, normalize_efforts(raw.get("reasoning_efforts")))
+    if style == "thinking_switch":
+        key = str(raw.get("thinking_key") or THINKING_KEYS[0]).strip()
+        if key not in THINKING_KEYS:
+            raise ValueError(f"The thinking switch for '{model_id}' must be one of: {', '.join(THINKING_KEYS)}.")
+        return VllmModelSettings(model_id, style, (), key)
+    return VllmModelSettings(model_id)
+
+
+def normalize_vllm_model_settings(raw_settings: Any) -> Tuple[VllmModelSettings, ...]:
+    """Validate a user-entered list; models left on "none" are not stored."""
+    if not isinstance(raw_settings, (list, tuple)):
+        raise ValueError("vLLM model settings must be a list.")
+    settings: List[VllmModelSettings] = []
+    seen: set = set()
+    for raw in raw_settings:
+        item = normalize_vllm_model_setting(raw)
+        if item.model_id in seen:
+            raise ValueError(f"'{item.model_id}' has reasoning settings listed twice.")
+        seen.add(item.model_id)
+        if item.reasoning_style != "none":
+            settings.append(item)
+    if len(settings) > MAX_MODEL_SETTINGS:
+        raise ValueError(f"MOTO keeps reasoning settings for up to {MAX_MODEL_SETTINGS} vLLM models.")
+    return tuple(settings)
+
+
+def _load_vllm_model_settings(raw_settings: Any) -> Tuple[VllmModelSettings, ...]:
+    """Read saved settings, dropping (and logging) entries that no longer validate."""
+    settings: List[VllmModelSettings] = []
+    for raw in raw_settings if isinstance(raw_settings, list) else []:
+        try:
+            item = normalize_vllm_model_setting(raw)
+        except ValueError as exc:
+            logger.warning("Ignoring a saved vLLM model setting: %s", exc)
+            continue
+        if item.reasoning_style != "none" and all(existing.model_id != item.model_id for existing in settings):
+            settings.append(item)
+    return tuple(settings[:MAX_MODEL_SETTINGS])
+
+
+@dataclass(frozen=True)
 class VllmConfig:
     servers: Tuple[str, ...] = ()
     embedding_model: str = ""
     embedding_server: str = ""
     # Every served model that answered an embedding request when last tested.
     embedding_models: Tuple[str, ...] = ()
+    model_settings: Tuple[VllmModelSettings, ...] = ()
 
     def to_payload(self) -> Dict[str, Any]:
         return {
@@ -153,6 +242,7 @@ class VllmConfig:
             "embedding_model": self.embedding_model,
             "embedding_server": self.embedding_server,
             "embedding_models": list(self.embedding_models),
+            "model_settings": [item.to_payload() for item in self.model_settings],
         }
 
 
@@ -195,6 +285,43 @@ class VllmProbeResult:
 
 class VllmProfile(ApiKeyProviderProfile):
     """Request shaping and error classification for vLLM's OpenAI-compatible server."""
+
+    def __init__(self, settings: ApiKeyProviderSettings) -> None:
+        super().__init__(settings)
+        self.client: Optional["VllmClient"] = None
+
+    def _model(self, model: str) -> Optional[VllmModelSettings]:
+        return self.client.model_settings(model) if self.client is not None else None
+
+    def normalize_reasoning_effort(self, reasoning_effort: Optional[str], *, model: str) -> Optional[str]:
+        """Level styles: ``auto`` is the highest listed level, a chosen level is never raised.
+
+        A thinking switch returns "on" or "off" (not effort levels, so the Auto
+        step-down never changes it), or None when the role asks for nothing.
+        """
+        settings = self._model(model)
+        if settings is None or settings.reasoning_style == "none":
+            return None
+        if settings.reasoning_style == "thinking_switch":
+            value = str(reasoning_effort or "").strip().lower()
+            if not value:
+                return None
+            return "off" if EFFORT_ALIASES.get(value, value) == "none" else "on"
+        return choose_effort(settings.reasoning_efforts, reasoning_effort)
+
+    def apply_reasoning(self, payload: Dict[str, Any], effort: Optional[str], *, model: str, wire: str) -> None:
+        settings = self._model(model)
+        if not effort or settings is None:
+            return
+        if settings.reasoning_style == "reasoning_effort":
+            payload["reasoning_effort"] = effort
+        elif settings.reasoning_style == "reasoning_object":
+            payload["reasoning"] = {"effort": effort}
+        elif settings.reasoning_style == "thinking_switch" and effort in {"on", "off"}:
+            existing = payload.get("chat_template_kwargs")
+            kwargs = dict(existing) if isinstance(existing, dict) else {}
+            kwargs[settings.thinking_key] = effort == "on"
+            payload["chat_template_kwargs"] = kwargs
 
     def apply_stream_options(self, payload: Dict[str, Any]) -> None:
         # Token accounting needs the usage chunk, which vLLM sends only on request.
@@ -310,13 +437,25 @@ class VllmClient(SubscriptionApiKeyClient):
     MAX_EMBEDDING_RETRY_DELAY = 15.0
     # A server restarted with tool calling enabled gets tools offered again after this.
     TOOLS_RECHECK_SECONDS = 600.0
+    # A server whose call failed to connect is passed over for this long while another
+    # server serves the same model.
+    FAILED_SERVER_AVOID_SECONDS = 30.0
 
-    def __init__(self, profile: ApiKeyProviderProfile) -> None:
+    def __init__(self, profile: VllmProfile) -> None:
         super().__init__(profile)
+        profile.client = self
         self._config: Optional[VllmConfig] = None
         # Data root the cached settings were read from; a rebound root reloads them.
         self._config_root = ""
-        self._model_servers: Dict[str, str] = {}
+        # model -> every configured server that serves it, in configured order.
+        self._model_servers: Dict[str, Tuple[str, ...]] = {}
+        # server -> completions in flight, and when a call to it last failed to connect.
+        self._in_flight: Dict[str, int] = {}
+        self._server_failed_at: Dict[str, float] = {}
+        # model -> rotating start for ties, so idle servers take turns.
+        self._next_pick: Dict[str, int] = {}
+        # Background refresh of stale routes, so a server that came up later is used.
+        self._route_refresh: Optional[asyncio.Task] = None
         self._model_context: Dict[str, int] = {}
         self._discovery: Dict[str, VllmServerProbe] = {}
         self._discovered_at = 0.0
@@ -390,6 +529,7 @@ class VllmClient(SubscriptionApiKeyClient):
                 embedding_models=tuple(
                     str(item) for item in (stored.get("embedding_models") or []) if isinstance(item, str) and item
                 ),
+                model_settings=_load_vllm_model_settings(stored.get("model_settings")),
             )
         env_servers = self._env_servers()
         if env_servers:
@@ -398,11 +538,15 @@ class VllmClient(SubscriptionApiKeyClient):
                 embedding_model=self._config.embedding_model,
                 embedding_server=self._config.embedding_server,
                 embedding_models=self._config.embedding_models,
+                model_settings=self._config.model_settings,
             )
         return self._config
 
     def servers(self) -> Tuple[str, ...]:
         return self.config().servers
+
+    def model_settings(self, model: str) -> Optional[VllmModelSettings]:
+        return next((item for item in self.config().model_settings if item.model_id == model), None)
 
     @property
     def base_url(self) -> str:
@@ -411,6 +555,8 @@ class VllmClient(SubscriptionApiKeyClient):
 
     def _forget_discovery(self) -> None:
         self._model_servers.clear()
+        self._server_failed_at.clear()
+        self._next_pick.clear()
         self._model_context.clear()
         self._discovery = {}
         self._discovered_at = 0.0
@@ -452,6 +598,10 @@ class VllmClient(SubscriptionApiKeyClient):
             "embedding_configured": has_embedding,
             "default_server": DEFAULT_VLLM_BASE_URL,
             "max_servers": MAX_VLLM_SERVERS,
+            "model_settings": [item.to_payload() for item in config.model_settings],
+            "reasoning_styles": list(REASONING_STYLES),
+            "effort_levels": list(EFFORT_LEVELS),
+            "thinking_keys": list(THINKING_KEYS),
         }
 
     # --- headers ----------------------------------------------------------------------
@@ -530,22 +680,27 @@ class VllmClient(SubscriptionApiKeyClient):
 
     def _apply_discovery(self, probes: List[VllmServerProbe]) -> None:
         embedding_models = set(self.config().embedding_models)
-        model_servers: Dict[str, str] = {}
+        routes: Dict[str, set[str]] = {}
         model_context: Dict[str, int] = {}
         for probe in probes:
             for model in probe.models:
                 if model["id"] in embedding_models:
                     model["kind"] = "embedding"
-                model_servers.setdefault(model["id"], probe.url)
+                routes.setdefault(model["id"], set()).add(probe.url)
                 if model.get("context_length"):
                     model_context.setdefault(model["id"], int(model["context_length"]))
         # A server that is briefly down keeps the routes learned while it was up; a
         # server that answered is trusted about what it no longer serves.
         unreachable = {probe.url for probe in probes if not probe.reachable}
-        for model_id, server in self._model_servers.items():
-            if server in unreachable:
-                model_servers.setdefault(model_id, server)
-        self._model_servers = model_servers
+        for model_id, servers in self._model_servers.items():
+            for server in servers:
+                if server in unreachable:
+                    routes.setdefault(model_id, set()).add(server)
+        order = {probe.url: index for index, probe in enumerate(probes)}
+        self._model_servers = {
+            model_id: tuple(sorted(servers, key=lambda server: order.get(server, len(order))))
+            for model_id, servers in routes.items()
+        }
         self._model_context = {**self._model_context, **model_context}
         self._discovery = {probe.url: probe for probe in probes}
         self._discovered_at = time.monotonic()
@@ -582,15 +737,21 @@ class VllmClient(SubscriptionApiKeyClient):
         )
 
     def _model_record(self, model: Dict[str, Any]) -> Dict[str, Any]:
+        settings = self.model_settings(model["id"]) or VllmModelSettings(model["id"])
+        metadata: Dict[str, Any] = {
+            "source": self.provider_id,
+            "server": model["server"],
+            "supports_reasoning_effort": settings.reasoning_style != "none",
+            "reasoning_style": settings.reasoning_style,
+            "reasoning_efforts": list(settings.reasoning_efforts),
+        }
+        if settings.reasoning_style == "thinking_switch":
+            metadata["thinking_key"] = settings.thinking_key
         record: Dict[str, Any] = {
             "id": model["id"],
             "name": model["id"],
             "pricing": {"prompt": "local", "completion": "local"},
-            "provider_metadata": {
-                "source": self.provider_id,
-                "server": model["server"],
-                "supports_reasoning_effort": False,
-            },
+            "provider_metadata": metadata,
         }
         if model.get("context_length"):
             record["context_length"] = int(model["context_length"])
@@ -707,8 +868,16 @@ class VllmClient(SubscriptionApiKeyClient):
         api_key: Optional[str] = None,
         clear_api_key: bool = False,
         embedding_model: str = "",
+        model_settings: Any = None,
     ) -> VllmProbeResult:
-        """Validate the servers, then store them (and a new API key when one is given)."""
+        """Validate the servers, then store them (and a new API key when one is given).
+
+        ``model_settings`` None keeps the saved per-model reasoning settings; a list replaces them.
+        """
+        settings = (
+            self.config().model_settings if model_settings is None
+            else normalize_vllm_model_settings(model_settings)
+        )
         candidate_key = (api_key or "").strip() or None
         if candidate_key is None and not clear_api_key:
             candidate_key = self._load_api_key()
@@ -722,21 +891,67 @@ class VllmClient(SubscriptionApiKeyClient):
             embedding_model=result.embedding_model,
             embedding_server=result.embedding_server,
             embedding_models=tuple(model["id"] for model in result.embedding_models),
+            model_settings=settings,
         ))
         self._apply_discovery(result.servers)
         return result
 
     # --- completions --------------------------------------------------------------------
+    def _routes_for_model(self, model: str) -> Tuple[str, ...]:
+        configured = set(self.servers())
+        return tuple(server for server in self._model_servers.get(model, ()) if server in configured)
+
+    def _pick_server(self, model: str, servers: Tuple[str, ...]) -> str:
+        """Choose the server with the fewest calls in flight, passing over recently failed ones.
+
+        Idle servers take turns, so calls made one after another still spread over
+        every server that serves the model.
+        """
+        if len(servers) == 1:
+            return servers[0]
+        now = time.monotonic()
+        healthy = [
+            server
+            for server in servers
+            if now - self._server_failed_at.get(server, float("-inf")) >= self.FAILED_SERVER_AVOID_SECONDS
+        ]
+        candidates = healthy or list(servers)
+        start = self._next_pick.get(model, 0) % len(candidates)
+        rotated = candidates[start:] + candidates[:start]
+        chosen = min(rotated, key=lambda server: self._in_flight.get(server, 0))
+        self._next_pick[model] = start + 1
+        return chosen
+
+    def _refresh_stale_routes(self) -> None:
+        """Rediscover in the background once routes are older than the discovery TTL.
+
+        Servers that were down or still loading at the last discovery join their
+        model's routes this way; the current call never waits for it.
+        """
+        if time.monotonic() - self._discovered_at < self.DISCOVERY_TTL_SECONDS:
+            return
+        if self._route_refresh is not None and not self._route_refresh.done():
+            return
+
+        async def refresh() -> None:
+            try:
+                await self.discover()
+            except Exception as exc:  # A failed refresh keeps the routes already known.
+                logger.debug("vLLM route refresh failed: %s", type(exc).__name__)
+
+        self._route_refresh = asyncio.create_task(refresh())
+
     async def _server_for_model(self, model: str) -> str:
         if not self.servers():
             raise self._not_configured()
-        server = self._model_servers.get(model)
-        if server in self.servers():
-            return server
+        servers = self._routes_for_model(model)
+        if servers:
+            self._refresh_stale_routes()
+            return self._pick_server(model, servers)
         discovery = await self.discover(force=True)
-        server = self._model_servers.get(model)
-        if server:
-            return server
+        servers = self._routes_for_model(model)
+        if servers:
+            return self._pick_server(model, servers)
         unreachable = [probe for probe in discovery.values() if not probe.reachable]
         if unreachable:
             # The model may live on a server that is down: a retryable connection failure.
@@ -802,10 +1017,8 @@ class VllmClient(SubscriptionApiKeyClient):
         }
         refitted = False
         while True:
-            # Set per send: a setup saved while this call waited clears learned routes.
-            self._chat_base_urls[model] = server
             try:
-                return await super().generate_completion(**request)
+                return await self._complete_on_server(server, request)
             except SubscriptionParameterRejectedError as exc:
                 if exc.error_code != TOOLS_UNSUPPORTED_CODE or not request["tools"]:
                     raise
@@ -830,6 +1043,32 @@ class VllmClient(SubscriptionApiKeyClient):
                 )
                 refitted = True
                 request["max_tokens"] = room
+
+    async def _complete_on_server(self, server: str, request: Dict[str, Any]) -> Dict[str, Any]:
+        """Send one completion to ``server``, counting it as in flight there while it runs."""
+        self._in_flight[server] = self._in_flight.get(server, 0) + 1
+        try:
+            with chat_base_url_for_call(server):
+                result = await super().generate_completion(**request)
+        except SubscriptionRequestError as exc:
+            status = exc.status_code
+            if (
+                type(exc) is SubscriptionRequestError
+                and exc.error_code != "invalid_model"
+                and (status is None or status >= 500)
+            ):
+                # The server did not answer or kept failing (not a rejected request): let
+                # the model's other servers take the next calls for a while.
+                self._server_failed_at[server] = time.monotonic()
+            raise
+        finally:
+            remaining = self._in_flight.get(server, 1) - 1
+            if remaining > 0:
+                self._in_flight[server] = remaining
+            else:
+                self._in_flight.pop(server, None)
+        self._server_failed_at.pop(server, None)
+        return result
 
     # --- embeddings ---------------------------------------------------------------------
     def embedding_target(self) -> Optional[Tuple[str, str]]:

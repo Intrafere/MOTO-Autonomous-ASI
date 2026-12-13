@@ -14,7 +14,7 @@ const SERVICE_WAITS = {
     chip: 'Needs repair',
     chipModifier: 'error',
     text: () => `${AUTO_TRANSLATE_NAME} is paused until its translator settings are repaired. `
-      + `Open ${AUTO_TRANSLATE_NAME} from the Skills And Enhancements panel.`,
+      + `Open ${AUTO_TRANSLATE_NAME} from the Agent Tools panel.`,
   },
   paused: {
     variant: 'paused',
@@ -27,7 +27,7 @@ const SERVICE_WAITS = {
     chip: 'Needs translator models',
     chipModifier: 'waiting',
     text: (subject) => `${subject} is waiting for the translator models to be set up in ${AUTO_TRANSLATE_NAME}. `
-      + `Open ${AUTO_TRANSLATE_NAME} from the Skills And Enhancements panel.`,
+      + `Open ${AUTO_TRANSLATE_NAME} from the Agent Tools panel.`,
   },
   waiting_for_credits: {
     variant: 'paused',
@@ -37,7 +37,7 @@ const SERVICE_WAITS = {
   },
 };
 
-const TRANSLATE_ALL_WINDOW = `Translate all older items in the ${AUTO_TRANSLATE_NAME} window (Skills And Enhancements)`;
+const TRANSLATE_ALL_WINDOW = `Translate all older items in the ${AUTO_TRANSLATE_NAME} window (Agent Tools)`;
 
 // What a waiting translation waits for when the service itself is not translating, or null.
 export function translationServiceWait(state) {

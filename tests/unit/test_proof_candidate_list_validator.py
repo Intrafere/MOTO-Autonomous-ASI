@@ -220,6 +220,43 @@ class ProofCandidateListValidatorAsyncTests(unittest.IsolatedAsyncioTestCase):
             "proof_list_val_001_repair",
         )
 
+    async def test_validate_repairs_an_empty_reply(self):
+        repaired = {
+            "results": [
+                {
+                    "theorem_id": candidate.theorem_id,
+                    "decision": "approve_novel",
+                    "reasoning": "Novel.",
+                }
+                for candidate in self.candidates
+            ],
+            "feedback": "Repaired.",
+        }
+        generate = AsyncMock(
+            side_effect=[
+                {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+                self._response(repaired),
+            ]
+        )
+        with patch(
+            "backend.autonomous.agents.proof_candidate_list_validator."
+            "api_client_manager.generate_completion",
+            new=generate,
+        ):
+            validation = await self.validator.validate(
+                user_prompt="Solve.",
+                source_type="paper",
+                source_id="paper-1",
+                source_title="Paper",
+                candidates=self.candidates,
+            )
+
+        self.assertEqual(validation.feedback, "Repaired.")
+        self.assertEqual(generate.await_count, 2)
+        repair_text = generate.await_args_list[1].kwargs["messages"][-1]["content"]
+        self.assertIn("reached its output limit before writing any answer", repair_text)
+        self.assertIn("Think more briefly", repair_text)
+
     async def test_validate_repair_exhaustion_raises_contract_error(self):
         generate = AsyncMock(
             side_effect=[

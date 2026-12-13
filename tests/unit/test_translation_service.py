@@ -575,8 +575,9 @@ async def test_status_snapshot_shape_matches_contract(harness):
         await service.register_documents("es", True, [_doc()])
         snapshot = service.status_snapshot()
         assert set(snapshot) == {
-            "success", "enabled", "paused", "batch_translation", "modes", "max_parallel_jobs", "state",
-            "status_label", "message", "generation", "languages", "queue", "active", "repair",
+            "success", "enabled", "paused", "batch_translation", "modes", "max_parallel_jobs",
+            "parallel_jobs_unlimited", "state", "status_label", "message", "generation", "languages", "queue",
+            "active", "repair",
             "translate_all", "usage", "recent_activity",
         }
         assert snapshot["modes"] == ["autonomous", "aggregator", "compiler"]
@@ -2678,6 +2679,33 @@ async def test_batch_translation_runs_as_many_jobs_as_cloud_models_allow(harness
         assert await _blocked_jobs(harness, service, 4) == 2
         await wait_until(lambda: not service._jobs and service.status_snapshot()["state"] == "idle")
         assert harness.fake.max_in_flight == 2
+    finally:
+        await service.shutdown()
+
+
+async def test_batch_translation_with_vllm_runs_every_waiting_job_at_once(harness, monkeypatch):
+    monkeypatch.setattr(system_config, "max_model_concurrency_per_model", 2)
+    served = _role("served-model", provider="vllm")
+    service = await harness.start(_settings(translator=served, validator=served, batch=True))
+    try:
+        snapshot = service.status_snapshot()
+        assert snapshot["parallel_jobs_unlimited"] is True
+        assert await _blocked_jobs(harness, service, 6) == 6
+        await wait_until(lambda: not service._jobs and service.status_snapshot()["state"] == "idle")
+        assert harness.fake.max_in_flight == 6
+    finally:
+        await service.shutdown()
+
+
+async def test_a_cloud_validator_still_limits_a_vllm_translator(harness, monkeypatch):
+    monkeypatch.setattr(system_config, "max_model_concurrency_per_model", 2)
+    service = await harness.start(
+        _settings(translator=_role("served-model", provider="vllm"), validator=_role(), batch=True)
+    )
+    try:
+        snapshot = service.status_snapshot()
+        assert snapshot["max_parallel_jobs"] == 2
+        assert snapshot["parallel_jobs_unlimited"] is False
     finally:
         await service.shutdown()
 

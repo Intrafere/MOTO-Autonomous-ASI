@@ -11,7 +11,7 @@ Developer mode is a hidden frontend switch toggled by pressing `Shift + Z + X` (
 
 Known gated surfaces:
 - `LeanOJ Proof Solver` appears in the mode selector only while developer mode is enabled. If developer mode is turned off while `appMode === 'leanoj'`, the app should return to autonomous mode.
-- Creativity Emphasis Boost checkboxes beside Aggregator, Autonomous, and LeanOJ start controls are developer-only for now. Start/request payloads must force `creativity_emphasis_boost_enabled=false` unless developer mode is currently enabled; keep this gate isolated so the feature can later move to standard mode cleanly.
+- Creativity Emphasis Boost checkboxes beside the Aggregator and LeanOJ start controls (and in the Autonomous Additional Modalities row) are developer-only for now. Start/request payloads must force `creativity_emphasis_boost_enabled=false` unless developer mode is currently enabled; keep this gate isolated so the feature can later move to standard mode cleanly.
 - Raw JSON settings editors and developer-only model/settings toggles are developer-only and should close or hide when developer mode is disabled.
 - Before launch, SyntheticLib uses the backend-owned lifecycle state
   (`coming_soon | developer_preview | launched`). Known prelaunch states show a

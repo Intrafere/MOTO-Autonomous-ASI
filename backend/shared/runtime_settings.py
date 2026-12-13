@@ -183,6 +183,13 @@ def save_free_model_runtime_settings() -> None:
     _write_settings(payload)
 
 
+def save_chat_log_runtime_settings() -> None:
+    """Persist the desktop Save chat logs choice (a flag only, never log content)."""
+    payload = _read_settings()
+    payload["chat_log_settings"] = {"capture_enabled": bool(system_config.chat_log_capture_enabled)}
+    _write_settings(payload)
+
+
 def save_connectivity_runtime_settings() -> None:
     """Persist current non-secret connectivity feature toggles."""
     payload = _read_settings()
@@ -222,18 +229,37 @@ _VLLM_KEY = "vllm"
 
 
 def get_vllm_runtime_settings() -> Dict[str, Any]:
-    """Return the persisted non-secret vLLM settings (server URLs and embedding choice)."""
+    """Return the persisted non-secret vLLM settings (server URLs, embedding choice, per-model reasoning)."""
     settings = _read_settings().get(_VLLM_KEY)
     return dict(settings) if isinstance(settings, dict) else {}
 
 
 def save_vllm_runtime_settings(payload: Dict[str, Any] | None) -> None:
-    """Persist (or with ``None``, remove) the vLLM settings; the API key never goes here."""
+    """Persist (or with ``None``, remove) the vLLM settings, per-model reasoning included; the API key never goes here."""
     settings = _read_settings()
     if payload:
         settings[_VLLM_KEY] = dict(payload)
     else:
         settings.pop(_VLLM_KEY, None)
+    _write_settings(settings)
+
+
+_OPENAI_COMPATIBLE_KEY = "openai_compatible"
+
+
+def get_openai_compatible_runtime_settings() -> Dict[str, Any]:
+    """Return the persisted non-secret OpenAI-compatible endpoint list (URLs and model settings)."""
+    settings = _read_settings().get(_OPENAI_COMPATIBLE_KEY)
+    return dict(settings) if isinstance(settings, dict) else {}
+
+
+def save_openai_compatible_runtime_settings(payload: Dict[str, Any] | None) -> None:
+    """Persist (or with ``None``, remove) the endpoint list; endpoint keys never go here."""
+    settings = _read_settings()
+    if payload:
+        settings[_OPENAI_COMPATIBLE_KEY] = dict(payload)
+    else:
+        settings.pop(_OPENAI_COMPATIBLE_KEY, None)
     _write_settings(settings)
 
 
@@ -275,6 +301,13 @@ def get_persisted_connectivity_toggles() -> Dict[str, bool]:
 def apply_persisted_runtime_settings() -> None:
     """Apply persisted non-secret runtime settings to process globals."""
     payload = _read_settings()
+
+    chat_log_settings = payload.get("chat_log_settings")
+    system_config.chat_log_capture_enabled = bool(
+        not system_config.generic_mode
+        and isinstance(chat_log_settings, dict)
+        and _coerce_bool(chat_log_settings.get("capture_enabled"), False)
+    )
 
     if not system_config.generic_mode:
         proof_settings = payload.get("proof_settings")

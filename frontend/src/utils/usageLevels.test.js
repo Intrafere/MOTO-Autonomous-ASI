@@ -97,6 +97,11 @@ describe('usage feature registry', () => {
     expect(resolveFeatureUsage('allowed_outputs.master_proofs').level.id).toBe('very_high');
   });
 
+  test('Additional Modalities levels: Director very high, creativity medium', () => {
+    expect(resolveFeatureUsage('modalities.autonomous_director').level.id).toBe('very_high');
+    expect(resolveFeatureUsage('modalities.creativity_emphasis_boost').level.id).toBe('medium');
+  });
+
   test('unknown features resolve to null instead of a misleading level', () => {
     expect(resolveFeatureUsage('not.registered')).toBeNull();
   });

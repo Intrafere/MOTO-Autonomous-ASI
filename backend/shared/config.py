@@ -212,6 +212,9 @@ class SystemConfig(BaseSettings):
         default=False,
         validation_alias=AliasChoices("MOTO_API_LOG_STORE_FULL_PAYLOADS", "API_LOG_STORE_FULL_PAYLOADS"),
     )
+    # Desktop-only opt-in: save complete model calls and Lean checks per run
+    # under <data root>/chat_logs (persisted in runtime settings; never in generic mode).
+    chat_log_capture_enabled: bool = False
     desktop_api_token: Optional[str] = Field(
         default=None,
         validation_alias=AliasChoices("MOTO_DESKTOP_API_TOKEN", "DESKTOP_API_TOKEN"),
@@ -227,6 +230,8 @@ class SystemConfig(BaseSettings):
     min_submitters: int = 1  # Minimum submitters
     queue_overflow_threshold: int = 10
     per_submitter_queue_threshold: int = 4  # Pause an individual submitter when it already has more than this many submissions queued (fairness cap)
+    # Calls at once per loaded LM Studio instance, and Auto Top-p Translate's batch size
+    # for other providers. OpenRouter and cloud provider calls are not capped by it.
     max_model_concurrency_per_model: int = Field(
         default=3,
         validation_alias=AliasChoices(
@@ -321,6 +326,14 @@ class SystemConfig(BaseSettings):
     leanoj_auto_resume_enabled: bool = Field(
         default=False,
         validation_alias=AliasChoices("MOTO_LEANOJ_AUTO_RESUME_ENABLED", "LEANOJ_AUTO_RESUME_ENABLED"),
+    )
+    # Desktop only: start a stopped Autonomous run again after a recoverable stop
+    # or a backend restart (see backend/api/autonomous_auto_resume.py).
+    autonomous_auto_resume_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "MOTO_AUTONOMOUS_AUTO_RESUME_ENABLED", "AUTONOMOUS_AUTO_RESUME_ENABLED"
+        ),
     )
     # Maximum number of theorem candidates whose Lean 4 formalization attempts
     # may run concurrently within a single proof-verification stage. Defaults to

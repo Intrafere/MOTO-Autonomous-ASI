@@ -12,7 +12,16 @@ import aiofiles
 
 from backend.shared.role_temperature import duplicate_variants
 from backend.shared.config import system_config, rag_config
-from backend.shared.models import SystemStatus, Submission, ValidationResult, SubmitterConfig, WorkflowTask, ModelConfig, ProofAttemptFeedback
+from backend.shared.models import (
+    DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+    ModelConfig,
+    ProofAttemptFeedback,
+    Submission,
+    SubmitterConfig,
+    SystemStatus,
+    ValidationResult,
+    WorkflowTask,
+)
 from backend.shared.lm_studio_client import lm_studio_client
 from backend.shared.rag_lock import rag_operation_lock
 from backend.shared.api_client_manager import RetryableProviderError, api_client_manager
@@ -162,7 +171,9 @@ class Coordinator:
         self.validator_context_window = rag_config.validator_context_window
         self.validator_max_tokens = rag_config.validator_max_output_tokens
         self.validator_supercharge_enabled = False
+        self.validator_supercharge_acceptance_depth = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
         self.validator_temperature: Optional[float] = None
+        self.validator_max_call_seconds: Optional[int] = None
         
         # Workflow tracking
         self.workflow_tasks: List[WorkflowTask] = []
@@ -247,9 +258,11 @@ class Coordinator:
         """
         Decide whether same-model aggregator roles must run sequentially.
 
-        Multiple loaded LM Studio `:#` siblings of the same base model provide
-        safe submitter fan-out capacity; otherwise preserve the existing
-        sequential single-model mode.
+        Only one local LM Studio model serving every role runs them one at a
+        time. Multiple loaded LM Studio `:#` siblings of that model provide safe
+        submitter fan-out capacity, and every other provider (OpenRouter, vLLM,
+        cloud subscriptions, OpenAI-compatible endpoints) serves parallel calls,
+        so those roles keep the parallel workflow even on one shared model.
         """
         all_models = [sc.model_id for sc in submitter_configs] + [validator_model]
         if len(set(all_models)) != 1:
@@ -260,7 +273,7 @@ class Coordinator:
             and all(sc.provider == "lm_studio" for sc in submitter_configs)
         )
         if not all_lm_studio:
-            return True
+            return False
 
         sibling_count = lm_studio_client.count_sibling_instances_from_loaded(validator_model, loaded_models)
         if sibling_count > 1:
@@ -288,7 +301,9 @@ class Coordinator:
         validator_openrouter_reasoning_effort: str = "auto",
         validator_lm_studio_fallback: Optional[str] = None,
         validator_supercharge_enabled: bool = False,
+        validator_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         validator_temperature: Optional[float] = None,
+        validator_max_call_seconds: Optional[int] = None,
         creativity_emphasis_boost_enabled: bool = False,
         enable_cleanup_review: bool = True,
         max_total_acceptances: Optional[int] = None,
@@ -321,7 +336,9 @@ class Coordinator:
             validator_openrouter_reasoning_effort: OpenRouter reasoning effort for validator
             validator_lm_studio_fallback: Local fallback (LM Studio model or `vllm::<model>`) for a non-LM-Studio validator
             validator_supercharge_enabled: Whether validator answers should use Supercharge
+            validator_supercharge_acceptance_depth: Accepted answers a Supercharged validator call collects
             validator_temperature: Validator temperature (None sends the provider default)
+            validator_max_call_seconds: Validator Max call time in seconds (None never stops a call)
             creativity_emphasis_boost_enabled: Whether every fifth submitter turn gets the creativity emphasis prompt
             max_total_acceptances: Optional hard cap for accepted submissions, including offset
             acceptance_count_offset: Existing acceptances before this coordinator run
@@ -381,7 +398,9 @@ class Coordinator:
         self.validator_openrouter_reasoning_effort = validator_openrouter_reasoning_effort
         self.validator_lm_studio_fallback = validator_lm_studio_fallback
         self.validator_supercharge_enabled = validator_supercharge_enabled
+        self.validator_supercharge_acceptance_depth = validator_supercharge_acceptance_depth
         self.validator_temperature = validator_temperature
+        self.validator_max_call_seconds = validator_max_call_seconds
         
         # Override validator context window if provided
         if validator_context_window is not None:
@@ -410,8 +429,8 @@ class Coordinator:
         loaded_models = await lm_studio_client.get_loaded_models()
         logger.info(f"Currently loaded models: {loaded_models}")
 
-        # CRITICAL: Detect single-model mode based on configured model IDs, with
-        # an LM Studio sibling-instance exception for safe submitter fan-out.
+        # CRITICAL: Detect single-model mode: every role on one LM Studio model with
+        # no loaded same-base `:#` siblings. Other providers always run in parallel.
         # Boost routing is INDEPENDENT of this decision and does NOT affect concurrency
         # Single-model mode prevents queue overflow when all agents share the same LM Studio server
         # Boost can route calls to OpenRouter even in single-model mode (if enabled)
@@ -566,7 +585,9 @@ class Coordinator:
                     context_window=config.context_window,
                     max_output_tokens=config.max_output_tokens,
                     supercharge_enabled=config.supercharge_enabled,
-                    temperature=config.temperature
+                    supercharge_acceptance_depth=config.supercharge_acceptance_depth,
+                    temperature=config.temperature,
+                    max_call_seconds=config.max_call_seconds,
                 )
             )
             logger.info(
@@ -604,7 +625,9 @@ class Coordinator:
                 context_window=final_validator_context,
                 max_output_tokens=final_validator_max_output,
                 supercharge_enabled=validator_supercharge_enabled,
-                temperature=validator_temperature
+                supercharge_acceptance_depth=validator_supercharge_acceptance_depth,
+                temperature=validator_temperature,
+                max_call_seconds=validator_max_call_seconds,
             )
         )
         logger.info(

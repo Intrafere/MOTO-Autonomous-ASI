@@ -91,9 +91,9 @@ test('separates proving the target from Lean accepting some proof, per main mode
   expect(targetMatchLabel(null)).toBe('Match to the target not recorded');
 
   const byModel = Object.fromEntries(lanes.map((entry) => [entry.model, entry]));
-  // Recorded calls win; unrecorded Supercharge rows use its fixed five calls; otherwise unknown.
-  expect(byModel['second-main']).toMatchObject({ callsPerAttempt: 4 / 3, callsPerAttemptRecorded: true });
-  expect(byModel['backup-model · Supercharge']).toMatchObject({ callsPerAttempt: 5, callsPerAttemptRecorded: false });
+  // Calls per attempt come only from recorded calls; unrecorded rows, Supercharge included, stay unknown.
+  expect(byModel['second-main'].callsPerAttempt).toBe(4 / 3);
+  expect(byModel['backup-model · Supercharge'].callsPerAttempt).toBeNull();
   expect(byModel['first-main'].callsPerAttempt).toBeNull();
   expect(formatRange(byModel['backup-model · Supercharge'].solveRange)).toBe('30–95%');
 });

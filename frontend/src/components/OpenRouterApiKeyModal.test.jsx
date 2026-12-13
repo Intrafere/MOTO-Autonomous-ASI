@@ -77,3 +77,40 @@ test('a provider the backend reports unavailable is not offered or queried', asy
   expect(screen.queryByRole('option', { name: /Kimi Code/ })).toBeNull();
   expect(cloudAccessAPI.getProviderStatus).not.toHaveBeenCalledWith('kimi_code');
 });
+
+test('offers the manual OpenAI-compatible endpoint setup on desktop only', async () => {
+  const onOpenOpenAICompatible = vi.fn();
+  const { rerender } = render(
+    <OpenRouterApiKeyModal
+      isOpen
+      onClose={vi.fn()}
+      capabilities={DESKTOP}
+      onOpenOpenAICompatible={onOpenOpenAICompatible}
+    />
+  );
+  expect(await screen.findByText('Manual OpenAI-Compatible Endpoint Setup')).toBeInTheDocument();
+  expect(screen.getByText('No endpoints set up yet.')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Set Up Manual Endpoint' }));
+  expect(onOpenOpenAICompatible).toHaveBeenCalledTimes(1);
+
+  rerender(
+    <OpenRouterApiKeyModal
+      isOpen
+      onClose={vi.fn()}
+      capabilities={DESKTOP}
+      openAICompatibleConfigured
+      onOpenOpenAICompatible={onOpenOpenAICompatible}
+    />
+  );
+  expect(screen.getByRole('button', { name: 'Edit Manual Endpoints' })).toBeInTheDocument();
+
+  rerender(
+    <OpenRouterApiKeyModal
+      isOpen
+      onClose={vi.fn()}
+      capabilities={{ ...DESKTOP, genericMode: true }}
+      onOpenOpenAICompatible={onOpenOpenAICompatible}
+    />
+  );
+  expect(screen.queryByText('Manual OpenAI-Compatible Endpoint Setup')).toBeNull();
+});

@@ -158,7 +158,7 @@ export default function LiveResults({ onClearPrompt = null }) {
     setProofCheckModalOpen(true);
   };
 
-  const startProofCheck = async (runMode) => {
+  const startProofCheck = async (runMode, runOptions = {}) => {
     try {
       setProofCheckStarting(true);
       await queueManualProofCheck({
@@ -166,6 +166,7 @@ export default function LiveResults({ onClearPrompt = null }) {
         sourceId: MANUAL_AGGREGATOR_PROOF_SOURCE_ID,
         scope: 'manual',
         runMode,
+        ...runOptions,
       });
       setProofActionMessage(`Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for the manual Aggregator database.`);
       setProofCheckModalOpen(false);
@@ -236,6 +237,8 @@ export default function LiveResults({ onClearPrompt = null }) {
       {proofCheckModalOpen && (
         <ProofCheckModeModal
           sourceTitle="the manual Aggregator database"
+          sourceType="brainstorm"
+          sourceId={MANUAL_AGGREGATOR_PROOF_SOURCE_ID}
           busy={proofCheckStarting}
           error={proofActionMessage.startsWith('Failed') ? proofActionMessage : ''}
           onClose={() => setProofCheckModalOpen(false)}

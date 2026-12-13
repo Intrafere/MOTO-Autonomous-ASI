@@ -18,6 +18,11 @@ import httpx
 from websockets.asyncio.client import connect as websocket_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
+from backend.shared.chat_log_recorder import (
+    RAW_REASONING_KEY,
+    capture_enabled as chat_log_capture_enabled,
+    responses_reasoning_items,
+)
 from backend.shared.chat_completion_stream import iter_sse_data, split_sse_data
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.oauth_pkce import generate_pkce_pair
@@ -899,6 +904,9 @@ class OpenAICodexClient:
         return {
             "response_data": None,
             "output_text_parts": [],
+            # Finished output items as streamed (reasoning summaries included); kept
+            # for the optional chat-log record when the completed response omits them.
+            "output_items": [],
             "valid_events": 0,
             "malformed_events": 0,
             "terminal_seen": False,
@@ -1044,6 +1052,9 @@ class OpenAICodexClient:
             if text:
                 state["output_text_parts"].append(str(text))
 
+        if event_type == "response.output_item.done" and isinstance(event.get("item"), dict):
+            state.setdefault("output_items", []).append(event["item"])
+
         if response_dict:
             state["response_data"] = response_dict
 
@@ -1075,6 +1086,8 @@ class OpenAICodexClient:
         response_data = dict(state["response_data"] or {})
         if state["output_text_parts"] and not response_data.get("output_text"):
             response_data["output_text"] = "".join(state["output_text_parts"])
+        if state.get("output_items") and not response_data.get("output"):
+            response_data["_moto_streamed_output"] = list(state["output_items"])
         return response_data
 
     @staticmethod
@@ -1848,7 +1861,7 @@ class OpenAICodexClient:
         if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
             total_tokens = prompt_tokens + completion_tokens
 
-        return {
+        result = {
             "id": data.get("id") or "",
             "object": "chat.completion",
             "model": requested_model,
@@ -1859,6 +1872,13 @@ class OpenAICodexClient:
                 "total_tokens": total_tokens,
             },
         }
+        if chat_log_capture_enabled():
+            reasoning = responses_reasoning_items(
+                data if data.get("output") else {"output": data.get("_moto_streamed_output") or []}
+            )
+            if reasoning:
+                result[RAW_REASONING_KEY] = reasoning
+        return result
 
     async def close(self) -> None:
         await self.client.aclose()

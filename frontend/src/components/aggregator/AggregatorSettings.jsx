@@ -29,8 +29,14 @@ import CloudProviderModelErrors from '../CloudProviderModelErrors';
 import CloudReasoningControl from '../CloudReasoningControl';
 import TokenCountNote from '../TokenCountNote';
 import RoleAdvancedSettings, { AdvancedLast } from '../RoleAdvancedSettings';
-import { normalizeRoleTemperature } from '../../utils/roleTemperature';
+import { duplicateTemperatureVariants, normalizeRoleTemperature } from '../../utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from '../../utils/roleMaxCallTime';
 import HelpTooltip from '../HelpTooltip';
+import SuperchargeControl from '../SuperchargeControl';
+import {
+  DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+  normalizeSuperchargeAcceptanceDepth,
+} from '../../utils/superchargeDepth';
 import HighlightedModelsSidebar from '../HighlightedModelsSidebar';
 import OpenRouterFreeModelsControl from '../OpenRouterFreeModelsControl';
 import ProofStrengthBadge from '../ProofStrengthBadge';
@@ -48,12 +54,12 @@ const DEFAULT_SUBMITTER_CONFIG = {
   contextWindow: DEFAULT_CONTEXT_WINDOW,
   maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
   superchargeEnabled: false,
+  superchargeAcceptanceDepth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
   temperature: null,
+  maxCallSeconds: null,
 };
 
 const RAW_VIEW_EXIT_WARNING = 'Switching back to the GUI view will restore your last GUI settings/profile and discard raw-only changes. Continue?';
-const SUPERCHARGE_TOOLTIP = 'Supercharge makes this role generate 4 full answer attempts, then run a 5th same-model call to choose or synthesize the best final answer. It uses 5x the API calls, so it is about 5x slower and 5x more costly, but can produce more intelligent answers.';
-
 const formatRawSettings = (value) => JSON.stringify(value, null, 2);
 
 function AggregatorModelSelector({
@@ -70,7 +76,10 @@ function AggregatorModelSelector({
   onFallbackChange,
   temperature = null,
   onTemperatureChange,
+  maxCallSeconds = null,
+  onMaxCallSecondsChange,
   showDuplicateTemperatureNote = false,
+  temperatureVariant = 0,
   section = 'main',
   label = 'Model',
   roleName = '',
@@ -102,11 +111,14 @@ function AggregatorModelSelector({
       roleName={roleName}
       temperature={temperature}
       onTemperatureChange={onTemperatureChange}
+      maxCallSeconds={maxCallSeconds}
+      onMaxCallSecondsChange={onMaxCallSecondsChange}
       provider={effectiveProvider}
       modelId={modelId}
-      openRouterModel={effectiveProvider === 'openrouter' ? models.find((model) => model.id === modelId) : null}
+      openRouterModel={effectiveProvider === 'openrouter' || isCloudAccessProvider(effectiveProvider) ? models.find((model) => model.id === modelId) : null}
       disabled={isRunning}
       showDuplicateNote={showDuplicateTemperatureNote}
+      temperatureVariant={temperatureVariant}
       localFallbackAvailable={lmStudioEnabled}
     >
       {effectiveProvider === 'openrouter' && (
@@ -306,6 +318,7 @@ export default function AggregatorSettings({
     ]
   );
   const submitterConfigsRef = useRef(submitterConfigs);
+  const submitterTemperatureVariants = duplicateTemperatureVariants(submitterConfigs);
 
   useEffect(() => {
     submitterConfigsRef.current = submitterConfigs;
@@ -363,7 +376,9 @@ export default function AggregatorSettings({
               ...item,
               submitterId: index + 1,
               openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(item.openrouterReasoningEffort, item.provider),
+              superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(item.superchargeAcceptanceDepth),
               temperature: normalizeRoleTemperature(item.temperature),
+              maxCallSeconds: normalizeRoleMaxCallSeconds(item.maxCallSeconds),
             }));
             setSubmitterConfigs(normalizedSubmitters);
             submitterConfigsRef.current = normalizedSubmitters;
@@ -431,7 +446,9 @@ export default function AggregatorSettings({
       validatorOpenrouterReasoningEffort,
       validatorLmStudioFallback,
       validatorSuperchargeEnabled,
+      validatorSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.validatorSuperchargeAcceptanceDepth),
       validatorTemperature,
+      validatorMaxCallSeconds: normalizeRoleMaxCallSeconds(config.validatorMaxCallSeconds),
       validatorContextSize: config.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW,
       validatorMaxOutput,
       assistantModel: config.assistantModel || config.validatorModel || '',
@@ -442,7 +459,9 @@ export default function AggregatorSettings({
       assistantContextSize: config.assistantContextSize || config.validatorContextSize || DEFAULT_CONTEXT_WINDOW,
       assistantMaxOutput: config.assistantMaxOutput || validatorMaxOutput,
       assistantSuperchargeEnabled: Boolean(config.assistantSuperchargeEnabled),
+      assistantSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.assistantSuperchargeAcceptanceDepth ?? config.validatorSuperchargeAcceptanceDepth),
       assistantTemperature: normalizeRoleTemperature(config.assistantTemperature),
+      assistantMaxCallSeconds: normalizeRoleMaxCallSeconds(config.assistantMaxCallSeconds),
       freeOnly,
       freeModelLooping,
       freeModelAutoSelector,
@@ -451,7 +470,7 @@ export default function AggregatorSettings({
       uploadedFiles: config.uploadedFiles || [],
     };
     localStorage.setItem('aggregator_settings', JSON.stringify(settings));
-  }, [isLoaded, config.userPrompt, config.validatorModel, config.validatorContextSize, config.assistantModel, config.assistantProvider, config.assistantOpenrouterProvider, config.assistantOpenrouterReasoningEffort, config.assistantLmStudioFallback, config.assistantContextSize, config.assistantMaxOutput, config.assistantSuperchargeEnabled, config.assistantTemperature, numSubmitters, submitterConfigs, validatorProvider, validatorOpenrouterProvider, validatorOpenrouterReasoningEffort, validatorLmStudioFallback, validatorSuperchargeEnabled, validatorTemperature, validatorMaxOutput, freeOnly, freeModelLooping, freeModelAutoSelector, modelProviders, config.creativityEmphasisBoostEnabled, config.uploadedFiles]);
+  }, [isLoaded, config.userPrompt, config.validatorModel, config.validatorContextSize, config.assistantModel, config.assistantProvider, config.assistantOpenrouterProvider, config.assistantOpenrouterReasoningEffort, config.assistantLmStudioFallback, config.assistantContextSize, config.assistantMaxOutput, config.assistantSuperchargeEnabled, config.assistantSuperchargeAcceptanceDepth, config.validatorSuperchargeAcceptanceDepth, config.assistantTemperature, config.assistantMaxCallSeconds, config.validatorMaxCallSeconds, numSubmitters, submitterConfigs, validatorProvider, validatorOpenrouterProvider, validatorOpenrouterReasoningEffort, validatorLmStudioFallback, validatorSuperchargeEnabled, validatorTemperature, validatorMaxOutput, freeOnly, freeModelLooping, freeModelAutoSelector, modelProviders, config.creativityEmphasisBoostEnabled, config.uploadedFiles]);
 
   useEffect(() => {
     if (lmStudioEnabled) {
@@ -815,7 +834,9 @@ export default function AggregatorSettings({
           contextWindow: template.contextWindow,
           maxOutputTokens: template.maxOutputTokens,
           superchargeEnabled: Boolean(template.superchargeEnabled),
+          superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(template.superchargeAcceptanceDepth),
           temperature: normalizeRoleTemperature(template.temperature),
+          maxCallSeconds: normalizeRoleMaxCallSeconds(template.maxCallSeconds),
         });
       }
     }
@@ -905,7 +926,9 @@ export default function AggregatorSettings({
       contextWindow: source.contextWindow,
       maxOutputTokens: source.maxOutputTokens,
       superchargeEnabled: Boolean(source.superchargeEnabled),
+      superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(source.superchargeAcceptanceDepth),
       temperature: normalizeRoleTemperature(source.temperature),
+      maxCallSeconds: normalizeRoleMaxCallSeconds(source.maxCallSeconds),
     }));
     setSubmitterConfigs(newConfigs);
     submitterConfigsRef.current = newConfigs;
@@ -941,7 +964,9 @@ export default function AggregatorSettings({
     validatorOpenrouterReasoningEffort,
     validatorLmStudioFallback,
     validatorSuperchargeEnabled,
+    validatorSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.validatorSuperchargeAcceptanceDepth),
     validatorTemperature,
+    validatorMaxCallSeconds: normalizeRoleMaxCallSeconds(config.validatorMaxCallSeconds),
     validatorContextSize: config.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW,
     validatorMaxOutput,
     assistantModel: config.assistantModel || config.validatorModel || '',
@@ -952,7 +977,9 @@ export default function AggregatorSettings({
     assistantContextSize: config.assistantContextSize || config.validatorContextSize || DEFAULT_CONTEXT_WINDOW,
     assistantMaxOutput: config.assistantMaxOutput || validatorMaxOutput,
     assistantSuperchargeEnabled: Boolean(config.assistantSuperchargeEnabled),
+    assistantSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.assistantSuperchargeAcceptanceDepth ?? config.validatorSuperchargeAcceptanceDepth),
     assistantTemperature: normalizeRoleTemperature(config.assistantTemperature),
+    assistantMaxCallSeconds: normalizeRoleMaxCallSeconds(config.assistantMaxCallSeconds),
     freeOnly,
     freeModelLooping,
     freeModelAutoSelector,
@@ -974,13 +1001,16 @@ export default function AggregatorSettings({
           ...item,
           submitterId: index + 1,
           openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(item.openrouterReasoningEffort, item.provider),
+          superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(item.superchargeAcceptanceDepth),
           temperature: normalizeRoleTemperature(item.temperature),
+          maxCallSeconds: normalizeRoleMaxCallSeconds(item.maxCallSeconds),
         }));
     const nextValidatorProvider = rawSettings.validatorProvider || 'lm_studio';
     const nextValidatorOpenrouterProvider = rawSettings.validatorOpenrouterProvider || null;
     const nextValidatorOpenrouterReasoningEffort = normalizeOpenRouterReasoningEffort(rawSettings.validatorOpenrouterReasoningEffort, rawSettings.validatorProvider);
     const nextValidatorLmStudioFallback = rawSettings.validatorLmStudioFallback || null;
     const nextValidatorSuperchargeEnabled = Boolean(rawSettings.validatorSuperchargeEnabled);
+    const nextValidatorSuperchargeAcceptanceDepth = normalizeSuperchargeAcceptanceDepth(rawSettings.validatorSuperchargeAcceptanceDepth);
     const nextValidatorTemperature = normalizeRoleTemperature(rawSettings.validatorTemperature);
     const nextValidatorContextSize = rawSettings.validatorContextSize ?? DEFAULT_CONTEXT_WINDOW;
     const nextValidatorMaxOutput = rawSettings.validatorMaxOutput ?? DEFAULT_MAX_OUTPUT_TOKENS;
@@ -1015,7 +1045,9 @@ export default function AggregatorSettings({
       validatorOpenrouterReasoningEffort: nextValidatorOpenrouterReasoningEffort,
       validatorLmStudioFallback: nextValidatorLmStudioFallback,
       validatorSuperchargeEnabled: nextValidatorSuperchargeEnabled,
+      validatorSuperchargeAcceptanceDepth: nextValidatorSuperchargeAcceptanceDepth,
       validatorTemperature: nextValidatorTemperature,
+      validatorMaxCallSeconds: normalizeRoleMaxCallSeconds(rawSettings.validatorMaxCallSeconds),
       validatorContextSize: nextValidatorContextSize,
       validatorMaxOutput: nextValidatorMaxOutput,
       assistantModel: rawSettings.assistantModel || rawSettings.validatorModel || '',
@@ -1026,7 +1058,9 @@ export default function AggregatorSettings({
       assistantContextSize: rawSettings.assistantContextSize || nextValidatorContextSize,
       assistantMaxOutput: rawSettings.assistantMaxOutput || nextValidatorMaxOutput,
       assistantSuperchargeEnabled: Boolean(rawSettings.assistantSuperchargeEnabled),
+      assistantSuperchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(rawSettings.assistantSuperchargeAcceptanceDepth ?? rawSettings.validatorSuperchargeAcceptanceDepth),
       assistantTemperature: normalizeRoleTemperature(rawSettings.assistantTemperature),
+      assistantMaxCallSeconds: normalizeRoleMaxCallSeconds(rawSettings.assistantMaxCallSeconds),
     };
     setConfig(nextConfig);
 
@@ -1038,6 +1072,7 @@ export default function AggregatorSettings({
         freeOnly: rawSettings.freeOnly ?? false,
         validatorOpenrouterReasoningEffort: nextValidatorOpenrouterReasoningEffort,
         validatorSuperchargeEnabled: nextValidatorSuperchargeEnabled,
+        validatorSuperchargeAcceptanceDepth: nextValidatorSuperchargeAcceptanceDepth,
         freeModelLooping: rawSettings.freeModelLooping ?? false,
         freeModelAutoSelector: rawSettings.freeModelAutoSelector ?? false,
         modelProviders: nextModelProviders,
@@ -1223,7 +1258,10 @@ export default function AggregatorSettings({
                         onFallbackChange={(f) => updateSubmitterConfig(cfg.submitterId, 'lmStudioFallbackId', f)}
                         temperature={cfg.temperature}
                         onTemperatureChange={(value) => updateSubmitterConfig(cfg.submitterId, 'temperature', value)}
+                        maxCallSeconds={cfg.maxCallSeconds}
+                        onMaxCallSecondsChange={(value) => updateSubmitterConfig(cfg.submitterId, 'maxCallSeconds', value)}
                         showDuplicateTemperatureNote={submitterConfigs.length > 1}
+                        temperatureVariant={submitterTemperatureVariants[idx] || 0}
                         lmStudioEnabled={lmStudioEnabled}
                         hasOpenRouterKey={hasOpenRouterKey}
                         lmStudioModels={lmStudioModels}
@@ -1261,25 +1299,13 @@ export default function AggregatorSettings({
                       />
                     </div>
 
-                    <div className="settings-row settings-row--inline-checkbox">
-                      <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(cfg.superchargeEnabled)}
-                          onChange={(e) => updateSubmitterConfig(cfg.submitterId, 'superchargeEnabled', e.target.checked)}
-                        />
-                        <HelpTooltip
-                          label="Learn about Supercharge"
-                          buttonContent="Supercharge"
-                          buttonClassName="help-tooltip-btn--text"
-                          popupClassName="help-tooltip-popup--fixed"
-                          useFixedPosition
-                        >
-                          {SUPERCHARGE_TOOLTIP}
-                        </HelpTooltip>
-                      </label>
-                      <UsageLevelBadge featureId="roles.supercharge" />
-                    </div>
+                    <SuperchargeControl
+                      enabled={Boolean(cfg.superchargeEnabled)}
+                      depth={cfg.superchargeAcceptanceDepth}
+                      idPrefix={`aggregator-submitter-${cfg.submitterId}-supercharge`}
+                      onEnabledChange={(checked) => updateSubmitterConfig(cfg.submitterId, 'superchargeEnabled', checked)}
+                      onDepthChange={(value) => updateSubmitterConfig(cfg.submitterId, 'superchargeAcceptanceDepth', value)}
+                    />
                   </AdvancedLast>
               </div>
                 );
@@ -1329,6 +1355,8 @@ export default function AggregatorSettings({
                       setValidatorTemperature(value);
                       setConfig({ ...config, validatorTemperature: value });
                     }}
+                    maxCallSeconds={config.validatorMaxCallSeconds}
+                    onMaxCallSecondsChange={(value) => setConfig({ ...config, validatorMaxCallSeconds: value })}
                     label="Validator Model"
                     roleName="Validator"
                     lmStudioEnabled={lmStudioEnabled}
@@ -1389,28 +1417,16 @@ export default function AggregatorSettings({
                   />
                 </div>
 
-                <div className="settings-row settings-row--inline-checkbox">
-                  <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-                    <input
-                      type="checkbox"
-                      checked={validatorSuperchargeEnabled}
-                      onChange={(e) => {
-                        setValidatorSuperchargeEnabled(e.target.checked);
-                        setConfig({ ...config, validatorSuperchargeEnabled: e.target.checked });
-                      }}
-                    />
-                    <HelpTooltip
-                      label="Learn about Supercharge"
-                      buttonContent="Supercharge"
-                      buttonClassName="help-tooltip-btn--text"
-                      popupClassName="help-tooltip-popup--fixed"
-                      useFixedPosition
-                    >
-                      {SUPERCHARGE_TOOLTIP}
-                    </HelpTooltip>
-                  </label>
-                  <UsageLevelBadge featureId="roles.supercharge" />
-                </div>
+                <SuperchargeControl
+                  enabled={validatorSuperchargeEnabled}
+                  depth={config.validatorSuperchargeAcceptanceDepth}
+                  idPrefix="aggregator-validator-supercharge"
+                  onEnabledChange={(checked) => {
+                    setValidatorSuperchargeEnabled(checked);
+                    setConfig({ ...config, validatorSuperchargeEnabled: checked });
+                  }}
+                  onDepthChange={(value) => setConfig({ ...config, validatorSuperchargeAcceptanceDepth: value })}
+                />
               </AdvancedLast>
             </div>
           </div>
@@ -1446,6 +1462,8 @@ export default function AggregatorSettings({
                       lmStudioFallbackId={config.assistantLmStudioFallback || null}
                       temperature={config.assistantTemperature}
                       onTemperatureChange={(value) => setConfig({ ...config, assistantTemperature: value })}
+                      maxCallSeconds={config.assistantMaxCallSeconds}
+                      onMaxCallSecondsChange={(value) => setConfig({ ...config, assistantMaxCallSeconds: value })}
                       onProviderChange={(provider) => setConfig({
                         ...config,
                         assistantProvider: provider,
@@ -1525,25 +1543,13 @@ export default function AggregatorSettings({
                       step="1000"
                     />
                   </div>
-                  <div className="settings-row settings-row--inline-checkbox">
-                    <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(config.assistantSuperchargeEnabled)}
-                        onChange={(e) => setConfig({ ...config, assistantSuperchargeEnabled: e.target.checked })}
-                      />
-                      <HelpTooltip
-                        label="Learn about Supercharge"
-                        buttonContent="Supercharge"
-                        buttonClassName="help-tooltip-btn--text"
-                        popupClassName="help-tooltip-popup--fixed"
-                        useFixedPosition
-                      >
-                        {SUPERCHARGE_TOOLTIP}
-                      </HelpTooltip>
-                    </label>
-                    <UsageLevelBadge featureId="roles.supercharge" />
-                  </div>
+                  <SuperchargeControl
+                    enabled={Boolean(config.assistantSuperchargeEnabled)}
+                    depth={config.assistantSuperchargeAcceptanceDepth ?? config.validatorSuperchargeAcceptanceDepth}
+                    idPrefix="aggregator-assistant-supercharge"
+                    onEnabledChange={(checked) => setConfig({ ...config, assistantSuperchargeEnabled: checked })}
+                    onDepthChange={(value) => setConfig({ ...config, assistantSuperchargeAcceptanceDepth: value })}
+                  />
                 </AdvancedLast>
               </fieldset>
             </div>
@@ -1626,7 +1632,8 @@ export default function AggregatorSettings({
               fallback: s.provider === 'openrouter' ? (s.lmStudioFallbackId?.split('/').pop() || 'None') : 'N/A',
               context: s.contextWindow,
               maxOutput: s.maxOutputTokens,
-              supercharge: Boolean(s.superchargeEnabled)
+              supercharge: Boolean(s.superchargeEnabled),
+              superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(s.superchargeAcceptanceDepth)
             })),
             validator: {
               provider: validatorProvider,
@@ -1635,7 +1642,8 @@ export default function AggregatorSettings({
               fallback: validatorProvider === 'openrouter' ? (validatorLmStudioFallback?.split('/').pop() || 'None') : 'N/A',
               context: config.validatorContextSize,
               maxOutput: validatorMaxOutput,
-              supercharge: validatorSuperchargeEnabled
+              supercharge: validatorSuperchargeEnabled,
+              superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.validatorSuperchargeAcceptanceDepth)
             },
             uploadedFiles: config.uploadedFiles?.length || 0
           }, null, 2)}

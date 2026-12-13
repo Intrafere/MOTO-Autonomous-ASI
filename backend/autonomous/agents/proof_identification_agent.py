@@ -13,7 +13,7 @@ from backend.shared.model_output_contract import (
     ModelOutputContractError,
     report_model_output_normalizations,
 )
-from backend.shared.response_extraction import extract_message_text
+from backend.shared.response_extraction import empty_reply_message, extract_message_text
 from backend.shared.model_error_utils import (
     is_retryable_model_output_error,
     is_non_retryable_model_error,
@@ -122,7 +122,7 @@ class ProofIdentificationAgent:
         message = response["choices"][0].get("message", {})
         content = extract_message_text(message)
         if not content:
-            raise ValueError("Proof identification returned empty model output.")
+            raise ValueError(empty_reply_message("Proof identification", response))
         return content
 
     @staticmethod
@@ -613,8 +613,11 @@ class ProofIdentificationAgent:
                         raise
                     retained_feedback = shed
                     prompt = build_prompt(retained_feedback)
-            content = self._extract_response_content(response)
+            content = ""
             try:
+                # An empty reply (such as one cut off at the output limit before any
+                # answer) gets the same one bounded retry as malformed JSON.
+                content = self._extract_response_content(response)
                 return await self._parse_and_report(content, task_id=task_id)
             except Exception as parse_error:
                 return await self._retry_identification_output(

@@ -34,6 +34,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.shared.chat_log_recorder import RAW_REASONING_KEY, capture_enabled as chat_log_capture_enabled
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.openrouter_client import sanitize_provider_error_text
 from backend.shared.subscription_providers.errors import (
@@ -351,9 +352,22 @@ def message_to_chat_completion(message: Any, model: str) -> Dict[str, Any]:
     """Normalize an SDK ``Message`` to the Chat Completions shape MOTO consumes."""
     text_parts: List[str] = []
     tool_calls: List[Dict[str, Any]] = []
+    reasoning: List[Dict[str, Any]] = []
     for block in message.content or []:
         block_type = getattr(block, "type", "")
-        if block_type == "text":
+        if block_type == "thinking":
+            text = getattr(block, "thinking", None)
+            reasoning.append({
+                "type": "thinking",
+                # Claude returns a summary of its reasoning, never the raw chain of
+                # thought; empty text means none was returned.
+                "summary": text if isinstance(text, str) and text.strip() else None,
+                "signature_present": bool(getattr(block, "signature", None)),
+            })
+        elif block_type == "redacted_thinking":
+            # Encrypted by the provider: only its presence is known.
+            reasoning.append({"type": "redacted_thinking", "text": None})
+        elif block_type == "text":
             text_parts.append(block.text or "")
         elif block_type == "tool_use":
             tool_calls.append({
@@ -392,6 +406,7 @@ def message_to_chat_completion(message: Any, model: str) -> Dict[str, Any]:
         }],
         "usage": normalized_usage,
         "_moto_wire_api": WIRE_NAME,
+        **({RAW_REASONING_KEY: reasoning} if reasoning and chat_log_capture_enabled() else {}),
     }
 
 
@@ -809,6 +824,10 @@ class ClaudeMessagesWire:
             request["system"] = system
         if traits is not None and traits.adaptive_thinking:
             request["thinking"] = {"type": "adaptive"}
+            if chat_log_capture_enabled():
+                # Saved chat logs keep the model's readable reasoning summary; without
+                # this, current Claude models return thinking blocks with empty text.
+                request["thinking"]["display"] = "summarized"
 
         output_config: Dict[str, Any] = {}
         effort = resolve_claude_effort(reasoning_effort, traits)

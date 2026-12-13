@@ -341,6 +341,65 @@ class ObligationReplacement:
     problem: str = ""
     code: str = ""
     new_obligations: tuple[LeanBlock, ...] = ()
+    # Scaffold blocks the reply repeated unchanged and that were left out.
+    copied_blocks_removed: int = 0
+
+
+_DECLARED_NAME_RE = re.compile(
+    rf"\b(?:def|abbrev|instance|structure|class|inductive|opaque|axiom|constant)\s+(?P<name>{_NAME})"
+)
+
+
+def _comparable(block: LeanBlock) -> str:
+    return _normalize(strip_lean_comments_and_strings(block.text))
+
+
+def _declared_name(block: LeanBlock) -> str:
+    if block.is_theorem:
+        return block.name
+    match = _DECLARED_NAME_RE.search(strip_lean_comments_and_strings(block.text))
+    return match.group("name") if match else ""
+
+
+def _without_scaffold_copies(code: str, target: LeanBlock, replacement: str) -> tuple[str, int, str]:
+    """Drop scaffold blocks a reply repeats unchanged, as when it returns the whole file.
+
+    Returns the remaining replacement text, how many blocks were dropped, and a
+    problem when the reply rewrites another declaration already in the scaffold.
+    Blocks are compared without comments; the obligation being replaced is never
+    treated as a copy, and an import the scaffold lacks stays in the reply.
+    """
+    others = [block for block in parse_blocks(code) if block.start_line != target.start_line]
+    remaining: dict[str, int] = {}
+    for block in others:
+        key = _comparable(block)
+        if key:
+            remaining[key] = remaining.get(key, 0) + 1
+    kept: list[LeanBlock] = []
+    removed = 0
+    for block in parse_blocks(replacement or ""):
+        key = _comparable(block)
+        if key and remaining.get(key, 0) > 0:
+            remaining[key] -= 1
+            removed += 1
+        else:
+            kept.append(block)
+    if not removed:
+        return replacement, 0, ""
+    scaffold_names = {_declared_name(block) for block in others} - {""}
+    changed = [
+        name
+        for name in (_declared_name(block) for block in kept)
+        if name and name != target.name and name in scaffold_names
+    ]
+    if changed:
+        listed = ", ".join(f"`{name}`" for name in dict.fromkeys(changed))
+        return replacement, removed, (
+            f"SUBMISSION REJECTED: lean_code changes {listed}, already in the scaffold. Replace "
+            f"only `{target.name}`: leave the scaffold's other declarations out or copy them "
+            "unchanged. Use action \"change_scaffold\" to change them."
+        )
+    return "\n".join(block.text for block in kept), removed, ""
 
 
 def plan_obligation_replacement(
@@ -354,13 +413,18 @@ def plan_obligation_replacement(
     The replacement must restate ``name`` with the same statement and a
     placeholder-free proof. It may add helper declarations; new theorem/lemma
     helpers that contain a placeholder become new open obligations. It may not
-    refer to a theorem/lemma declared below ``name``.
+    refer to a theorem/lemma declared below ``name``. A reply that repeats the
+    whole scaffold is accepted: its unchanged copies of scaffold blocks are left
+    out first.
     """
     target = find_theorem(code, name)
     if target is None:
         return ObligationReplacement(
             problem=f"SUBMISSION REJECTED: obligation `{name}` is no longer in the scaffold."
         )
+    replacement, removed, copy_problem = _without_scaffold_copies(code, target, replacement)
+    if copy_problem:
+        return ObligationReplacement(problem=copy_problem, copied_blocks_removed=removed)
     new_blocks = parse_blocks(replacement or "")
     restated = [block for block in new_blocks if block.is_theorem and block.name == name]
     if len(restated) != 1:
@@ -434,6 +498,7 @@ def plan_obligation_replacement(
     spliced = lines[: target.start_line] + replacement_lines + [""] + lines[target.end_line + 1:]
     return ObligationReplacement(
         code="\n".join(spliced),
+        copied_blocks_removed=removed,
         new_obligations=tuple(
             block for block in new_blocks if block.is_theorem and block.name != name and block.has_placeholder
         ),

@@ -1,3 +1,4 @@
+import ChatLogSettingsSection from '../ChatLogSettingsSection';
 import React, { useEffect, useId, useState } from 'react';
 import UsageLevelBadge from '../UsageLevelBadge';
 import { api, openRouterAPI } from '../../services/api';
@@ -22,6 +23,8 @@ import HighlightedModelsSidebar from '../HighlightedModelsSidebar';
 import OpenRouterFreeModelsControl from '../OpenRouterFreeModelsControl';
 import RawSettingsEditor from '../RawSettingsEditor';
 import { RoleModelEditor } from '../RoleModelEditor';
+import { normalizeSuperchargeAcceptanceDepth } from '../../utils/superchargeDepth';
+import { duplicateTemperatureVariants } from '../../utils/roleTemperature';
 import '../settings-common.css';
 
 const RAW_VIEW_EXIT_WARNING = 'Switching back to the GUI view will restore your last GUI settings/profile and discard raw-only changes. Continue?';
@@ -367,7 +370,9 @@ export default function LeanOJSettings({
           contextWindow: config.contextWindow,
           maxOutputTokens: config.maxOutputTokens,
           superchargeEnabled: Boolean(config.superchargeEnabled),
+          superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.superchargeAcceptanceDepth),
           temperature: config.temperature ?? null,
+          maxCallSeconds: config.maxCallSeconds ?? null,
         })),
         roles: settings.roles,
         maxInitialBrainstormAccepts: settings.maxInitialBrainstormAccepts,
@@ -661,7 +666,7 @@ export default function LeanOJSettings({
             context={{ count: settings.submitterConfigs.length }}
           />
         </div>
-        {settings.submitterConfigs.map((submitter, index) => (
+        {settings.submitterConfigs.map((submitter, index, submitters) => (
           <RoleModelEditor
             key={submitter.submitterId || index}
             title={index === 0 ? 'Brainstorm Submitter 1 + Topic Generator' : `Brainstorm Submitter ${index + 1}`}
@@ -675,6 +680,7 @@ export default function LeanOJSettings({
             isRunning={isRunning}
             lmStudioEnabled={lmStudioEnabled}
             showDuplicateTemperatureNote={settings.submitterConfigs.length > 1}
+            temperatureVariant={duplicateTemperatureVariants(submitters)[index] || 0}
           />
         ))}
       </div>
@@ -737,6 +743,7 @@ export default function LeanOJSettings({
 
         {advancedSettingsExpanded && (
           <div className="collapsible-body settings-advanced-content" id="leanoj-advanced-settings-panel">
+            <ChatLogSettingsSection capabilities={capabilities} />
             <div className="settings-subsection">
               <div className="settings-subsection-header">
                 <h3 className="settings-subsection-title">Run Limits</h3>

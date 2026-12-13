@@ -1,6 +1,15 @@
+<p align="center">
+  <a href="https://intrafere.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/intrafere-logo-dark.png">
+      <img src="docs/images/intrafere-logo-light.png" alt="Intrafere logo" width="150">
+    </picture>
+  </a>
+</p>
+
 # MOTO Autonomous ASI
 ## Autonomous Prototype Superintelligence for Rigorous Research and Solution Generation, with Optional Lean 4 Proof Verification
-**Version: 1.1.13**
+**Version: 1.1.14**
 
 **Runtime & License**
 
@@ -22,6 +31,11 @@
 
 **A breakthrough in AI-automated theorem generation. Press the one-click launcher file "Click To Launch MOTO.bat" to run the program. MOTO is an autonomous research and solution-generation system powered by Intrafere Research Group's prototype-superintelligence discovery of [Top-P Exploration Through Structured Brainstorming & Validated Feedback](https://intrafere.com/structured-brainstorming-validated-feedback/): a combination of reiterative brainstorming, validation, feedback, and pruning that creates prototype-level superintelligence using creative/combinatory multi-model data from nearly any combination of AI models. When relevant and enabled, MOTO pairs this exploration with automated theorem generation and Lean 4 machine-checked proofs for the exact formal statements it successfully proves.**
 
+<p align="center">
+  <img src="docs/images/moto-autonomous-research.png" alt="MOTO's Autonomous Research screen during a run: the research goal, the current brainstorm with accepted, pruned, and queued counts, run statistics, and the Live Activity feed of accepted and rejected submissions" width="900">
+</p>
+<p align="center"><em>Autonomous Research mid-run (illustrative sample data).</em></p>
+
 MOTO is a fully automated invention and research generator. It generates novel and publication-worthy research papers in editable LaTeX code, and it can formalize candidate theorems and lemmas in Lean 4 while only storing proofs that Lean 4 accepts as mathematically verified. Lean 4 automation gives the user machine-checked verification for the exact formal statements produced, while informal papers and interpretations should still be reviewed with scrutiny. Unlike programs that may look similar, MOTO finds novel solutions with 0 creative user input required after launch: press start and let it run for hours or days while it autonomously searches for new solution paths. This exact version of MOTO is customized to be useful for any discipline with an interest in creative and novel solution generation in S.T.E.M.: physicists, engineers, mathematicians, chemists, researchers, etc. This harness and the discovery of Top-P exploration can also easily be modified for topics such as chatbots, niche research, AI CAD and 3D model generation, AI image generation, robotics, or anything requiring creative output and/or general autonomy. MOTO's novel brainstorming and rejection/validation stage allows autonomous long-term runtime without user intervention — if desired, research can be conducted for days or weeks without user input.
 
 ### The Core Discovery: Top-P Exploration 
@@ -31,6 +45,10 @@ MOTO is built on a [key insight](https://intrafere.com/structured-brainstorming-
 The brainstorming phase runs **multiple submitters in parallel**, each independently exploring the solution space, funneled into a **single bottleneck validator** — a completely separate model instance whose only job is to decide whether each submission genuinely advances the knowledge base. This architectural separation between creative exploration and critical evaluation mitigates the hallucination loops and drift that plague single-model autonomous agents. Every rejection carries specific feedback that steers the next round of exploration, so failure is never wasted. Iterative pruning continuously removes entries that become redundant as stronger ideas emerge, producing an ever-denser, self-refining knowledge base. [View the learning curve data](https://intrafere.com/motos-brainstorming-potential-data/) for empirical evidence of this approach.
 
 ### How Research Compounds Across Tiers
+
+<p align="center">
+  <img src="docs/images/moto-three-tiers.svg" alt="Diagram of MOTO's three tiers: parallel submitters and one validator build a brainstorm, each explored brainstorm becomes a research paper, finished papers become references for the next brainstorm, an optional third tier writes the final answer, and optional Lean 4 proof checks run after every brainstorm and paper" width="900">
+</p>
 
 Once a brainstorm is sufficiently explored, MOTO writes a research paper from it. This step then repeats — papers become a new "Tier 2" brainstorm. Previous papers are referenced in future brainstorms and future papers. This set of Tier 2 papers is another higher-order brainstorm-like database, which also self-prunes newly discovered incorrect or redundant papers just like the Tier 1 short-hand idea brainstorm does. A third tier generates the final answer, capable of producing book-length volumes.
 
@@ -66,6 +84,7 @@ On Windows desktop, MOTO holds system-required, execution-required, and display-
 - **OpenRouter/OAuth**: Supports local LM Studio models, OpenRouter API-key models, and desktop-only OAuth subscription logins as separate provider paths. Run local LM Studio models offline, use OpenRouter to access many third-party providers, or add OpenAI Codex/ChatGPT or xAI Grok/SuperGrok OAuth for subscription-backed chat/model roles. OAuth is supplementary because RAG embeddings are routed separately through LM Studio, vLLM, OpenRouter, or hosted FastEmbed.
 - **vLLM (desktop only)**: Point MOTO at your own vLLM servers under `Inference Connectivity > vLLM`. MOTO detects each served model and its context window, lets every role use vLLM as its provider, and can use a vLLM embedding model for RAG, so vLLM can replace LM Studio or cloud providers entirely.
 - **Optional Automated Theorem Generation (Lean 4)**: When enabled, every brainstorm and paper is run through a parallel proof pipeline that identifies theorem/lemma candidates, searches Mathlib for relevant lemmas, optionally runs Z3/SMT for conservative early-exit hints, then attempts Lean 4 formalization (up to 5 retries per candidate with failure-hint direct injection). Only Lean 4-verified proofs are stored, and novel proofs are fed back into subsequent brainstorming as highest-priority context. Secondary to Top-P Exploration and silent when disabled.
+- 🌐 **Auto Top-p Translate**: Read MOTO's papers, proofs, brainstorms, and results in your own language. Turn it on under `Agent Tools > Auto Top-p Translate`, pick your languages, and choose a translator model and a validator model. MOTO translates outputs part by part in the background, with the validator checking each part, while your research keeps running; math, code, and Lean proofs are kept exactly as written. A language switch in each viewer shows the translation as it becomes ready, **Request translation** queues a single document, and **Translate all** covers older work. Translator calls are kept out of workflow token totals and paper model credits.
 
 ---
 
@@ -280,21 +299,36 @@ moto-math-variant/
 │   ├── aggregator/          # Tier 1: Multi-agent knowledge aggregation
 │   ├── compiler/            # Tier 2: Paper compilation and validation
 │   ├── autonomous/          # Tier 3: Autonomous topic selection and synthesis
+│   ├── leanoj/              # LeanOJ Proof Solver (proof-only mode)
 │   ├── api/                 # FastAPI routes and WebSocket
 │   ├── shared/              # Shared utilities, models, API clients
+│   │   └── translation/     # Auto Top-p Translate background service
 │   ├── scripts/             # Utility and legacy startup helper scripts
 │   └── data/                # Persistent storage (databases, papers, logs)
 ├── frontend/
 │   └── src/
 │       ├── components/      # React components for UI
+│       ├── hooks/           # Shared React hooks
+│       ├── utils/           # Shared frontend helpers
 │       └── services/        # API and WebSocket clients
+├── agent-skills/
+│   └── moto/SKILL.md        # Agent skill for the `moto` command (OpenClaw / Claude Code)
+├── tests/                   # Regression, security, and workflow tests
+├── scripts/                 # Local check scripts (CI parity, CodeQL, publish safety)
+├── docker/                  # Hosted backend entrypoint
+├── docs/
+│   └── images/              # README graphics
 ├── .claude/
 │   └── rules/               # AI agent design specifications (full system documentation)
 ├── Click To Launch MOTO.bat  # One-click Windows launcher
 ├── linux-ubuntu-launcher.sh  # Ubuntu 24.04 launcher
 ├── moto_launcher.py          # Internal Python launcher orchestration
 ├── moto_updater.py           # Build 1 updater helper and launcher state manager
+├── launcher_https.py         # Verified HTTPS for launcher and updater downloads
+├── moto_cli.py               # `moto` / `moto-asi` terminal and AI-agent control command
+├── Dockerfile               # Hosted (API-only) backend image
 ├── requirements.txt         # Python dependencies
+├── requirements-generic.txt # Extra dependencies for the hosted backend
 └── package.json             # Node.js dependencies
 ```
 

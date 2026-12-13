@@ -70,7 +70,7 @@ class BenchmarkRecord(BenchmarkModel):
     proof_id: str | None = Field(default=None, max_length=250)
     interruption_kind: str | None = Field(default=None, max_length=100)
     elapsed_seconds: float | None = Field(default=None, ge=0)
-    # Completed proof-writing calls and their tokens (Supercharge counts all five calls).
+    # Completed proof-writing calls and their tokens (Supercharge counts every call the role made for the answer).
     # None means not recorded, never zero; failed or retried calls are not counted.
     model_calls: int | None = Field(default=None, ge=0)
     input_tokens: int | None = Field(default=None, ge=0)

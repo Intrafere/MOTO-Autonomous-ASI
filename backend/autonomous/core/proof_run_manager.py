@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
+from backend.shared.chat_log_recorder import chat_log_run_scope
 from backend.autonomous.core.proof_verification_stage import ProofVerificationStage
 from backend.shared.activity import (
     fill_missing_activity_metadata,
@@ -228,9 +229,17 @@ class ProofRunManager:
         terminal_callback: Optional[ProofRunTerminalCallback] = None,
         event_callback: Optional[ProofRunEventCallback] = None,
         journal_activity: bool = True,
+        no_discovery_round_limit: Optional[int] = CONTINUOUS_NO_DISCOVERY_ROUND_LIMIT,
     ) -> ProofRunQueueResponse:
+        """Queue one proof run.
+
+        ``no_discovery_round_limit`` applies to continuous runs only: the run ends
+        after that many consecutive no-candidate rounds; None means no limit.
+        """
         if run_mode not in {"one_round", "loop_with_pruning"}:
             raise ValueError(f"Unsupported proof run mode: {run_mode}")
+        if no_discovery_round_limit is not None and no_discovery_round_limit < 1:
+            raise ValueError("no_discovery_round_limit must be positive or None")
         proof_run_id = f"proof-run-{uuid.uuid4().hex}"
         reservation_token = f"{proof_run_id}:{uuid.uuid4().hex}"
         sleep_owner = ("manual_proof_check", proof_run_id)
@@ -261,7 +270,7 @@ class ProofRunManager:
                 round_limit=None if run_mode == "loop_with_pruning" else 1,
                 unbounded=run_mode == "loop_with_pruning",
                 no_discovery_round_limit=(
-                    CONTINUOUS_NO_DISCOVERY_ROUND_LIMIT
+                    no_discovery_round_limit
                     if run_mode == "loop_with_pruning"
                     else None
                 ),
@@ -282,7 +291,14 @@ class ProofRunManager:
                 self._runs[proof_run_id] = control
             await self._emit(control, "proof_run_queued")
             async with self._lock:
-                control.task = asyncio.create_task(self._drive(control, worker))
+                # The run's model calls and Lean checks are saved under this
+                # run when Save chat logs is on; the task inherits the scope.
+                with chat_log_run_scope(
+                    "manual_proof_check",
+                    proof_run_id,
+                    label=f"Proof check of {source_type} {source_id}",
+                ):
+                    control.task = asyncio.create_task(self._drive(control, worker))
             return ProofRunQueueResponse(**snapshot.model_dump(), queued=True)
         except Exception:
             await ProofVerificationStage.release_source(

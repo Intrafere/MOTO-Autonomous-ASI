@@ -2,7 +2,7 @@
 OpenRouter HTTP API client for generating completions.
 
 TEMPERATURE POLICY: A completion sends a temperature only when the role sets one (or a
-duplicate submitter or Supercharge candidate is spread from it); otherwise the model's
+duplicate submitter copy is spread from it); otherwise the model's
 own default applies.
 """
 import httpx
@@ -335,10 +335,6 @@ class OpenRouterClient:
     HIGHEST_REASONING_EFFORT = "xhigh"
     REASONING_EFFORT_LEVELS = {"xhigh", "high", "medium", "low", "minimal", "none"}
     
-    # Per-model semaphores for rate limiting
-    _model_semaphores: Dict[str, asyncio.Semaphore] = {}
-    _semaphore_lock = asyncio.Lock()
-    
     # Track rate-limited free models
     # Maps model_id -> timestamp when rate limit was hit
     _rate_limited_models: Dict[str, float] = {}
@@ -361,24 +357,6 @@ class OpenRouterClient:
                 keepalive_expiry=30.0
             )
         )
-    
-    async def _get_model_semaphore(self, model: str) -> asyncio.Semaphore:
-        """
-        Get or create semaphore for a specific model.
-        Each model gets its own semaphore to bound concurrent requests.
-        
-        Args:
-            model: Model name/identifier
-            
-        Returns:
-            Semaphore for this specific model
-        """
-        async with self._semaphore_lock:
-            if model not in self._model_semaphores:
-                limit = max(1, int(system_config.max_model_concurrency_per_model or 1))
-                self._model_semaphores[model] = asyncio.Semaphore(limit)
-                logger.debug(f"Created semaphore for OpenRouter model: {model} (limit={limit})")
-            return self._model_semaphores[model]
     
     def _is_free_model(self, model: str) -> bool:
         """
@@ -735,23 +713,21 @@ class OpenRouterClient:
             CreditExhaustionError: When credits are exhausted (402 error)
             ValueError: For other API errors
         """
-        model_semaphore = await self._get_model_semaphore(model)
-        
-        # Bound same-model parallelism so multi-submitter phases can overlap without unbounded fanout.
-        async with model_semaphore:
-            return await self._execute_completion_request(
-                model,
-                messages,
-                temperature,
-                max_tokens,
-                response_format,
-                provider,
-                reasoning_effort,
-                tools=tools,
-                tool_choice=tool_choice,
+        # No client-side cap on same-model calls: OpenRouter serves them in parallel, and
+        # its own 429 throttling uses the shared retry and cooldown paths.
+        return await self._execute_completion_request(
+            model,
+            messages,
+            temperature,
+            max_tokens,
+            response_format,
+            provider,
+            reasoning_effort,
+            tools=tools,
+            tool_choice=tool_choice,
             allow_provider_auto_fallback=allow_provider_auto_fallback,
             retry_callback=retry_callback,
-            )
+        )
     
     async def ensure_sampling_metadata(self) -> None:
         """Load per-model sampling metadata unless a recent model list already did.

@@ -413,6 +413,17 @@ class ProofSearchIndexer:
             ).fetchall()
         return total, [{key: str(row[key] or "") for key in row.keys()} for row in rows]
 
+    def corpus_counts(self) -> dict[str, int]:
+        """Return the number of indexed records per corpus."""
+        if not self.db_path.exists():
+            return {}
+        with closing(self._connect()) as conn:
+            self._create_schema(conn)
+            rows = conn.execute(
+                "SELECT corpus, COUNT(*) FROM proof_records GROUP BY corpus"
+            ).fetchall()
+        return {str(row[0]): int(row[1]) for row in rows}
+
     def overview(self, corpora: Iterable[str] | None = None) -> CorpusOverview:
         if not self.db_path.exists():
             return CorpusOverview(

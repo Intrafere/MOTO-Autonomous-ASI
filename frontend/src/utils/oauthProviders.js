@@ -11,6 +11,7 @@ export const KIMI_CODE_PROVIDER = 'kimi_code';
 export const CLAUDE_API_PROVIDER = 'claude_api';
 export const AMAZON_BEDROCK_PROVIDER = 'amazon_bedrock';
 export const VLLM_PROVIDER = 'vllm';
+export const OPENAI_COMPATIBLE_PROVIDER = 'openai_compatible';
 
 export const SAKANA_FUGU_REASONING_EFFORT_OPTIONS = [
   { value: 'auto', label: 'Auto (xhigh)' },
@@ -238,18 +239,52 @@ export const CLOUD_ACCESS_PROVIDERS = [
     unavailableTitle: 'Add your vLLM server in Inference Connectivity first',
     modelErrorLabel: 'vLLM',
     noModelsMessage: 'vLLM is set up, but its servers list no chat models. Start a vLLM server with a chat model, then refresh.',
+    // How each served model takes reasoning effort is set in the vLLM setup window.
+    reasoning: {
+      control: 'perModel',
+      ariaLabel: 'vLLM Reasoning Effort',
+      setupHint: 'This model is set up without a reasoning setting. Change that in Inference Connectivity (vLLM).',
+    },
     temperature: { supported: true },
     autoSettings: 'local_server',
   },
+  {
+    id: OPENAI_COMPATIBLE_PROVIDER,
+    label: 'OpenAI-Compatible',
+    shortLabel: 'Custom',
+    authKind: 'custom_endpoint',
+    apiSlug: 'openai-compatible',
+    capabilityKey: 'openaiCompatibleAvailable',
+    featureFlag: 'openai_compatible_available',
+    loginLabel: 'OpenAI-compatible endpoint',
+    unavailableTitle: 'Add an OpenAI-compatible endpoint and its models in OpenRouter & Cloud Subscriptions (Manual OpenAI-Compatible Endpoint Setup) first',
+    modelErrorLabel: 'OpenAI-compatible endpoint',
+    noModelsMessage: 'An OpenAI-compatible endpoint is saved, but no models are added to it. Add models in OpenRouter & Cloud Subscriptions (Manual OpenAI-Compatible Endpoint Setup).',
+    // Reasoning levels and temperature support are set per model in the endpoint setup.
+    reasoning: {
+      control: 'perModel',
+      ariaLabel: 'OpenAI-Compatible Reasoning Effort',
+      setupHint: 'This model is set up without a reasoning effort setting. Change that in OpenRouter & Cloud Subscriptions (Manual OpenAI-Compatible Endpoint Setup).',
+    },
+    temperature: { supported: true, perModel: true },
+    autoSettings: 'generic',
+  },
 ];
 
+// Providers with their own setup window (vLLM in Inference Connectivity; manual
+// OpenAI-compatible endpoints from the OpenRouter & Cloud Subscriptions window),
+// each with its own role button and usable as a role's local fallback.
+const OWN_SETUP_AUTH_KINDS = ['local_server', 'custom_endpoint'];
 // Cloud subscriptions only: the providers behind the "Cloud" role button and the
-// OpenRouter/OAuth modal. Local servers have their own button and setup window.
+// OpenRouter/OAuth modal.
 export const CLOUD_SUBSCRIPTION_PROVIDERS = CLOUD_ACCESS_PROVIDERS.filter(
-  (provider) => provider.authKind !== 'local_server',
+  (provider) => !OWN_SETUP_AUTH_KINDS.includes(provider.authKind),
 );
 export const LOCAL_SERVER_PROVIDERS = CLOUD_ACCESS_PROVIDERS.filter(
   (provider) => provider.authKind === 'local_server',
+);
+export const OWN_SETUP_PROVIDERS = CLOUD_ACCESS_PROVIDERS.filter(
+  (provider) => OWN_SETUP_AUTH_KINDS.includes(provider.authKind),
 );
 
 const CLOUD_ACCESS_PROVIDER_BY_ID = new Map(CLOUD_ACCESS_PROVIDERS.map((provider) => [provider.id, provider]));
@@ -278,12 +313,21 @@ export function isLocalServerProvider(providerId) {
   return getCloudAccessProvider(providerId)?.authKind === 'local_server';
 }
 
-export function isCloudSubscriptionProvider(providerId) {
-  return isCloudAccessProvider(providerId) && !isLocalServerProvider(providerId);
+export function isCustomEndpointProvider(providerId) {
+  return getCloudAccessProvider(providerId)?.authKind === 'custom_endpoint';
 }
 
-// A role's local fallback is an LM Studio model id, or "<local server id>::<model>"
-// for a model on a local server (vLLM). Mirrors split_local_fallback in the backend.
+export function isOwnSetupProvider(providerId) {
+  return OWN_SETUP_AUTH_KINDS.includes(getCloudAccessProvider(providerId)?.authKind);
+}
+
+export function isCloudSubscriptionProvider(providerId) {
+  return isCloudAccessProvider(providerId) && !isOwnSetupProvider(providerId);
+}
+
+// A role's local fallback is an LM Studio model id, "<local server id>::<model>"
+// for a model on a local server (vLLM), or "openai_compatible::<endpoint>::<model>".
+// Mirrors split_local_fallback in the backend.
 export const LOCAL_FALLBACK_SEPARATOR = '::';
 
 export function localFallbackValue(providerId, modelId) {
@@ -292,7 +336,7 @@ export function localFallbackValue(providerId, modelId) {
 
 export function describeLocalFallback(value) {
   const text = String(value || '').trim();
-  for (const provider of LOCAL_SERVER_PROVIDERS) {
+  for (const provider of OWN_SETUP_PROVIDERS) {
     const prefix = `${provider.id}${LOCAL_FALLBACK_SEPARATOR}`;
     if (text.startsWith(prefix) && text.length > prefix.length) {
       const modelId = text.slice(prefix.length);

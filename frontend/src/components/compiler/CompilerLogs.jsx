@@ -25,6 +25,7 @@ import {
   formatValidatorDecisionActivity,
   hasRecentActivityDuplicate,
   normalizeActivityEvent,
+  withProofModel,
 } from '../../utils/activityNormalization';
 import {
   MANUAL_COMPILER_CURRENT_PROOF_SOURCE_ID,
@@ -489,7 +490,8 @@ function CompilerLogs({ providerActivity = [] }) {
   };
 
   // Format event data for user-friendly display
-  const formatEventDisplay = (event) => {
+  const formatEventDisplay = (event) => withProofModel(formatEventText(event), event.data || {}, event.type || '');
+  const formatEventText = (event) => {
     const data = event.data || {};
     const type = event.type || '';
 

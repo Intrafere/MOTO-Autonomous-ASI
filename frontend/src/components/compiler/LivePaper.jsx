@@ -227,7 +227,7 @@ function LivePaper({ capabilities }) {
     setProofCheckModalOpen(true);
   };
 
-  const startProofCheck = async (runMode) => {
+  const startProofCheck = async (runMode, runOptions = {}) => {
     try {
       setProofCheckStarting(true);
       await queueManualProofCheck({
@@ -235,6 +235,7 @@ function LivePaper({ capabilities }) {
         sourceId: MANUAL_COMPILER_CURRENT_PROOF_SOURCE_ID,
         scope: 'manual',
         runMode,
+        ...runOptions,
       });
       setProofActionMessage(`Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for the current manual Compiler paper.`);
       setProofCheckModalOpen(false);
@@ -357,6 +358,8 @@ function LivePaper({ capabilities }) {
       {proofCheckModalOpen && (
         <ProofCheckModeModal
           sourceTitle="the current manual Compiler paper"
+          sourceType="paper"
+          sourceId={MANUAL_COMPILER_CURRENT_PROOF_SOURCE_ID}
           busy={proofCheckStarting}
           error={proofActionMessage.startsWith('Failed') ? proofActionMessage : ''}
           onClose={() => setProofCheckModalOpen(false)}

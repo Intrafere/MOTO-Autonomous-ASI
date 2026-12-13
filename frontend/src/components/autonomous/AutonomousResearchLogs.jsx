@@ -8,6 +8,7 @@ import { autonomousAPI } from '../../services/api';
 import ApiCallLogs from '../ApiCallLogs';
 import ProofCompetitionBenchmarkReport from './ProofCompetitionBenchmarkReport';
 import { getNoveltyGroupSize } from '../../utils/proofPresentation';
+import { withProofModel } from '../../utils/activityNormalization';
 import {
   formatEmptyProofDiscoveryMessage,
   formatHungConnectionMessage,
@@ -583,7 +584,7 @@ const AutonomousResearchLogs = ({ stats, events }) => {
                 {event.event.replace(/_/g, ' ')}
               </span>
               <span className="log-message">
-                {formatEventMessage(event)}
+                {withProofModel(formatEventMessage(event), event.data || {}, event.type || event.event || '')}
               </span>
             </div>
           ))

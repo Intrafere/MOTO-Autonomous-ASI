@@ -63,6 +63,7 @@ Third-party policies can change. Review the current sources before handling sens
 - MOTO's default API-call logs do not persist full prompt and response bodies, but they do persist bounded, credential-redacted content previews, payload sizes, and hashes under the active data root.
 - Pattern-based credential redaction is not a general personal-data or confidential-information classifier. Ordinary sensitive research text may still appear in a bounded preview.
 - Desktop operators can explicitly enable full-payload debug logging with `MOTO_API_LOG_STORE_FULL_PAYLOADS` / `API_LOG_STORE_FULL_PAYLOADS`; do not enable it for sensitive workloads. Generic/hosted mode keeps full-payload logging disabled.
+- The desktop **Save chat logs** setting (off by default) writes complete model conversations, readable reasoning and Lean checks to `chat_logs/` under the data folder so they can be packaged for submissions that require original chat logs. Request and response bodies are saved unredacted; provider keys are never part of them. Turn it on only for work you intend to keep or share. Generic/hosted mode never saves them.
 - Wolfram activity logs record redacted metadata and lengths rather than raw query/result text.
 
 ### Generated Content

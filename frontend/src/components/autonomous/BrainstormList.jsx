@@ -174,7 +174,7 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
     setProofCheckTarget(brainstorm);
   };
 
-  const startProofCheck = async (runMode) => {
+  const startProofCheck = async (runMode, runOptions = {}) => {
     const brainstorm = proofCheckTarget;
     if (!brainstorm) return;
     try {
@@ -184,6 +184,7 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
         sourceId: brainstorm.topic_id,
         scope: 'autonomous',
         runMode,
+        ...runOptions,
       });
       setProofActionMessage(`Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for brainstorm ${brainstorm.topic_id}.`);
       setProofCheckTarget(null);
@@ -238,6 +239,8 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
       {proofCheckTarget && (
         <ProofCheckModeModal
           sourceTitle={proofCheckTarget.topic_prompt || proofCheckTarget.topic_id}
+          sourceType="brainstorm"
+          sourceId={proofCheckTarget.topic_id}
           busy={proofCheckStarting}
           error={proofActionMessage.startsWith('Failed') ? proofActionMessage : ''}
           onClose={() => setProofCheckTarget(null)}

@@ -313,6 +313,10 @@ class TranslationStatusResponse(BaseModel):
     batch_translation: bool
     modes: List[TranslationMode] = Field(description="Saved modes whose current runs translate automatically.")
     max_parallel_jobs: int = Field(ge=1)
+    parallel_jobs_unlimited: bool = Field(
+        default=False,
+        description="True when MOTO puts no limit on jobs at once (vLLM translator and validator).",
+    )
     state: TranslationState
     status_label: TranslationStatusLabel
     message: str

@@ -30,7 +30,7 @@ const SuperchargedTag = () => (
   >
     <span className="supercharged-tag" aria-hidden="true">SUPERCHARGED</span>
     <span className="supercharged-tag-tooltip" role="tooltip">
-      Run this model with Supercharge checked. Supercharge is a per-role checkbox in each settings panel: the role writes 4 full answers in parallel, then a 5th call from the same model picks or combines the best of them into one final answer. It uses 5x the API calls, so it is slower and costs more, but a low-cost model like this one gives noticeably stronger answers with it.
+      Run this model with Supercharge checked. Supercharge is a per-role checkbox in each settings panel: the role answers several times in a row, the workflow's Validator accepts or rejects each answer with feedback, and the role keeps improving on its accepted answer until Acceptance Depth answers are accepted (default 3). It uses many more API calls, so it is slower and costs more, but a low-cost model like this one gives noticeably stronger answers with it.
     </span>
   </span>
 );
@@ -108,14 +108,14 @@ export default function HighlightedModelsSidebar() {
               <div className="model-item-badge">Low cost knowledge, generous token API allotment w/ subscription</div>
             </div>
 
-            <div className="model-item model-item--ranked model-item--bronze model-item--oa">
-              <OauthTag stacked />
+            <div className="model-item model-item--ranked model-item--bronze model-item--os">
+              <OsTag />
               <div className="flex-row-center">
                 <ProofStrengthBadge variant="leaderboard" className="ps-badge-anchor--model-only" />
-                <div className="model-item-name">Kimi K3</div>
+                <div className="model-item-name">Goedel-Prover-V3 27B</div>
                 <div className="ranking-badge ranking-badge--bronze">🥉 BRONZE</div>
               </div>
-              <div className="model-item-badge">Powerful and affordable OAuth</div>
+              <div className="model-item-badge">Powerful Low Parameter Proof Solving model, Open Source</div>
             </div>
           </div>
 
@@ -214,7 +214,7 @@ export default function HighlightedModelsSidebar() {
             <OauthTag stacked />
             <ProofStrengthBadge variant="leaderboard" className="ps-badge-anchor--model-only" />
             <div className="model-item-name">Moonshot AI's Kimi</div>
-            <div className="model-item-badge">Highly knowledgeable</div>
+            <div className="model-item-badge">Highly knowledgeable, powerful and affordable OAuth</div>
           </div>
 
           <div className="model-item model-item--os">

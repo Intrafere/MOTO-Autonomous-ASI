@@ -35,9 +35,10 @@ CONTROL_FILE_NAME = ".moto_control.json"
 CONTROL_FILE_SCHEMA = "moto-cli-control-v1"
 START_TEMPLATE_DIR_NAME = "cli_start_templates"
 START_TEMPLATE_SCHEMA = "moto-cli-start-template-v1"
-# "think" holds direct-answer Autonomous Research starts (`moto think`) apart from
-# the settings a plain Autonomous Research start reuses.
-START_TEMPLATE_MODES = ("autonomous", "aggregator", "compiler", "leanoj", "think")
+# "think" holds direct-answer Autonomous Research starts (`moto think`) and
+# "director" holds 24/7 Director starts, apart from the settings a plain
+# Autonomous Research start reuses.
+START_TEMPLATE_MODES = ("autonomous", "aggregator", "compiler", "leanoj", "think", "director")
 
 _WILDCARD_HOSTS = {"", "0.0.0.0", "::", "[::]"}
 _CREDENTIAL_KEY_MARKERS = ("api_key", "secret", "password", "access_token", "refresh_token")

@@ -6,6 +6,11 @@ import {
   normalizeOpenRouterReasoningEffort,
 } from './openRouterSelection';
 import { normalizeRoleTemperature } from './roleTemperature';
+import { normalizeRoleMaxCallSeconds } from './roleMaxCallTime';
+import {
+  DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+  normalizeSuperchargeAcceptanceDepth,
+} from './superchargeDepth';
 
 export const LEANOJ_SETTINGS_STORAGE_KEY = 'leanoj_solver_settings';
 export const LEANOJ_PROFILES_STORAGE_KEY = 'leanoj_solver_profiles';
@@ -40,7 +45,9 @@ const DEFAULT_ROLE_CONFIG = {
   contextWindow: DEFAULT_CONTEXT_WINDOW,
   maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
   superchargeEnabled: false,
+  superchargeAcceptanceDepth: DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
   temperature: null,
+  maxCallSeconds: null,
 };
 
 const DEFAULT_SUBMITTER_CONFIG = {
@@ -161,7 +168,9 @@ function normalizeRoleConfig(config = {}) {
     openrouterProvider: config.openrouterProvider || null,
     openrouterReasoningEffort: normalizeOpenRouterReasoningEffort(config.openrouterReasoningEffort, config.provider),
     lmStudioFallbackId: config.lmStudioFallbackId || null,
+    superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(config.superchargeAcceptanceDepth),
     temperature: normalizeRoleTemperature(config.temperature),
+    maxCallSeconds: normalizeRoleMaxCallSeconds(config.maxCallSeconds),
   };
 }
 
@@ -238,7 +247,9 @@ const roleToApi = (config = {}, label = 'Role') => ({
   context_window: positiveRoleSetting(config.contextWindow, `${label} context window`),
   max_output_tokens: positiveRoleSetting(config.maxOutputTokens, `${label} max output tokens`),
   supercharge_enabled: Boolean(config.superchargeEnabled),
+  supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(config.superchargeAcceptanceDepth),
   temperature: normalizeRoleTemperature(config.temperature),
+  max_call_seconds: normalizeRoleMaxCallSeconds(config.maxCallSeconds),
 });
 
 export function settingsToLeanOJRequest(settings, prompt, leanTemplate, options = {}) {

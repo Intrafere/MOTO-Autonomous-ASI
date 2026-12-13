@@ -1,8 +1,79 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import ProofCheckModeModal from './ProofCheckModeModal';
+import { api, openRouterAPI } from '../../services/api';
+import useCloudAccessProviders from '../../hooks/useCloudAccessProviders';
+import { buildProofRuntimeConfigForSource } from '../../hooks/useProofCheckRuntime';
+
+vi.mock('../../services/api', () => ({
+  api: { getModels: vi.fn(), getFeatures: vi.fn() },
+  cloudAccessAPI: { getProviderStatus: vi.fn(), getProviderModels: vi.fn() },
+  openRouterAPI: {
+    getApiKeyStatus: vi.fn(),
+    getModels: vi.fn(),
+    getProviders: vi.fn(),
+  },
+}));
+
+vi.mock('../../hooks/useCloudAccessProviders', () => ({
+  default: vi.fn(),
+}));
+
+vi.mock('../../hooks/useProofCheckRuntime', () => ({
+  buildProofRuntimeConfigForSource: vi.fn(),
+}));
+
+const SAVED_VALIDATOR_ROLE_ID = 'openrouter/beta';
+
+const SAVED_PROOF_ROLE = {
+  provider: 'openrouter',
+  model_id: 'openrouter/alpha',
+  openrouter_provider: null,
+  openrouter_reasoning_effort: 'auto',
+  lm_studio_fallback_id: null,
+  context_window: 131072,
+  max_output_tokens: 25000,
+  supercharge_enabled: false,
+  supercharge_acceptance_depth: 3,
+  temperature: null,
+  max_call_seconds: null,
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  api.getFeatures.mockResolvedValue({ generic_mode: false, lm_studio_enabled: true });
+  api.getModels.mockResolvedValue({ models: [{ id: 'lm-one' }] });
+  openRouterAPI.getApiKeyStatus.mockResolvedValue({ has_key: true });
+  openRouterAPI.getModels.mockResolvedValue({
+    models: [
+      { id: 'openrouter/alpha', name: 'Alpha', context_length: 200000 },
+      { id: 'openrouter/beta', name: 'Beta', context_length: 100000 },
+    ],
+  });
+  openRouterAPI.getProviders.mockResolvedValue({ providers: [], endpoints: [] });
+  useCloudAccessProviders.mockReturnValue({
+    statusByProvider: {},
+    configuredProviders: [],
+    modelErrors: [],
+    modelsFor: () => [],
+  });
+  buildProofRuntimeConfigForSource.mockReturnValue({
+    brainstorm: SAVED_PROOF_ROLE,
+    paper: SAVED_PROOF_ROLE,
+    validator: { ...SAVED_PROOF_ROLE, model_id: SAVED_VALIDATOR_ROLE_ID, context_window: 100000, max_output_tokens: 20000 },
+  });
+});
+
+function modelCard() {
+  return screen.getByRole('heading', { name: 'Proof Model for This Run' }).closest('.submitter-config-section');
+}
+
+function fieldIn(container, label) {
+  const row = within(container).getByText(label, { selector: 'label' }).closest('.settings-row');
+  return row.querySelector('select, input');
+}
 
 describe('ProofCheckModeModal', () => {
   test('offers one-confirm mode selection', async () => {
@@ -23,7 +94,226 @@ describe('ProofCheckModeModal', () => {
     await user.click(screen.getByRole('button', { name: 'Start proof check' }));
 
     expect(onConfirm).toHaveBeenCalledTimes(1);
-    expect(onConfirm).toHaveBeenCalledWith('loop_with_pruning');
+    expect(onConfirm).toHaveBeenCalledWith('loop_with_pruning', {
+      proofModelOverride: null,
+      validatorModelOverride: null,
+      noDiscoveryRoundLimit: null,
+    });
+    expect(api.getFeatures).not.toHaveBeenCalled();
+    expect(openRouterAPI.getModels).not.toHaveBeenCalled();
+  });
+
+  test('Advanced sets the empty-round limit for a loop, with 0 meaning unlimited', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal sourceTitle="Paper one" onClose={() => {}} onConfirm={onConfirm} />);
+
+    const toggle = screen.getByRole('button', { name: 'Advanced' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+    const limit = screen.getByLabelText('Stop after this many empty rounds in a row');
+    expect(limit).toHaveValue(10);
+    // Editable while One Round is selected; changing it selects the loop mode.
+    expect(limit).toBeEnabled();
+    expect(screen.getByRole('radio', { name: /Run One Round/ })).toBeChecked();
+    expect(screen.getByText(/changing it selects that mode/)).toBeTruthy();
+    expect(limit.getAttribute('title')).toMatch(/Enter 0 for no limit/);
+    await user.clear(limit);
+    await user.type(limit, '0');
+    expect(screen.getByRole('radio', { name: /Run Rounds on Loop With Pruning/ })).toBeChecked();
+    expect(screen.getByText('0 = unlimited: the loop runs until you press Stop.')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    expect(onConfirm).toHaveBeenCalledWith('loop_with_pruning', {
+      proofModelOverride: null,
+      validatorModelOverride: null,
+      noDiscoveryRoundLimit: 0,
+    });
+  });
+
+  test('an invalid empty-round limit keeps the run from starting', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal onClose={() => {}} onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('radio', { name: /Run Rounds on Loop With Pruning/ }));
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    await user.clear(screen.getByLabelText('Stop after this many empty rounds in a row'));
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toMatch(/0 = unlimited/);
+  });
+
+  test('a different proof model uses the settings role card, starts from the saved proof model, and is sent for this run', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(
+      <ProofCheckModeModal
+        sourceTitle="Brainstorm one"
+        sourceType="brainstorm"
+        sourceId="topic-1"
+        onClose={() => {}}
+        onConfirm={onConfirm}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    expect(screen.queryByRole('heading', { name: 'Proof Model for This Run' })).toBeNull();
+    await user.click(screen.getByRole('checkbox', { name: 'Use a different proof model for this run' }));
+
+    expect(buildProofRuntimeConfigForSource).toHaveBeenCalledWith('brainstorm', 'topic-1');
+    const card = modelCard();
+    expect(card.querySelector('.provider-toggle-btn')).toBeTruthy();
+    expect(within(card).getByText('Supercharge')).toBeTruthy();
+    await waitFor(() => expect(within(fieldIn(card, 'Model')).getByRole('option', { name: /Beta/ })).toBeTruthy());
+    expect(fieldIn(card, 'Model')).toHaveValue('openrouter/alpha');
+    expect(fieldIn(card, 'Context Window')).toHaveValue(131072);
+
+    let resolveLimits;
+    openRouterAPI.getProviders.mockReturnValue(new Promise((resolve) => { resolveLimits = resolve; }));
+    await user.selectOptions(fieldIn(card, 'Model'), 'openrouter/beta');
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toMatch(/Still loading the context window/);
+
+    await act(async () => {
+      resolveLimits({
+        providers: ['Host'],
+        endpoints: [{ provider_name: 'Host', context_length: 100000, max_completion_tokens: 8000 }],
+      });
+    });
+    await waitFor(() => expect(fieldIn(modelCard(), 'Context Window')).toHaveValue(100000));
+    // 100000 is off the Context Window input's 1024 step; the run must still start.
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    const [mode, options] = onConfirm.mock.calls[0];
+    expect(mode).toBe('one_round');
+    expect(options.noDiscoveryRoundLimit).toBeNull();
+    expect(options.proofModelOverride).toMatchObject({
+      provider: 'openrouter',
+      model_id: 'openrouter/beta',
+      context_window: 100000,
+      supercharge_enabled: false,
+      supercharge_acceptance_depth: 3,
+    });
+    expect(options.proofModelOverride.max_output_tokens).toBeLessThan(100000);
+  });
+
+  test('collapsing Advanced while new limits load keeps the lookup, and the collapsed menu shows the choices', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal sourceType="brainstorm" sourceId="topic-1" onClose={() => {}} onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('radio', { name: /Run Rounds on Loop With Pruning/ }));
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Use a different proof model for this run' }));
+    await waitFor(() => expect(within(fieldIn(modelCard(), 'Model')).getByRole('option', { name: /Beta/ })).toBeTruthy());
+    const limit = screen.getByLabelText('Stop after this many empty rounds in a row');
+    await user.clear(limit);
+    await user.type(limit, '0');
+
+    let resolveLimits;
+    openRouterAPI.getProviders.mockReturnValue(new Promise((resolve) => { resolveLimits = resolve; }));
+    await user.selectOptions(fieldIn(modelCard(), 'Model'), 'openrouter/beta');
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    expect(screen.getByText('Proof model: openrouter/beta · Empty-round limit: unlimited')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+    expect(onConfirm).not.toHaveBeenCalled();
+    await act(async () => {
+      resolveLimits({
+        providers: ['Host'],
+        endpoints: [{ provider_name: 'Host', context_length: 100000, max_completion_tokens: 8000 }],
+      });
+    });
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onConfirm.mock.calls[0][1]).toMatchObject({
+      noDiscoveryRoundLimit: 0,
+      proofModelOverride: { model_id: 'openrouter/beta', context_window: 100000 },
+    });
+  });
+
+  test('Enter in an Advanced number field does not start the run', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal onClose={() => {}} onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('radio', { name: /Run Rounds on Loop With Pruning/ }));
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    await user.type(screen.getByLabelText('Stop after this many empty rounds in a row'), '{Enter}');
+
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  test('a different Validator model starts from the saved Validator and is sent apart from the proof model', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal sourceType="paper" sourceId="paper-1" onClose={() => {}} onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Use a different Validator model for this run' }));
+    const card = screen.getByRole('heading', { name: 'Validator Model for This Run' }).closest('.submitter-config-section');
+    expect(screen.queryByRole('heading', { name: 'Proof Model for This Run' })).toBeNull();
+    await waitFor(() => expect(within(fieldIn(card, 'Model')).getByRole('option', { name: /Alpha/ })).toBeTruthy());
+    expect(fieldIn(card, 'Model')).toHaveValue(SAVED_VALIDATOR_ROLE_ID);
+
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    expect(screen.getByText(`Validator: ${SAVED_VALIDATOR_ROLE_ID}`)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    const [, options] = onConfirm.mock.calls[0];
+    expect(options.proofModelOverride).toBeNull();
+    expect(options.validatorModelOverride).toMatchObject({
+      provider: 'openrouter',
+      model_id: SAVED_VALIDATOR_ROLE_ID,
+      context_window: 100000,
+      max_output_tokens: 20000,
+    });
+  });
+
+  test('a different Validator model without a model chosen keeps the run from starting', async () => {
+    buildProofRuntimeConfigForSource.mockReturnValue(null);
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal sourceType="paper" sourceId="paper-1" onClose={() => {}} onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Use a different Validator model for this run' }));
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toMatch(/Choose a Validator model for this proof run/);
+  });
+
+  test('a different proof model without a model chosen keeps the run from starting', async () => {
+    buildProofRuntimeConfigForSource.mockReturnValue(null);
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal sourceType="paper" sourceId="paper-1" onClose={() => {}} onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Use a different proof model for this run' }));
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert').textContent).toMatch(/Choose a model for this proof run/);
+  });
+
+  test('typing in the Advanced fields keeps focus when the parent re-renders', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<ProofCheckModeModal onClose={() => {}} onConfirm={() => {}} />);
+    await user.click(screen.getByRole('radio', { name: /Run Rounds on Loop With Pruning/ }));
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    const limit = screen.getByLabelText('Stop after this many empty rounds in a row');
+    limit.focus();
+    rerender(<ProofCheckModeModal onClose={() => {}} onConfirm={() => {}} />);
+    expect(document.activeElement).toBe(limit);
   });
 
   test('shows a bounded source prompt preview with the full prompt available as a title', () => {

@@ -415,3 +415,22 @@ def test_plain_autonomous_start_takes_the_limit_and_final_answer_flags(tmp_path)
     body = moto_cli.build_start_request(args, moto_cli.MODES["autonomous"], instance)
     assert "max_runtime_seconds" not in body and "direct_answer_enabled" not in body
     assert body["tier3_enabled"] is False and body["validator_model"] == "m"
+
+
+def test_director_start_builds_a_directed_run_from_saved_settings(tmp_path):
+    templates = tmp_path / moto_cli.START_TEMPLATE_DIR_NAME
+    templates.mkdir()
+    (templates / "autonomous.json").write_text(json.dumps({"request": SAVED_SETTINGS}), encoding="utf-8")
+    (templates / "think.json").write_text(json.dumps({"request": SAVED_THINK_SETTINGS}), encoding="utf-8")
+    instance = moto_cli.Instance("offline", "", "", data_root=tmp_path)
+    parser = moto_cli.build_parser()
+
+    args = parser.parse_args(["director", "start", "--prompt", "Goal", "--no-progress-hours", "2", "--no-proofs"])
+    body = moto_cli.director_start_request(args, instance, None)
+    assert body["autonomous_director_enabled"] is True and body["direct_answer_enabled"] is False
+    assert body["user_research_prompt"] == "Goal"
+    assert body["director_no_progress_seconds"] == 7200
+    assert "director_review_interval_seconds" not in body
+    assert body["allow_mathematical_proofs"] is False
+    assert body["validator_model"] == "m"  # plain Autonomous settings, never a think's
+    assert "max_runtime_seconds" not in body

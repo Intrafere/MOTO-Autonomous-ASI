@@ -70,20 +70,43 @@ def test_boost_is_observed_not_configured_and_missing_metadata_stays_unknown():
 
 
 @pytest.mark.asyncio
-async def test_supercharge_answer_reports_usage_of_all_five_calls(monkeypatch):
-    from backend.shared.api_client_manager import api_client_manager
+async def test_supercharge_answer_reports_usage_of_every_role_call_but_no_validator_call():
+    import json
+
+    from backend.shared.api_client_manager import APIClientManager
+    from backend.shared.models import ModelConfig
+
+    manager = APIClientManager()
+    role_config = ModelConfig(provider='openrouter', model_id='model', context_window=64000,
+                              max_output_tokens=512, supercharge_enabled=True,
+                              supercharge_acceptance_depth=3)
+    manager.configure_role('aggregator_submitter_1', role_config)
+    manager.configure_role('aggregator_validator', ModelConfig(
+        provider='openrouter', model_id='validator', context_window=64000, max_output_tokens=512))
+    decisions = iter([True, False, True, True])
     calls = []
+
     async def once(**kwargs):
-        calls.append(kwargs['task_id'])
-        # One candidate reports no output count, so that total must stay unknown.
-        usage = {'prompt_tokens': 10} if kwargs['task_id'].endswith('attempt_2') else {
-            'prompt_tokens': 10, 'completion_tokens': 3}
-        return {'choices': [{'message': {'content': 'answer'}}], 'usage': usage,
-                api_client_manager.CALL_METADATA_KEY: {'effective_model': 'model', 'boosted': False}}
-    monkeypatch.setattr(api_client_manager, '_generate_completion_once', once)
-    monkeypatch.setattr(api_client_manager, '_determine_boost_mode', lambda task_id: None)
-    response = await api_client_manager._generate_supercharged_completion(
-        task_id='task', role_id='role', model='model', messages=[{'role': 'user', 'content': 'question'}])
-    assert len(calls) == 5
-    assert api_client_manager.extract_call_usage(response) == {
-        'model_calls': 5, 'input_tokens': 50, 'output_tokens': None}
+        calls.append((kwargs['role_id'], kwargs['task_id']))
+        if kwargs['role_id'] == 'aggregator_validator':
+            accept = next(decisions)
+            content = json.dumps({'decision': 'accept' if accept else 'reject', 'reasoning': 'checked'})
+            # Validator calls are the validator's own and never enter the role's usage.
+            return {'choices': [{'message': {'content': content}}],
+                    'usage': {'prompt_tokens': 1000, 'completion_tokens': 1000}}
+        step = sum(role == 'aggregator_submitter_1' for role, _ in calls)
+        # One step reports no output count, so that total must stay unknown.
+        usage = {'prompt_tokens': 10} if step == 2 else {'prompt_tokens': 10, 'completion_tokens': 3}
+        return {'choices': [{'message': {'content': f'answer {step}'}}], 'usage': usage,
+                APIClientManager.CALL_METADATA_KEY: {'effective_model': 'model', 'boosted': False}}
+
+    manager._generate_completion_once = once
+    manager._determine_boost_mode = lambda task_id: None
+    response = await manager._generate_supercharged_completion(
+        task_id='task', role_id='aggregator_submitter_1', model='model',
+        messages=[{'role': 'user', 'content': 'question'}], role_config=role_config)
+    assert sum(role == 'aggregator_submitter_1' for role, _ in calls) == 4
+    assert sum(role == 'aggregator_validator' for role, _ in calls) == 4
+    assert manager.extract_call_usage(response) == {
+        'model_calls': 4, 'input_tokens': 40, 'output_tokens': None}
+    assert manager.extract_call_metadata(response)['supercharge_validator_calls'] == 4

@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" role="img" aria-labelledby="t d" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">How MOTO research compounds across three tiers</title>
+  <desc id="d">A research goal feeds Tier 1, where parallel submitters send ideas to a single validator. Each explored brainstorm becomes a Tier 2 research paper, and finished papers become references for the next brainstorm. Optional Tier 3 synthesizes the papers into a final answer. Optional Lean 4 proof checks run after every brainstorm and paper.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#2bd14b"/>
+    </marker>
+    <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#8792a6"/>
+    </marker>
+    <marker id="y" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#d4a72c"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="580" rx="18" fill="#0b0d12"/>
+
+  <!-- Research goal -->
+  <rect x="40" y="36" width="200" height="50" rx="25" fill="#151922" stroke="#2bd14b" stroke-width="1.5"/>
+  <text x="140" y="67" text-anchor="middle" font-size="16" font-weight="600" fill="#e8ecf3">Your research goal</text>
+  <path d="M140 86 V124" stroke="#2bd14b" stroke-width="2" fill="none" marker-end="url(#a)"/>
+
+  <!-- Papers feed the next brainstorm -->
+  <path d="M600 130 V70 H310 V124" stroke="#d4a72c" stroke-width="2" fill="none" stroke-dasharray="7 5" marker-end="url(#y)"/>
+  <text x="455" y="58" text-anchor="middle" font-size="15" fill="#d4a72c">finished papers become references for the next brainstorm</text>
+
+  <!-- Tier 1 -->
+  <rect x="40" y="130" width="340" height="300" rx="14" fill="#151922" stroke="#2a3140" stroke-width="1.5"/>
+  <text x="62" y="164" font-size="13" font-weight="700" letter-spacing="2" fill="#2bd14b">TIER 1</text>
+  <text x="62" y="194" font-size="24" font-weight="700" fill="#e8ecf3">Brainstorm</text>
+  <g font-size="14" fill="#e8ecf3">
+    <rect x="62" y="216" width="124" height="30" rx="8" fill="#1d2330" stroke="#3a4458"/>
+    <text x="124" y="236" text-anchor="middle">Submitter 1</text>
+    <rect x="62" y="254" width="124" height="30" rx="8" fill="#1d2330" stroke="#3a4458"/>
+    <text x="124" y="274" text-anchor="middle">Submitter 2</text>
+    <rect x="62" y="292" width="124" height="30" rx="8" fill="#1d2330" stroke="#3a4458"/>
+    <text x="124" y="312" text-anchor="middle">Submitter 3</text>
+  </g>
+  <g stroke="#8792a6" stroke-width="1.5" fill="none">
+    <path d="M186 231 L232 258" marker-end="url(#m)"/>
+    <path d="M186 269 L232 269" marker-end="url(#m)"/>
+    <path d="M186 307 L232 280" marker-end="url(#m)"/>
+  </g>
+  <rect x="236" y="239" width="122" height="60" rx="10" fill="#122417" stroke="#2bd14b" stroke-width="1.5"/>
+  <text x="297" y="265" text-anchor="middle" font-size="15" font-weight="700" fill="#e8ecf3">Validator</text>
+  <text x="297" y="285" text-anchor="middle" font-size="12" fill="#9aa4b5">accept or reject</text>
+  <g font-size="15" fill="#b9c2d0">
+    <text x="62" y="356">Parallel models propose ideas.</text>
+    <text x="62" y="379">Accepted ideas join the database;</text>
+    <text x="62" y="402">rejections return feedback.</text>
+  </g>
+
+  <path d="M380 280 H424" stroke="#2bd14b" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+
+  <!-- Tier 2 -->
+  <rect x="430" y="130" width="340" height="300" rx="14" fill="#151922" stroke="#2a3140" stroke-width="1.5"/>
+  <text x="452" y="164" font-size="13" font-weight="700" letter-spacing="2" fill="#2bd14b">TIER 2</text>
+  <text x="452" y="194" font-size="24" font-weight="700" fill="#e8ecf3">Research papers</text>
+  <g fill="#1d2330" stroke="#3a4458">
+    <rect x="452" y="216" width="78" height="104" rx="6"/>
+    <rect x="546" y="216" width="78" height="104" rx="6"/>
+    <rect x="640" y="216" width="78" height="104" rx="6"/>
+  </g>
+  <g stroke="#5b667b" stroke-width="3" stroke-linecap="round">
+    <path d="M464 236 H500 M464 254 H518 M464 268 H518 M464 282 H518 M464 296 H506"/>
+    <path d="M558 236 H594 M558 254 H612 M558 268 H612 M558 282 H612 M558 296 H600"/>
+    <path d="M652 236 H688 M652 254 H706 M652 268 H706 M652 282 H706 M652 296 H694"/>
+  </g>
+  <g font-size="15" fill="#b9c2d0">
+    <text x="452" y="356">Each explored brainstorm is written</text>
+    <text x="452" y="379">up as a full paper. Redundant</text>
+    <text x="452" y="402">papers are pruned from the library.</text>
+  </g>
+
+  <path d="M770 280 H814" stroke="#2bd14b" stroke-width="2.5" fill="none" marker-end="url(#a)"/>
+
+  <!-- Tier 3 -->
+  <rect x="820" y="130" width="340" height="300" rx="14" fill="#151922" stroke="#2a3140" stroke-width="1.5"/>
+  <text x="842" y="164" font-size="13" font-weight="700" letter-spacing="2" fill="#2bd14b">TIER 3 · OPTIONAL</text>
+  <text x="842" y="194" font-size="24" font-weight="700" fill="#e8ecf3">Final answer</text>
+  <rect x="858" y="228" width="96" height="92" rx="6" fill="#1d2330" stroke="#3a4458"/>
+  <rect x="850" y="222" width="96" height="92" rx="6" fill="#1d2330" stroke="#3a4458"/>
+  <rect x="842" y="216" width="96" height="92" rx="6" fill="#122417" stroke="#2bd14b" stroke-width="1.5"/>
+  <g stroke="#2bd14b" stroke-width="3" stroke-linecap="round" opacity="0.8">
+    <path d="M856 238 H902 M856 256 H924 M856 270 H924 M856 284 H910"/>
+  </g>
+  <g font-size="15" fill="#b9c2d0">
+    <text x="842" y="356">Synthesizes the papers into one</text>
+    <text x="842" y="379">short answer or a book-length</text>
+    <text x="842" y="402">volume, then stops.</text>
+  </g>
+
+  <!-- Lean 4 -->
+  <g stroke="#8792a6" stroke-width="1.5" fill="none" stroke-dasharray="5 5">
+    <path d="M210 430 V464" marker-end="url(#m)"/>
+    <path d="M600 430 V464" marker-end="url(#m)"/>
+  </g>
+  <rect x="40" y="470" width="1120" height="74" rx="14" fill="#151922" stroke="#2a3140" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <text x="62" y="501" font-size="16" font-weight="700" fill="#e8ecf3">Optional Lean 4 proof checks</text>
+  <text x="62" y="525" font-size="15" fill="#b9c2d0">After every brainstorm and paper, theorem candidates are formalized. Only proofs Lean 4 accepts are stored, and novel ones feed later brainstorms.</text>
+</svg>

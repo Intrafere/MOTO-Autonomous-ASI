@@ -18,12 +18,9 @@ import {
 import CloudReasoningControl from './CloudReasoningControl';
 import LocalServerProviderButtons from './LocalServerProviderButtons';
 import LocalFallbackOptions from './LocalFallbackOptions';
-import HelpTooltip from './HelpTooltip';
-import UsageLevelBadge from './UsageLevelBadge';
 import TokenCountNote from './TokenCountNote';
 import RoleAdvancedSettings, { AdvancedLast } from './RoleAdvancedSettings';
-
-const SUPERCHARGE_TOOLTIP = 'Supercharge makes this role generate 4 full answer attempts, then run a 5th same-model call to choose or synthesize the best final answer. It uses 5x the API calls, so it is about 5x slower and 5x more costly, but can produce more intelligent answers.';
+import SuperchargeControl from './SuperchargeControl';
 
 // Inert view used when a caller has no cloud provider state (same shape as useCloudAccessProviders()).
 const NO_CLOUD_PROVIDERS = {
@@ -44,7 +41,7 @@ export function RoleModelSelector({
   isRunning,
   lmStudioEnabled,
   showDuplicateTemperatureNote = false,
-  showSuperchargeNote = true,
+  temperatureVariant = 0,
   section = 'main',
   roleName = '',
 }) {
@@ -69,12 +66,14 @@ export function RoleModelSelector({
       roleName={roleName}
       temperature={config.temperature}
       onTemperatureChange={(temperature) => onChange({ ...config, provider, temperature })}
+      maxCallSeconds={config.maxCallSeconds ?? null}
+      onMaxCallSecondsChange={(maxCallSeconds) => onChange({ ...config, provider, maxCallSeconds })}
       provider={provider}
       modelId={config.modelId}
-      openRouterModel={provider === 'openrouter' ? models.find((model) => model.id === config.modelId) : null}
+      openRouterModel={provider === 'openrouter' || isCloudAccessProvider(provider) ? models.find((model) => model.id === config.modelId) : null}
       disabled={isRunning}
       showDuplicateNote={showDuplicateTemperatureNote}
-      showSuperchargeNote={showSuperchargeNote}
+      temperatureVariant={temperatureVariant}
       localFallbackAvailable={lmStudioEnabled}
     >
       {provider === 'openrouter' && (
@@ -294,6 +293,7 @@ export function RoleModelEditor({
   disabled = false,
   showSupercharge = true,
   showDuplicateTemperatureNote = false,
+  temperatureVariant = 0,
 }) {
   const controlsDisabled = isRunning || disabled;
   const fieldId = useId();
@@ -324,7 +324,7 @@ export function RoleModelEditor({
             isRunning={controlsDisabled}
             lmStudioEnabled={lmStudioEnabled}
             showDuplicateTemperatureNote={showDuplicateTemperatureNote}
-            showSuperchargeNote={showSupercharge}
+            temperatureVariant={temperatureVariant}
           />
         )}
       >
@@ -358,26 +358,14 @@ export function RoleModelEditor({
           />
         </div>
         {showSupercharge && (
-          <div className="settings-row settings-row--inline-checkbox">
-            <label className="settings-checkbox-label settings-checkbox-label--supercharge">
-              <input
-                type="checkbox"
-                checked={Boolean(config.superchargeEnabled)}
-                disabled={controlsDisabled}
-                onChange={(event) => onChange({ ...config, superchargeEnabled: event.target.checked })}
-              />
-              <HelpTooltip
-                label="Learn about Supercharge"
-                buttonContent="Supercharge"
-                buttonClassName="help-tooltip-btn--text"
-                popupClassName="help-tooltip-popup--fixed"
-                useFixedPosition
-              >
-                {SUPERCHARGE_TOOLTIP}
-              </HelpTooltip>
-            </label>
-            <UsageLevelBadge featureId="roles.supercharge" />
-          </div>
+          <SuperchargeControl
+            enabled={Boolean(config.superchargeEnabled)}
+            depth={config.superchargeAcceptanceDepth}
+            disabled={controlsDisabled}
+            idPrefix={`${fieldId}-supercharge`}
+            onEnabledChange={(checked) => onChange({ ...config, superchargeEnabled: checked })}
+            onDepthChange={(value) => onChange({ ...config, superchargeAcceptanceDepth: value })}
+          />
         )}
       </AdvancedLast>
     </div>

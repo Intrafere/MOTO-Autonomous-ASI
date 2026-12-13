@@ -32,6 +32,7 @@ test('migrates missing LeanOJ Assistant role from topic validator settings', () 
         contextWindow: 7777,
         maxOutputTokens: 777,
         superchargeEnabled: true,
+        superchargeAcceptanceDepth: 6,
       },
     },
   });
@@ -44,6 +45,7 @@ test('migrates missing LeanOJ Assistant role from topic validator settings', () 
   expect(settings.roles.assistant.contextWindow).toBe(7777);
   expect(settings.roles.assistant.maxOutputTokens).toBe(777);
   expect(settings.roles.assistant.superchargeEnabled).toBe(true);
+  expect(settings.roles.assistant.superchargeAcceptanceDepth).toBe(6);
 });
 
 test('preserves explicit LeanOJ Assistant role through request conversion', () => {
@@ -84,6 +86,7 @@ test('preserves explicit LeanOJ Assistant role through request conversion', () =
           contextWindow: 9999,
           maxOutputTokens: 999,
           superchargeEnabled: true,
+          superchargeAcceptanceDepth: 7,
           temperature: 0.35,
         },
       },
@@ -99,6 +102,8 @@ test('preserves explicit LeanOJ Assistant role through request conversion', () =
   expect(request.assistant.context_window).toBe(9999);
   expect(request.assistant.max_output_tokens).toBe(999);
   expect(request.assistant.supercharge_enabled).toBe(true);
+  expect(request.assistant.supercharge_acceptance_depth).toBe(7);
+  expect(request.topic_validator.supercharge_acceptance_depth).toBe(3);
   expect(request.assistant.temperature).toBe(0.35);
   expect(request.topic_validator.temperature).toBeNull();
 });

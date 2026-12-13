@@ -118,23 +118,45 @@ async def test_a_boost_model_that_rejects_a_temperature_gets_none(openrouter_met
 
 
 @pytest.mark.asyncio
-async def test_boosted_supercharge_spreads_candidates_from_the_boost_temperature(openrouter_metadata, fake_openrouter):
+async def test_boosted_supercharge_sends_the_boost_temperature_on_every_call(openrouter_metadata, fake_openrouter):
     manager = _manager_with_role(temperature=1.5)
-    with mock.patch.object(api_manager_module.boost_manager, "boost_config", _boost(temperature=0.5)), \
+    role_config = manager._role_model_configs["agg_sub1"].model_copy(
+        update={"supercharge_enabled": True, "supercharge_acceptance_depth": 3}
+    )
+
+    async def boosted_reply(**kwargs):
+        prompt = str(kwargs["messages"][-1]["content"])
+        if prompt.startswith("SUPERCHARGE ANSWER VALIDATION"):
+            # No Validator is configured for this role, so its own route decides.
+            return {"choices": [{"message": {"content": '{"decision": "accept", "reasoning": "ok"}'}}]}
+        return dict(_OK)
+
+    original_init = FakeOpenRouterClient.__init__
+
+    def scripted_init(self, api_key):
+        original_init(self, api_key)
+        self.generate_completion = mock.AsyncMock(side_effect=boosted_reply)
+
+    with mock.patch.object(FakeOpenRouterClient, "__init__", scripted_init), \
+            mock.patch.object(api_manager_module.boost_manager, "boost_config", _boost(temperature=0.5)), \
             mock.patch.object(manager, "_determine_boost_mode", return_value="always_prefer"):
         await manager._generate_supercharged_completion(
             task_id="agg_sub1_001",
             role_id="agg_sub1",
             model="local-model",
             messages=[{"role": "user", "content": "q"}],
+            role_config=role_config,
             max_tokens=50,
         )
-    sent = sorted(
-        client.generate_completion.await_args.kwargs["temperature"]
-        for client in _boost_clients(fake_openrouter.instances)
-    )
-    # Candidates 0.5, 0.6, 0.4, 0.7 plus the synthesis answer at 0.5.
-    assert sent == [0.4, 0.5, 0.5, 0.6, 0.7]
+    sent = [client.generate_completion.await_args.kwargs for client in _boost_clients(fake_openrouter.instances)]
+    role_calls = [
+        call for call in sent
+        if not str(call["messages"][-1]["content"]).startswith("SUPERCHARGE ANSWER VALIDATION")
+    ]
+    # Three accepted steps and three decisions, all on the Boost route at its own temperature.
+    assert len(role_calls) == 3
+    assert len(sent) == 6
+    assert [call["temperature"] for call in sent] == [0.5] * 6
 
 
 @pytest.mark.asyncio

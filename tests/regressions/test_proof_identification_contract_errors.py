@@ -279,6 +279,57 @@ async def test_retry_prompt_names_bad_item_and_offers_allowed_proposal_kinds(
 
 
 @pytest.mark.asyncio
+async def test_empty_reply_gets_the_one_bounded_retry(monkeypatch, broadcasts, proof_kinds):
+    """An output-limit cut-off arrives as an empty reply; it is retried, not fatal."""
+    good = {"has_provable_theorems": True, "theorems": [_theorem("lemma_a")]}
+    api = _ScriptedApi(["", json.dumps(good)])
+    monkeypatch.setattr(identification_module, "api_client_manager", api)
+
+    _has, candidates = await _identify(_agent())
+
+    assert [candidate.theorem_id for candidate in candidates] == ["lemma_a"]
+    assert len(api.calls) == 2
+    assert "returned empty model output" in api.calls[1]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_output_limit_cut_off_retry_asks_for_briefer_thinking(
+    monkeypatch, broadcasts, proof_kinds
+):
+    good = {"has_provable_theorems": True, "theorems": [_theorem("lemma_a")]}
+    api = _ScriptedApi(["", json.dumps(good)])
+    replies = [
+        {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]},
+        _response(json.dumps(good)),
+    ]
+
+    async def scripted(**kwargs):
+        api.calls.append(kwargs)
+        return replies[len(api.calls) - 1]
+
+    monkeypatch.setattr(api, "generate_completion", scripted)
+    monkeypatch.setattr(identification_module, "api_client_manager", api)
+
+    _has, candidates = await _identify(_agent())
+
+    assert [candidate.theorem_id for candidate in candidates] == ["lemma_a"]
+    retry_text = api.calls[1]["messages"][-1]["content"]
+    assert "reached its output limit before writing any answer" in retry_text
+    assert "Think more briefly" in retry_text
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_twice_raises_after_one_retry(monkeypatch, broadcasts, proof_kinds):
+    api = _ScriptedApi([""])
+    monkeypatch.setattr(identification_module, "api_client_manager", api)
+
+    with pytest.raises(ValueError, match="empty model output"):
+        await _identify(_agent())
+
+    assert len(api.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_retry_exhaustion_raises_typed_contract_error(monkeypatch, broadcasts, proof_kinds):
     bad = {
         "has_provable_theorems": True,

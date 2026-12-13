@@ -143,6 +143,7 @@ describe('proof check runtime Assistant snapshots', () => {
       context_window: 200000,
       max_tokens: 32000,
       supercharge_enabled: true,
+      supercharge_acceptance_depth: 4,
       temperature: 0.6,
     };
 
@@ -158,9 +159,11 @@ describe('proof check runtime Assistant snapshots', () => {
         context_window: 200000,
         max_output_tokens: 32000,
         supercharge_enabled: true,
+        supercharge_acceptance_depth: 4,
         // Sent even though Claude takes none: the backend leaves it out on the
         // Claude route and uses it if the role falls back to a local model.
         temperature: 0.6,
+        max_call_seconds: null,
       }],
     });
     storeCompetition(true, { ...backup, provider: 'lm_studio' });
@@ -182,18 +185,24 @@ describe('proof check runtime Assistant snapshots', () => {
       validatorContextSize: 8192,
       validatorMaxOutput: 1024,
       validatorSuperchargeEnabled: true,
+      validatorSuperchargeAcceptanceDepth: 6,
       submitterConfigs: [{
         provider: 'openrouter',
         modelId: 'submitter',
         contextWindow: 8192,
         maxOutputTokens: 1024,
         superchargeEnabled: true,
+        superchargeAcceptanceDepth: 2,
       }],
     }));
 
     const snapshot = buildManualAggregatorProofRuntimeConfig();
     expect(snapshot.brainstorm.supercharge_enabled).toBe(true);
+    expect(snapshot.brainstorm.supercharge_acceptance_depth).toBe(2);
     expect(snapshot.validator.supercharge_enabled).toBe(true);
+    expect(snapshot.validator.supercharge_acceptance_depth).toBe(6);
+    // The Assistant follows the Validator's depth when it has none of its own.
+    expect(snapshot.assistant.supercharge_acceptance_depth).toBe(6);
   });
 
   test('an Assistant using the Validator model still sends its own temperature, like Start does', () => {

@@ -467,21 +467,45 @@ class KimiCacheScopeRoutingTests(IsolatedAsyncioTestCase):
             await self.call("compiler_writer", "k3")
         create_run.assert_not_awaited()
 
-    async def test_supercharge_attempts_share_the_role_scope(self) -> None:
+    async def test_supercharge_steps_share_the_role_scope(self) -> None:
         self.manager.configure_role(
             "aggregator_submitter_1",
             ModelConfig(
                 provider="kimi_code", model_id="k3", context_window=100_000, max_output_tokens=4_000,
-                supercharge_enabled=True,
+                supercharge_enabled=True, supercharge_acceptance_depth=3,
             ),
         )
+        self.configure("aggregator_validator", "kimi_code", "k3")
+        client = get_api_key_subscription_client("kimi_code")
+        step_scopes = []
+        validator_scopes = []
+
+        async def reply(*args, **kwargs):
+            prompt = str(kwargs["messages"][-1]["content"])
+            if prompt.startswith("SUPERCHARGE ANSWER VALIDATION"):
+                validator_scopes.append(kwargs["cache_scope"])
+                content = '{"decision": "accept", "reasoning": "sound"}'
+            else:
+                step_scopes.append(kwargs["cache_scope"])
+                content = f"answer {len(step_scopes)}"
+            return {"choices": [{"message": {"content": content}}], "usage": {}}
+
         with mock.patch.object(
             APIClientManager, "_assistant_run_id_for_workflow", new=mock.AsyncMock(return_value="run-1"),
-        ):
-            generate = await self.call("aggregator_submitter_1", "k3")
-        scopes = {call.kwargs["cache_scope"] for call in generate.await_args_list}
-        self.assertEqual(generate.await_count, 5)
-        self.assertEqual(len(scopes), 1)
+        ), mock.patch.object(client, "generate_completion", mock.AsyncMock(side_effect=reply)):
+            await self.manager.generate_completion(
+                task_id="task_001",
+                role_id="aggregator_submitter_1",
+                model="k3",
+                messages=[{"role": "user", "content": "hello"}],
+            )
+        # Three accepted steps, each with one Validator decision.
+        self.assertEqual(len(step_scopes), 3)
+        self.assertEqual(len(validator_scopes), 3)
+        self.assertEqual(len(set(step_scopes)), 1)
+        self.assertEqual(len(set(validator_scopes)), 1)
+        self.assertNotEqual(step_scopes[0], validator_scopes[0])
+        self.assertIn("aggregator_submitter_1", step_scopes[0])
 
     async def test_lookup_failure_degrades_to_a_role_only_scope(self) -> None:
         self.configure("aggregator_submitter_1", "kimi_code", "k3")

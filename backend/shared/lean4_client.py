@@ -18,6 +18,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+from backend.shared.chat_log_recorder import (
+    axiom_audit_argument,
+    lean_code_argument,
+    recorded_lean_check,
+    tactic_script_argument,
+)
 from backend.shared.build_info import get_build_info
 from backend.shared.config import system_config
 from backend.shared.lean_source_evidence import (
@@ -83,6 +89,65 @@ class Lean4Result:
     failing_tactic_index: int = -1
     checked_source: str = ""
     compile_receipt: Optional[LeanCompileReceipt] = None
+
+
+@dataclass(frozen=True)
+class LeanAxiomAudit:
+    """What the Lean kernel reported about the axioms an accepted source depends on.
+
+    ``reported``: ``axioms`` is the complete list for every declaration of the file.
+    ``blocked``: Lean finished cleanly but the source kept the report from running.
+    ``unavailable``: the audit could not be run or read; nothing is known.
+    """
+    status: Literal["reported", "blocked", "unavailable"]
+    axioms: tuple[str, ...] = ()
+    detail: str = ""
+
+
+# Appended to an audit copy of an accepted source. It lists every axiom that
+# any declaration of the file depends on, using Lean's own `collectAxioms`.
+_AXIOM_AUDIT_COMMAND = """
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let names := env.constants.foldStage2 (fun acc n _ => acc.push n) (#[] : Array Name)
+  let mut found : NameSet := {}
+  for n in names do
+    for a in (← collectAxioms n) do
+      found := found.insert a
+  IO.println "__MARKER__ BEGIN"
+  for a in found.toList do
+    IO.println s!"__MARKER__ AXIOM {a}"
+  IO.println "__MARKER__ END"
+"""
+
+
+def _build_axiom_audit_source(prepared_code: str, marker: str) -> str:
+    """Return ``prepared_code`` followed by the axiom report command."""
+    first_token = _strip_lean_comments_and_strings(prepared_code).split(maxsplit=1)[:1]
+    # `import Lean` makes the report command available under narrow imports.
+    # A `module`/`prelude` header must stay first, so such files are left as is.
+    header = "" if first_token and first_token[0] in {"module", "prelude"} else "import Lean\n"
+    return f"{header}{prepared_code}{_AXIOM_AUDIT_COMMAND.replace('__MARKER__', marker)}"
+
+
+def _parse_axiom_audit_output(returncode: int, output: str, marker: str) -> LeanAxiomAudit:
+    text = output or ""
+    if returncode != 0 or "error:" in text.lower():
+        return LeanAxiomAudit(
+            status="unavailable",
+            detail=f"Lean did not complete the axiom audit (exit code {returncode}).",
+        )
+    lines = [line.strip() for line in text.splitlines()]
+    if f"{marker} BEGIN" not in lines or f"{marker} END" not in lines:
+        return LeanAxiomAudit(
+            status="blocked",
+            detail="Lean finished without reaching the end of the file.",
+        )
+    prefix = f"{marker} AXIOM "
+    axioms = sorted({line[len(prefix):].strip() for line in lines if line.startswith(prefix)})
+    return LeanAxiomAudit(status="reported", axioms=tuple(name for name in axioms if name))
 
 
 def _strip_lean_comments_and_strings(code: str) -> str:
@@ -792,7 +857,7 @@ class Lean4Client:
     ) -> tuple[int, str, str]:
         temp_path = self.workspace_dir / temp_filename
         try:
-            await asyncio.to_thread(temp_path.write_text, prepared_code, encoding="utf-8")
+            await asyncio.to_thread(temp_path.write_bytes, prepared_code.encode("utf-8"))
             return await self._run_process(
                 [self.lake_path, "env", self.lean_path or self._resolve_executable("lean"), temp_filename],
                 cwd=self.workspace_dir,
@@ -1653,6 +1718,7 @@ class Lean4Client:
             ).strip()
         return error_slice, failing_tactic_index
 
+    @recorded_lean_check("check_proof", lean_code_argument)
     async def check_proof(self, lean_code: str, timeout: int = 600, *, allow_placeholders: bool = False) -> Lean4Result:
         """Write a temp Lean file, run Lean 4, and return structured feedback."""
         if not system_config.lean4_enabled:
@@ -1773,6 +1839,36 @@ class Lean4Client:
             raw_stderr=stderr.strip(),
         )
 
+    @recorded_lean_check("audit_axioms", axiom_audit_argument)
+    async def audit_axioms(self, lean_code: str, timeout: int = 600) -> LeanAxiomAudit:
+        """Ask the Lean kernel which axioms the declarations of ``lean_code`` depend on.
+
+        Runs a second subprocess check of an audit copy of an already accepted
+        source. It never starts workspace setup, repairs the workspace, or
+        produces a compile receipt; anything that keeps Lean from reporting
+        is returned as ``unavailable`` for the caller to decide on.
+        """
+        if not system_config.lean4_enabled:
+            return LeanAxiomAudit(status="unavailable", detail="Lean 4 is disabled.")
+        prepared_code = self._prepare_lean_code(lean_code)
+        if not prepared_code:
+            return LeanAxiomAudit(status="unavailable", detail="No Lean 4 code was provided.")
+        if not self.get_workspace_status()["ready"]:
+            return LeanAxiomAudit(status="unavailable", detail="The Lean 4 workspace is not ready.")
+
+        marker = f"MOTO_AXIOM_AUDIT_{uuid.uuid4().hex}"
+        audit_source = _build_axiom_audit_source(prepared_code, marker)
+        temp_filename = f"MOTOAxiomAudit_{uuid.uuid4().hex}.lean"
+        async with self._get_lean_execution_lock():
+            returncode, stdout, stderr = await self._run_lean_file_once(
+                temp_filename=temp_filename,
+                prepared_code=audit_source,
+                timeout=timeout,
+            )
+        combined_output = self._combined_process_output(stdout, stderr)
+        return _parse_axiom_audit_output(returncode, combined_output, marker)
+
+    @recorded_lean_check("check_tactic_script", tactic_script_argument)
     async def check_tactic_script(
         self,
         theorem_header: str,
@@ -2421,7 +2517,7 @@ class Lean4LspClient(Lean4Client):
         self._open_document_versions[uri] = version
 
         try:
-            await asyncio.to_thread(temp_path.write_text, prepared_code, encoding="utf-8")
+            await asyncio.to_thread(temp_path.write_bytes, prepared_code.encode("utf-8"))
             await self._send_notification(
                 "textDocument/didOpen",
                 {
@@ -2471,6 +2567,7 @@ class Lean4LspClient(Lean4Client):
                 if temp_path.exists():
                     await asyncio.to_thread(temp_path.unlink)
 
+    @recorded_lean_check("check_proof", lean_code_argument)
     async def check_proof(self, lean_code: str, timeout: int = 600, *, allow_placeholders: bool = False) -> Lean4Result:
         """Check a proof through the persistent Lean LSP when healthy, otherwise fall back."""
         if not system_config.lean4_enabled:
@@ -2540,6 +2637,7 @@ class Lean4LspClient(Lean4Client):
                 if self._lsp_healthy:
                     self._schedule_idle_shutdown()
 
+    @recorded_lean_check("check_tactic_script", tactic_script_argument)
     async def check_tactic_script(
         self,
         theorem_header: str,

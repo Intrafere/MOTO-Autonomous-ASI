@@ -11,7 +11,15 @@ from typing import Any, Optional, Dict, Callable, List, Tuple
 from datetime import datetime
 
 from backend.shared.config import system_config, rag_config
-from backend.shared.models import CompilerState, CompilerSubmission, CompilerValidationResult, WorkflowTask, ValidationResult, ModelConfig
+from backend.shared.models import (
+    DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+    CompilerState,
+    CompilerSubmission,
+    CompilerValidationResult,
+    ModelConfig,
+    ValidationResult,
+    WorkflowTask,
+)
 from backend.shared.api_client_manager import RetryableProviderError, api_client_manager
 from backend.shared.activity import fill_missing_activity_metadata, normalize_activity_payload
 from backend.shared.openrouter_client import FreeModelExhaustedError, OpenRouterInvalidResponseError
@@ -268,13 +276,21 @@ class CompilerCoordinator:
         critique_submitter_openrouter_reasoning_effort: str = "auto",
         critique_submitter_lm_studio_fallback: Optional[str] = None,
         validator_supercharge_enabled: bool = False,
+        validator_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         validator_temperature: Optional[float] = None,
+        validator_max_call_seconds: Optional[int] = None,
         writer_supercharge_enabled: bool = False,
+        writer_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         writer_temperature: Optional[float] = None,
+        writer_max_call_seconds: Optional[int] = None,
         high_param_supercharge_enabled: bool = False,
+        high_param_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         high_param_temperature: Optional[float] = None,
+        high_param_max_call_seconds: Optional[int] = None,
         critique_submitter_supercharge_enabled: bool = False,
+        critique_submitter_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         critique_submitter_temperature: Optional[float] = None,
+        critique_submitter_max_call_seconds: Optional[int] = None,
         allow_mathematical_proofs: bool = True,
         proof_context_requesting_run_id: str = "",
         proof_competition=None,
@@ -346,13 +362,21 @@ class CompilerCoordinator:
         self.critique_submitter_openrouter_reasoning_effort = high_param_openrouter_reasoning_effort
         self.critique_submitter_lm_studio_fallback = high_param_lm_studio_fallback
         self.validator_supercharge_enabled = validator_supercharge_enabled
+        self.validator_supercharge_acceptance_depth = validator_supercharge_acceptance_depth
         self.validator_temperature = validator_temperature
+        self.validator_max_call_seconds = validator_max_call_seconds
         self.writer_supercharge_enabled = writer_supercharge_enabled
+        self.writer_supercharge_acceptance_depth = writer_supercharge_acceptance_depth
         self.writer_temperature = writer_temperature
+        self.writer_max_call_seconds = writer_max_call_seconds
         self.high_param_supercharge_enabled = high_param_supercharge_enabled
+        self.high_param_supercharge_acceptance_depth = high_param_supercharge_acceptance_depth
         self.high_param_temperature = high_param_temperature
+        self.high_param_max_call_seconds = high_param_max_call_seconds
         self.critique_submitter_supercharge_enabled = high_param_supercharge_enabled
+        self.critique_submitter_supercharge_acceptance_depth = high_param_supercharge_acceptance_depth
         self.critique_submitter_temperature = high_param_temperature
+        self.critique_submitter_max_call_seconds = high_param_max_call_seconds
         self.allow_mathematical_proofs = bool(allow_mathematical_proofs)
         
         # Reset workflow state for fresh start
@@ -461,7 +485,9 @@ class CompilerCoordinator:
                 context_window=system_config.compiler_writer_context_window,
                 max_output_tokens=system_config.compiler_writer_max_output_tokens,
                 supercharge_enabled=self.writer_supercharge_enabled,
-                temperature=self.writer_temperature
+                supercharge_acceptance_depth=self.writer_supercharge_acceptance_depth,
+                temperature=self.writer_temperature,
+                max_call_seconds=self.writer_max_call_seconds,
             )
         )
         
@@ -501,7 +527,9 @@ class CompilerCoordinator:
                 context_window=system_config.compiler_high_param_context_window,
                 max_output_tokens=system_config.compiler_high_param_max_output_tokens,
                 supercharge_enabled=self.high_param_supercharge_enabled,
-                temperature=self.high_param_temperature
+                supercharge_acceptance_depth=self.high_param_supercharge_acceptance_depth,
+                temperature=self.high_param_temperature,
+                max_call_seconds=self.high_param_max_call_seconds,
             )
         )
         high_param_role_config = ModelConfig(
@@ -513,7 +541,9 @@ class CompilerCoordinator:
             context_window=system_config.compiler_high_param_context_window,
             max_output_tokens=system_config.compiler_high_param_max_output_tokens,
             supercharge_enabled=self.high_param_supercharge_enabled,
-            temperature=self.high_param_temperature
+            supercharge_acceptance_depth=self.high_param_supercharge_acceptance_depth,
+            temperature=self.high_param_temperature,
+            max_call_seconds=self.high_param_max_call_seconds,
         )
         api_client_manager.configure_role(
             role_id="compiler_rigor_formalization",
@@ -528,7 +558,9 @@ class CompilerCoordinator:
             context_window=self.validator_context_window,
             max_output_tokens=self.validator_max_tokens,
             supercharge_enabled=self.validator_supercharge_enabled,
-            temperature=self.validator_temperature
+            supercharge_acceptance_depth=self.validator_supercharge_acceptance_depth,
+            temperature=self.validator_temperature,
+            max_call_seconds=self.validator_max_call_seconds,
         )
         api_client_manager.configure_role(
             role_id="compiler_rigor_novelty",
@@ -558,7 +590,9 @@ class CompilerCoordinator:
                 context_window=self.validator_context_window,
                 max_output_tokens=self.validator_max_tokens,
                 supercharge_enabled=self.validator_supercharge_enabled,
-                temperature=self.validator_temperature
+                supercharge_acceptance_depth=self.validator_supercharge_acceptance_depth,
+                temperature=self.validator_temperature,
+                max_call_seconds=self.validator_max_call_seconds,
             )
         )
         
@@ -3731,7 +3765,9 @@ INVALID:
                 context_window=self.validator_context_window,
                 max_output_tokens=self.validator_max_tokens,
                 supercharge_enabled=self.validator_supercharge_enabled,
-                temperature=self.validator_temperature
+                supercharge_acceptance_depth=self.validator_supercharge_acceptance_depth,
+                temperature=self.validator_temperature,
+                max_call_seconds=self.validator_max_call_seconds,
             )
         )
         
@@ -3747,7 +3783,9 @@ INVALID:
                 context_window=self.validator_context_window,
                 max_output_tokens=self.validator_max_tokens,
                 supercharge_enabled=self.validator_supercharge_enabled,
-                temperature=self.validator_temperature
+                supercharge_acceptance_depth=self.validator_supercharge_acceptance_depth,
+                temperature=self.validator_temperature,
+                max_call_seconds=self.validator_max_call_seconds,
             )
         )
         

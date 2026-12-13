@@ -17,6 +17,9 @@ const HOSTED_FEATURES = {
   claude_api_available: false,
   amazon_bedrock_available: false,
   vllm_available: false,
+  openai_compatible_available: false,
+  autonomous_director_available: true,
+  chat_log_capture_available: true,
   subscription_providers: [
     { id: 'openai_codex_oauth', label: 'OpenAI Codex', auth_kind: 'oauth_pkce', available: false },
     { id: 'xai_grok_oauth', label: 'xAI Grok', auth_kind: 'oauth_pkce', available: false },
@@ -25,6 +28,7 @@ const HOSTED_FEATURES = {
     { id: 'claude_api', label: 'Anthropic Claude', auth_kind: 'api_key', available: false },
     { id: 'amazon_bedrock', label: 'Amazon Bedrock', auth_kind: 'api_key', available: false },
     { id: 'vllm', label: 'vLLM', auth_kind: 'local_server', available: false },
+    { id: 'openai_compatible', label: 'OpenAI-Compatible', auth_kind: 'custom_endpoint', available: false },
   ],
 };
 
@@ -36,6 +40,7 @@ const DISABLED_TRANSLATION_STATUS = {
   batch_translation: false,
   modes: ['autonomous', 'aggregator', 'compiler'],
   max_parallel_jobs: 1,
+  parallel_jobs_unlimited: false,
   state: 'disabled',
   status_label: 'disabled',
   message: 'Foreign Language Translation w/ Top-p is off.',

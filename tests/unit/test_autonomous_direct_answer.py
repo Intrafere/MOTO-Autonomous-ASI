@@ -94,10 +94,17 @@ def exploring(monkeypatch, answers):
         SimpleNamespace(topic_id="t2", topic_prompt="Empty topic", status="in_progress", submission_count=0),
     ]))
 
-    async def brainstorm_context(topic_id, max_tokens, query=""):
+    coordinator._run_id = "run-7"
+    contexts: list[dict] = []
+
+    async def brainstorm_context(topic_id, max_tokens, query="", include_sources=None, requesting_run_id=""):
+        contexts.append(
+            {"topic_id": topic_id, "include_sources": include_sources, "requesting_run_id": requesting_run_id}
+        )
         return f"IDEAS OF {topic_id}", False
 
     monkeypatch.setattr(coordinator_module.autonomous_rag_manager, "get_brainstorm_context", brainstorm_context)
+    coordinator.test_brainstorm_contexts = contexts
     return coordinator, calls, replies
 
 
@@ -155,6 +162,11 @@ async def test_one_call_answers_the_question_from_the_explored_ideas(exploring, 
     assert record["answer"] == "Build design A first, because it removes the main risk."
     assert record["question"] == QUESTION and record["exploration_complete"] is True
     assert record["basis"]["topics"] == ["t1", "t0"]
+    # Each topic is read from its own source only, with the run's pruned inline proofs left out.
+    assert coordinator.test_brainstorm_contexts == [
+        {"topic_id": "t1", "include_sources": ["brainstorm_t1"], "requesting_run_id": "run-7"},
+        {"topic_id": "t0", "include_sources": ["brainstorm_t0"], "requesting_run_id": "run-7"},
+    ]
     assert (await answers.latest())["answer_id"] == record["answer_id"]
     events = [call.args[0] for call in coordinator._broadcast.await_args_list]
     assert events == ["direct_answer_started", "direct_answer_ready"]

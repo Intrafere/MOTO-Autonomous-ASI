@@ -25,7 +25,8 @@ const CARET_INSET = 18;
 // Mathematical Proofs has the only card today: which kinds of proof discovery
 // may propose, and Concurrent Proof Attempts. These are process-wide proof
 // settings, the same ones the advanced proof settings edit, so each change
-// saves immediately and is published to other surfaces.
+// saves immediately and is published to other surfaces. A locked run fixes
+// the proof types only; the concurrency count stays editable.
 export default function AllowedOutputsRow({
   rowTitle,
   proofOutputsAvailable,
@@ -106,7 +107,10 @@ export default function AllowedOutputsRow({
   const kinds = proofKindsFromStatus(proofStatus);
   const proofsOn = Boolean(proofs.checked);
   const settingsReady = Boolean(proofStatus);
-  const controlsDisabled = optionsLocked || saving || !settingsReady || !proofsOn;
+  // Proof types stay fixed for a run. The concurrency count is read again at
+  // every proof round, so it stays editable while a run is active.
+  const concurrencyDisabled = saving || !settingsReady || !proofsOn;
+  const controlsDisabled = optionsLocked || concurrencyDisabled;
 
   const toggleKind = (kind, checked) => {
     const next = { ...kinds, [kind]: checked };
@@ -160,7 +164,9 @@ export default function AllowedOutputsRow({
   if (loadError) statusNote = loadError;
   else if (!settingsReady) statusNote = 'Loading proof settings...';
   else if (!proofsOn) statusNote = 'Turn on Mathematical Proofs to change these options.';
-  else if (optionsLocked) statusNote = 'Stop the run to change these options.';
+  else if (optionsLocked) {
+    statusNote = 'Stop the run to change proof types. Concurrent proof attempts can change now and applies from the next proof round.';
+  }
 
   return (
     <>
@@ -240,7 +246,7 @@ export default function AllowedOutputsRow({
                   data-proof-stepper=""
                   aria-label="Fewer concurrent proof attempts"
                   onClick={() => stepConcurrency(-1)}
-                  disabled={controlsDisabled || draftCount === 0}
+                  disabled={concurrencyDisabled || draftCount === 0}
                 >
                   −
                 </button>
@@ -264,7 +270,7 @@ export default function AllowedOutputsRow({
                       commitConcurrency(event.currentTarget.value);
                     }
                   }}
-                  disabled={controlsDisabled}
+                  disabled={concurrencyDisabled}
                 />
                 <button
                   type="button"
@@ -272,7 +278,7 @@ export default function AllowedOutputsRow({
                   data-proof-stepper=""
                   aria-label="More concurrent proof attempts"
                   onClick={() => stepConcurrency(1)}
-                  disabled={controlsDisabled || draftCount === MAX_CONCURRENT_PROOF_ATTEMPTS}
+                  disabled={concurrencyDisabled || draftCount === MAX_CONCURRENT_PROOF_ATTEMPTS}
                 >
                   +
                 </button>
@@ -325,7 +331,7 @@ function ProofKindOption({ featureId, title, description, checked, onChange }) {
 }
 
 // The arrow beside an output that opens or closes its options card.
-function OptionExpandToggle({ label, expanded, panelId, buttonRef, onToggle }) {
+export function OptionExpandToggle({ label, expanded, panelId, buttonRef, onToggle }) {
   const lowered = label.charAt(0).toLowerCase() + label.slice(1);
   return (
     <button
@@ -360,12 +366,13 @@ function sharesLineWithFollowing(pill, slot) {
   return needed <= row.clientWidth;
 }
 
-// An options card on its own line of the composer options row. When the pill
+// An options card on its own line of the row that holds its pill (the composer
+// options row, or the Additional Modalities line above it). When the pill
 // shares its line with the buttons after it, the card goes below them so
 // opening it never moves them; when they have already wrapped, it goes right
 // under the pill. The card centres itself under the arrow that opened it,
 // stays inside the row, and points at the arrow.
-function OptionPanel({ id, anchor, className, labelledBy, onClose, children }) {
+export function OptionPanel({ id, anchor, className, labelledBy, onClose, children }) {
   const slotRef = useRef(null);
   const panelRef = useRef(null);
   const [placement, setPlacement] = useState(null);
@@ -374,7 +381,7 @@ function OptionPanel({ id, anchor, className, labelledBy, onClose, children }) {
     const slot = slotRef.current;
     const panel = panelRef.current;
     if (!slot || !panel || !anchor) return undefined;
-    const pill = anchor.closest('.allowed-outputs-row');
+    const pill = anchor.closest('.additional-modalities-row, .allowed-outputs-row');
     const update = () => {
       const width = panel.offsetWidth;
       const slotBox = slot.getBoundingClientRect();

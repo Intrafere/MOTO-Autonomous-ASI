@@ -10,15 +10,22 @@ Messages API wire in ``claude_messages``.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import logging
 import os
 import random
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple
 
 import httpx
 
+from backend.shared.chat_log_recorder import (
+    RAW_REASONING_KEY,
+    capture_enabled as chat_log_capture_enabled,
+    responses_reasoning_items,
+)
 from backend.shared.chat_completion_stream import ChatCompletionStreamAccumulator, iter_sse_data
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.openrouter_client import sanitize_provider_error_text
@@ -63,6 +70,22 @@ class _ChatStreamResult:
     terminal: bool
     data: Dict[str, Any]
     unreadable: bool = False
+
+
+# Chat Completions base URL chosen for the current call, set by a client that spreads
+# one model's calls over several servers. Kept per task, so concurrent calls never
+# send to another call's server.
+_chat_base_url_for_call: ContextVar[Optional[str]] = ContextVar("chat_base_url_for_call", default=None)
+
+
+@contextmanager
+def chat_base_url_for_call(base_url: str) -> Iterator[None]:
+    """Send this task's Chat Completions requests to ``base_url``."""
+    token = _chat_base_url_for_call.set(base_url)
+    try:
+        yield
+    finally:
+        _chat_base_url_for_call.reset(token)
 
 
 class SubscriptionApiKeyClient:
@@ -606,6 +629,11 @@ class SubscriptionApiKeyClient:
             ],
             "usage": self._chat_usage(usage),
             "_moto_wire_api": "responses",
+            **(
+                {RAW_REASONING_KEY: responses_reasoning_items(data)}
+                if chat_log_capture_enabled() and responses_reasoning_items(data)
+                else {}
+            ),
         }
 
     @staticmethod
@@ -801,7 +829,8 @@ class SubscriptionApiKeyClient:
         self.profile.apply_stream_options(payload)
         max_retries = self.settings.max_retries
         default_base = self.base_url
-        chat_base = self._chat_base_urls.get(model) or default_base
+        call_base = _chat_base_url_for_call.get()
+        chat_base = call_base or self._chat_base_urls.get(model) or default_base
         tried_bases = {chat_base}
         for attempt in range(max_retries):
             next_base: Optional[str] = None
@@ -835,7 +864,7 @@ class SubscriptionApiKeyClient:
                         result = None
                     else:
                         result = await self._consume_chat_stream(response, model)
-                        if chat_base != default_base:
+                        if chat_base != default_base and not call_base:
                             self._chat_base_urls[model] = chat_base
             except httpx.TransportError as exc:
                 detail = self._detail(str(exc) or repr(exc))

@@ -2,11 +2,10 @@
 
 A role with no temperature sends none, so the provider applies the model's own
 default. Only extra copies of the same model running side by side (duplicate
-submitters) and Supercharge candidates 2-4 are spread, from an anchor: the
-role's own temperature, else the model's published default, else 1.0 (the
-standard default of the major providers). Spread values alternate +0.1, -0.1,
-+0.2, -0.2, ...; a value below 0 is skipped, so the spread goes up instead, and
-no value exceeds 2.0.
+submitters) are spread, from an anchor: the role's own temperature, else the
+model's published default, else 1.0 (the standard default of the major
+providers). Spread values alternate +0.1, -0.1, +0.2, -0.2, ...; a value below 0
+is skipped, so the spread goes up instead, and no value exceeds 2.0.
 """
 from __future__ import annotations
 
@@ -14,6 +13,7 @@ import re
 from typing import Any, Dict, Hashable, Iterable, Optional, Tuple
 
 from backend.shared.config import system_config
+from backend.shared.models import DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
 
 TEMPERATURE_STEP = 0.1
 UNIVERSAL_TEMPERATURE_ANCHOR = 1.0
@@ -49,12 +49,21 @@ def without_blank_temperature(value: Any) -> Any:
 
     Route fingerprints hash role configs; leaving out a blank temperature keeps
     fingerprints saved before roles had a temperature matching after upgrade.
+    ``max_call_seconds`` is always left out: a role's Max call time only bounds
+    how long one call may run, so it never changes which route a checkpoint used.
+    A default Supercharge Acceptance Depth is left out too, so fingerprints saved
+    before roles had one still match.
     """
     if isinstance(value, dict):
         return {
             key: without_blank_temperature(item)
             for key, item in value.items()
             if not (key == "temperature" and item is None)
+            and key != "max_call_seconds"
+            and not (
+                key == "supercharge_acceptance_depth"
+                and item == DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH
+            )
         }
     if isinstance(value, list):
         return [without_blank_temperature(item) for item in value]

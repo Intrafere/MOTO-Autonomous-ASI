@@ -1672,6 +1672,21 @@ class AutonomousProofRoundTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, "error_preserved")
         self.assertTrue(coordinator._stop_event.is_set())
         self.assertEqual(coordinator_module.research_metadata.clear_calls, [])
+        terminal = coordinator._terminal_event
+        self.assertIsNotNone(terminal)
+        self.assertEqual(terminal.reason, coordinator_module.PROOF_STAGE_ERROR_STOP_REASON)
+        self.assertTrue(terminal.recoverable)
+        self.assertFalse(terminal.fatal)
+
+    async def test_proof_error_after_stop_request_names_no_error(self):
+        fake_stage = _ErrorProofStage([])
+        coordinator = _configured_coordinator(fake_stage)
+        coordinator._current_topic_id = "topic_error"
+        coordinator._stop_event.set()
+
+        coordinator._stop_for_proof_stage_error("the proof check ran into an error")
+
+        self.assertIsNone(coordinator._terminal_event)
 
     async def test_proofs_only_handoff_saves_topic_boundary_without_paper_state(self):
         fake_stage = _FakeProofStage([0])

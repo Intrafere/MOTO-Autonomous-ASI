@@ -14,7 +14,7 @@ test('disabled incomplete competition drafts are omitted without erasing stored 
 const competition = { enabled: true, secondaries: [{ provider: 'openrouter', model_id: 'test/model',
   context_window: 64000, max_tokens: 8000, openrouter_provider: 'host',
   openrouter_reasoning_effort: 'high', lm_studio_fallback_id: 'local', supercharge_enabled: true,
-  temperature: 0.3 }] };
+  supercharge_acceptance_depth: 5, temperature: 0.3, max_call_seconds: 900 }] };
 
 test('legacy settings default off without persisting a primary', () => {
   expect(settingsToAutonomousConfig({}).proof_competition).toEqual({ enabled: false, secondaries: [] });

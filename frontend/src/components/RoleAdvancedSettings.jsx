@@ -1,19 +1,25 @@
 import React, { useEffect, useId, useState } from 'react';
 import HelpTooltip from './HelpTooltip';
 import {
+  defaultTemperatureDescription,
+  formatTemperature,
   normalizeRoleTemperature,
   ROLE_TEMPERATURE_FALLBACK_START,
   ROLE_TEMPERATURE_MAX,
   ROLE_TEMPERATURE_MIN,
   ROLE_TEMPERATURE_STEP,
   roleTemperatureSupport,
+  spreadTemperature,
 } from '../utils/roleTemperature';
+import {
+  formatMaxCallSeconds,
+  normalizeRoleMaxCallSeconds,
+  ROLE_MAX_CALL_SECONDS_MAX,
+  ROLE_MAX_CALL_SECONDS_MIN,
+  ROLE_MAX_CALL_SECONDS_START,
+} from '../utils/roleMaxCallTime';
 
 const DUPLICATE_NOTE = 'Duplicate submitters running this same model step away from this value (or from the published default, else 1.0) by 0.1 at a time: +0.1, −0.1, +0.2, −0.2 and so on.';
-
-function formatTemperature(value) {
-  return Number.isInteger(value) ? value.toFixed(1) : String(value);
-}
 
 export function RoleTemperatureControl({
   temperature,
@@ -23,7 +29,7 @@ export function RoleTemperatureControl({
   openRouterModel = null,
   disabled = false,
   showDuplicateNote = false,
-  showSuperchargeNote = true,
+  temperatureVariant = 0,
   localFallbackAvailable = true,
 }) {
   const controlId = useId();
@@ -44,8 +50,18 @@ export function RoleTemperatureControl({
 
   const modelName = openRouterModel?.name || modelId;
   const defaultHint = support.publishedDefault !== null
-    ? `Default: sends nothing, so ${modelName || 'the model'} uses its own default (published: ${formatTemperature(support.publishedDefault)}).`
-    : "Default: sends nothing, so the provider uses the model's own default.";
+    ? `Default: sends nothing, so ${modelName || 'the model'} uses its own default temperature, ${formatTemperature(support.publishedDefault)}.`
+    : `Default: sends nothing, so the provider uses the model's own default. No default temperature was found for this model; the standard is ${formatTemperature(ROLE_TEMPERATURE_FALLBACK_START)}.`;
+
+  // A duplicate copy of the same model runs at a spread value, not at its setting.
+  const spreadAnchor = stored ?? support.publishedDefault ?? ROLE_TEMPERATURE_FALLBACK_START;
+  const spreadValue = temperatureVariant > 0 ? spreadTemperature(spreadAnchor, temperatureVariant) : null;
+  const spreadOffset = spreadValue === null ? 0 : Math.round((spreadValue - spreadAnchor) * 100) / 100;
+  const spreadNote = spreadValue === null ? '' : (
+    `This submitter is copy ${temperatureVariant + 1} of this same model, so it runs at temperature ${formatTemperature(spreadValue)} `
+    + `(${spreadOffset >= 0 ? '+' : '−'}${formatTemperature(Math.abs(spreadOffset))} from `
+    + `${stored !== null ? 'its setting' : (support.publishedDefault !== null ? 'the model default' : 'the standard')} ${formatTemperature(spreadAnchor)}).`
+  );
 
   const changeMode = (mode) => {
     if (mode === 'default') {
@@ -102,7 +118,7 @@ export function RoleTemperatureControl({
           disabled={disabled || !support.supported}
           aria-describedby={hintId}
         >
-          <option value="default">Default</option>
+          <option value="default">{`Default (${defaultTemperatureDescription(support.publishedDefault)})`}</option>
           <option value="custom">Custom</option>
         </select>
         {custom && (
@@ -122,7 +138,7 @@ export function RoleTemperatureControl({
       <small id={hintId} className="settings-hint">
         {support.supported
           ? (custom
-            ? `Sends temperature ${formatTemperature(stored)} for this role.${showSuperchargeNote ? ' With Supercharge on, the extra candidate answers step away from it by 0.1 at a time.' : ''}`
+            ? `Sends temperature ${formatTemperature(stored)} for this role.`
             : defaultHint)
           : support.reason}
       </small>
@@ -141,6 +157,9 @@ export function RoleTemperatureControl({
           </button>
         </div>
       )}
+      {spreadNote && support.supported && (
+        <small className="settings-hint role-temperature-spread">{spreadNote}</small>
+      )}
       {showDuplicateNote && support.supported && (
         <small className="settings-hint">{DUPLICATE_NOTE}</small>
       )}
@@ -148,18 +167,107 @@ export function RoleTemperatureControl({
   );
 }
 
+// Optional per-role Max call time: Off (default) never stops a call; a custom
+// number of seconds stops one role call that runs longer and retries it.
+export function RoleMaxCallTimeControl({ maxCallSeconds, onMaxCallSecondsChange, disabled = false }) {
+  const controlId = useId();
+  const hintId = `${controlId}-hint`;
+  const stored = normalizeRoleMaxCallSeconds(maxCallSeconds);
+  const custom = stored !== null;
+  const [draft, setDraft] = useState(custom ? String(stored) : '');
+  const [invalid, setInvalid] = useState(false);
+
+  useEffect(() => {
+    if (stored !== null) {
+      setDraft((current) => (normalizeRoleMaxCallSeconds(current) === stored ? current : String(stored)));
+      setInvalid(false);
+    }
+  }, [stored]);
+
+  const changeMode = (mode) => {
+    setInvalid(false);
+    if (mode === 'off') {
+      onMaxCallSecondsChange(null);
+      return;
+    }
+    setDraft(String(ROLE_MAX_CALL_SECONDS_START));
+    onMaxCallSecondsChange(ROLE_MAX_CALL_SECONDS_START);
+  };
+
+  const changeValue = (raw) => {
+    setDraft(raw);
+    const next = normalizeRoleMaxCallSeconds(raw);
+    setInvalid(next === null);
+    if (next !== null) {
+      onMaxCallSecondsChange(next);
+    }
+  };
+
+  // Leaving the field with text that is not a valid limit restores the saved value.
+  const settleValue = () => {
+    setInvalid(false);
+    setDraft(stored === null ? '' : String(stored));
+  };
+
+  return (
+    <div className="settings-row role-temperature-control role-max-call-time-control">
+      <div className="role-temperature-label-row">
+        <label htmlFor={`${controlId}-mode`}>Max call time</label>
+      </div>
+      <div className="role-temperature-inputs">
+        <select
+          id={`${controlId}-mode`}
+          value={custom ? 'custom' : 'off'}
+          onChange={(event) => changeMode(event.target.value)}
+          disabled={disabled || !onMaxCallSecondsChange}
+          aria-describedby={hintId}
+        >
+          <option value="off">Off</option>
+          <option value="custom">Custom</option>
+        </select>
+        {custom && (
+          <input
+            type="number"
+            aria-label="Max call time in seconds"
+            min={ROLE_MAX_CALL_SECONDS_MIN}
+            max={ROLE_MAX_CALL_SECONDS_MAX}
+            step={1}
+            value={draft}
+            disabled={disabled}
+            aria-invalid={invalid || undefined}
+            onChange={(event) => changeValue(event.target.value)}
+            onBlur={settleValue}
+          />
+        )}
+      </div>
+      <small id={hintId} className="settings-hint">
+        {custom
+          ? `Stops one call of this role after ${formatMaxCallSeconds(stored)} (${stored} s) and retries it. Most providers still bill a stopped call.`
+          : 'Off: a call of this role is never stopped for taking long.'}
+      </small>
+      {invalid && (
+        <small className="settings-hint" role="alert">
+          {`Enter a whole number of seconds from ${ROLE_MAX_CALL_SECONDS_MIN} to ${ROLE_MAX_CALL_SECONDS_MAX}.`}
+        </small>
+      )}
+    </div>
+  );
+}
+
 // Collapsed "Advanced" section on a role card: the role's reasoning-effort
-// control (passed as children) and its temperature.
+// control (passed as children), its temperature, and its Max call time.
 export default function RoleAdvancedSettings({
   children,
   temperature,
   onTemperatureChange,
+  maxCallSeconds = null,
+  onMaxCallSecondsChange,
   provider,
   modelId,
   openRouterModel = null,
   disabled = false,
   showDuplicateNote = false,
-  showSuperchargeNote = true,
+  temperatureVariant = 0,
   localFallbackAvailable = true,
   roleName = '',
 }) {
@@ -189,9 +297,16 @@ export default function RoleAdvancedSettings({
             openRouterModel={openRouterModel}
             disabled={disabled}
             showDuplicateNote={showDuplicateNote}
-            showSuperchargeNote={showSuperchargeNote}
+            temperatureVariant={temperatureVariant}
             localFallbackAvailable={localFallbackAvailable}
           />
+          {onMaxCallSecondsChange && (
+            <RoleMaxCallTimeControl
+              maxCallSeconds={maxCallSeconds}
+              onMaxCallSecondsChange={onMaxCallSecondsChange}
+              disabled={disabled}
+            />
+          )}
         </div>
       )}
     </div>

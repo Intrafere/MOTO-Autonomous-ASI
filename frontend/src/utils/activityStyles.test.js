@@ -37,6 +37,7 @@ import {
   withRouteIdentity,
 } from './activityStyles';
 import { formatMasterProofBadge, isMasterProof } from './proofPresentation';
+import { DIRECTOR_EVENTS, formatDirectorEventMessage } from './activityStyles';
 
 test('context overflow activity identifies the effective or configured model', () => {
   expect(formatContextOverflowActivityMessage({
@@ -894,4 +895,43 @@ test('a proof check stopped by a model-output contract failure renders as an err
   expect(text).not.toContain('complete:');
   expect(getActivityClass('proof_check_complete', { data: contractFailure })).toBe('activity-warning');
   expect(getActivityIcon('proof_check_complete', { data: contractFailure })).toBe('!');
+});
+
+describe('Autonomous Director activity', () => {
+  test('writes plain messages for each Director event', () => {
+    expect(formatDirectorEventMessage('director_decision', {
+      decision: 'continue_session',
+      progress_assessment: 'Two new lemmas were proved.',
+      route_changes: [],
+    })).toBe('Director review: continue the current session - Two new lemmas were proved.');
+    expect(formatDirectorEventMessage('director_decision', {
+      decision: 'new_session', route_changes: [{ role: 'validator' }],
+    })).toBe('Director review: start a new episode (1 model change)');
+    expect(formatDirectorEventMessage('director_review_started', { reason: 'no_progress' }))
+      .toBe('Director review started (no recent progress)');
+    expect(formatDirectorEventMessage('director_episode_started', { episode: 3, sub_goal: true }))
+      .toBe('Director: episode 3 started with a new focus');
+    expect(formatDirectorEventMessage('director_waiting', { delay_seconds: 120, repair: false }))
+      .toBe('Director: next episode starts in 2 min');
+    expect(formatDirectorEventMessage('director_waiting', { delay_seconds: 30, repair: false, new_episode: false, episode: 4 }))
+      .toBe('Director: episode 4 resumes in 30 s');
+    expect(formatDirectorEventMessage('director_episode_started', { episode: 4, resumed: true }))
+      .toBe('Director: episode 4 resumed');
+    expect(formatDirectorEventMessage('director_waiting', { delay_seconds: 30, repair: true }))
+      .toBe('Director: waiting for a provider or setup fix; trying again in 30 s');
+    expect(formatDirectorEventMessage('director_verification_failed', { first_reason: 'Requirement 2 lacks a proof.' }))
+      .toBe('Director: the solution did not pass verification yet - Requirement 2 lacks a proof. Research continues.');
+    expect(formatDirectorEventMessage('director_goal_solved', {}))
+      .toBe('Director: research goal solved and verified');
+    expect(formatDirectorEventMessage('director_start_failed', { error_detail: 'RuntimeError' }))
+      .toBe('Director could not start the next episode: RuntimeError. It will try again.');
+  });
+
+  test('gives every Director event an icon and the solved event a gold class', () => {
+    DIRECTOR_EVENTS.forEach((event) => {
+      expect(getActivityIcon(event, { data: {} })).toBeTruthy();
+    });
+    expect(getActivityClass('director_goal_solved', { data: {} })).toBe('activity-director-solved');
+    expect(getActivityClass('director_review_failed', { data: {} })).toBe('activity-warning');
+  });
 });

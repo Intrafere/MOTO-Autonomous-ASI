@@ -389,3 +389,54 @@ async def reset_token_calibration(request: TokenCalibrationResetRequest) -> Toke
     token_calibration.reset(request.provider, request.model)
     await token_calibration.save()
     return TokenCalibrationResponse(**token_calibration.snapshot())
+
+
+class SpendPriceRequest(BaseModel):
+    input_per_million: float = Field(ge=0, le=1_000_000)
+    output_per_million: float = Field(ge=0, le=1_000_000)
+
+
+class SpendSettingsRequest(BaseModel):
+    # Model id -> price in US dollars per million tokens; null removes the price.
+    prices: Dict[str, SpendPriceRequest | None] = Field(default_factory=dict, max_length=500)
+    daily_target_usd: float | None = Field(default=None, gt=0, le=1_000_000)
+    # Leave the daily target unchanged unless this is true.
+    update_daily_target: bool = False
+
+
+@router.get("/api/spend")
+async def get_spend() -> Dict[str, Any]:
+    """Return estimated spend: all-time and today, per model, at the user's prices."""
+    from backend.shared.spend_meter import spend_meter
+
+    return {"success": True, **spend_meter.snapshot()}
+
+
+@router.post("/api/spend/settings")
+async def update_spend_settings(request: SpendSettingsRequest) -> Dict[str, Any]:
+    """Set model prices and the optional daily spend target (a pace indicator only)."""
+    from backend.shared.spend_meter import spend_meter
+
+    prices = {
+        model: (price.model_dump() if price is not None else None)
+        for model, price in request.prices.items()
+    }
+    try:
+        if request.update_daily_target:
+            spend_meter.update_settings(prices=prices, daily_target_usd=request.daily_target_usd)
+        else:
+            spend_meter.update_settings(prices=prices)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await spend_meter.save()
+    return {"success": True, **spend_meter.snapshot()}
+
+
+@router.post("/api/spend/reset")
+async def reset_spend() -> Dict[str, Any]:
+    """Forget counted tokens; prices and the daily target are kept."""
+    from backend.shared.spend_meter import spend_meter
+
+    spend_meter.reset_counts()
+    await spend_meter.save()
+    return {"success": True, **spend_meter.snapshot()}

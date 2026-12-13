@@ -1,7 +1,18 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import HelpTooltip from '../HelpTooltip';
 import UsageLevelBadge from '../UsageLevelBadge';
+import ProofCheckAdvancedOptions from './ProofCheckAdvancedOptions';
+import { api } from '../../services/api';
+import { buildProofRuntimeConfigForSource } from '../../hooks/useProofCheckRuntime';
+import { normalizeFeaturesPayload } from '../../utils/featureCapabilities';
+import {
+  DEFAULT_EMPTY_ROUND_LIMIT,
+  editorConfigToProofRole,
+  parseEmptyRoundLimitInput,
+  proofRoleToEditorConfig,
+  proofRunModelProblem,
+} from '../../utils/proofRunOverrides';
 import './ProofCheckModeModal.css';
 
 const MODE_OPTIONS = [
@@ -14,8 +25,8 @@ const MODE_OPTIONS = [
   {
     value: 'loop_with_pruning',
     title: 'Run Rounds on Loop With Pruning',
-    description: 'Run proof-search rounds continuously until you press Stop, a hard repair condition ends the run, or 10 consecutive rounds find no candidates. Each empty round is reported in Live Activity.',
-    help: 'Runs proof rounds continuously in the current backend process. The no-discovery streak resets whenever a round finds at least one candidate, so the total number of rounds remains unlimited while discovery makes progress. The run completes normally after 10 consecutive empty rounds. A backend restart or hard provider, model, source, or runtime repair condition also ends it. After every three accepted novel proofs, or material proof-memory context pressure, Rigor & Proofs may propose at most one redundant occurrence and Validator must approve. Nothing is deleted; no-prune is normal.',
+    description: 'Run proof-search rounds continuously until you press Stop, a hard repair condition ends the run, or 10 consecutive rounds find no candidates (change this under Advanced). Each empty round is reported in Live Activity.',
+    help: 'Runs proof rounds continuously in the current backend process. The no-discovery streak resets whenever a round finds at least one candidate, so the total number of rounds remains unlimited while discovery makes progress. The run completes normally after 10 consecutive empty rounds; Advanced changes that number, and 0 keeps the loop going until you press Stop. A backend restart or hard provider, model, source, or runtime repair condition also ends it. After every three accepted novel proofs, or material proof-memory context pressure, Rigor & Proofs may propose at most one redundant occurrence and Validator must approve. Nothing is deleted; no-prune is normal.',
   },
 ];
 
@@ -27,8 +38,13 @@ function getSourceTitlePreview(sourceTitle) {
   return `${normalized.slice(0, SOURCE_TITLE_PREVIEW_LIMIT - 1).trimEnd()}…`;
 }
 
+// Confirms a user-started proof check: run mode plus optional per-run Advanced options.
+// onConfirm(mode, { proofModelOverride, validatorModelOverride, noDiscoveryRoundLimit }) receives null for
+// options left at their defaults.
 export default function ProofCheckModeModal({
   sourceTitle = '',
+  sourceType = '',
+  sourceId = '',
   initialMode = 'one_round',
   busy = false,
   error = '',
@@ -38,24 +54,65 @@ export default function ProofCheckModeModal({
   const titleId = useId();
   const descriptionId = useId();
   const statusId = useId();
+  const advancedId = useId();
   const dialogRef = useRef(null);
   const closeButtonRef = useRef(null);
+  const busyRef = useRef(busy);
+  const onCloseRef = useRef(onClose);
+  busyRef.current = busy;
+  onCloseRef.current = onClose;
   const [mode, setMode] = useState(
     MODE_OPTIONS.some((option) => option.value === initialMode) ? initialMode : 'one_round',
   );
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedLoaded, setAdvancedLoaded] = useState(false);
+  const [capabilities, setCapabilities] = useState(null);
+  const [useDifferentModel, setUseDifferentModel] = useState(false);
+  const [useDifferentValidator, setUseDifferentValidator] = useState(false);
+  const defaultRuntimeConfig = useMemo(
+    () => (sourceType ? buildProofRuntimeConfigForSource(sourceType, sourceId) : null) || null,
+    [sourceType, sourceId],
+  );
+  const [modelConfig, setModelConfig] = useState(
+    () => proofRoleToEditorConfig(defaultRuntimeConfig?.brainstorm || null),
+  );
+  const [validatorConfig, setValidatorConfig] = useState(
+    () => proofRoleToEditorConfig(defaultRuntimeConfig?.validator || null),
+  );
+  const [limitsLoading, setLimitsLoading] = useState(false);
+  const [validatorLimitsLoading, setValidatorLimitsLoading] = useState(false);
+  const [emptyRoundText, setEmptyRoundText] = useState(String(DEFAULT_EMPTY_ROUND_LIMIT));
+  const [localError, setLocalError] = useState('');
 
+  // Desktop vs hosted providers for the model cards; desktop until /api/features answers.
+  const anyModelCard = useDifferentModel || useDifferentValidator;
+  useEffect(() => {
+    if (!anyModelCard || capabilities) return undefined;
+    let isCurrent = true;
+    api.getFeatures()
+      .then((payload) => {
+        if (isCurrent) setCapabilities(normalizeFeaturesPayload(payload));
+      })
+      .catch((err) => console.error('Failed to load feature flags for the proof check model:', err));
+    return () => {
+      isCurrent = false;
+    };
+  }, [anyModelCard, capabilities]);
+
+  // Mount-only: callers pass inline callbacks, and re-running on each parent render
+  // would pull focus away from the Advanced fields while the user types.
   useEffect(() => {
     const previouslyFocused = document.activeElement;
     closeButtonRef.current?.focus();
     const handleKeyDown = (event) => {
-      if (event.key === 'Escape' && !busy) {
+      if (event.key === 'Escape' && !busyRef.current) {
         event.preventDefault();
-        onClose?.();
+        onCloseRef.current?.();
         return;
       }
       if (event.key !== 'Tab' || !dialogRef.current) return;
       const focusable = dialogRef.current.querySelectorAll(
-        'button:not(:disabled), input:not(:disabled), [href], [tabindex]:not([tabindex="-1"])',
+        'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])',
       );
       if (!focusable.length) {
         event.preventDefault();
@@ -77,16 +134,79 @@ export default function ProofCheckModeModal({
       window.removeEventListener('keydown', handleKeyDown);
       previouslyFocused?.focus?.();
     };
-  }, [busy, onClose]);
+  }, []);
 
   if (typeof document === 'undefined') return null;
 
   const sourceTitlePreview = getSourceTitlePreview(sourceTitle);
 
+  const lmStudioEnabled = capabilities?.lmStudioEnabled !== false;
+
+  // Per-run options, or an error message when one keeps the run from starting.
+  const buildRunOptions = () => {
+    const options = { proofModelOverride: null, validatorModelOverride: null, noDiscoveryRoundLimit: null };
+    if (useDifferentModel) {
+      if (limitsLoading) {
+        return { error: 'Still loading the context window and max output for the chosen model…' };
+      }
+      const problem = proofRunModelProblem(modelConfig, { lmStudioEnabled });
+      if (problem) return { error: problem };
+      options.proofModelOverride = editorConfigToProofRole(modelConfig, { lmStudioEnabled });
+    }
+    if (useDifferentValidator) {
+      if (validatorLimitsLoading) {
+        return { error: 'Still loading the context window and max output for the chosen Validator model…' };
+      }
+      const problem = proofRunModelProblem(validatorConfig, { lmStudioEnabled, kind: 'validator' });
+      if (problem) return { error: problem };
+      options.validatorModelOverride = editorConfigToProofRole(validatorConfig, { lmStudioEnabled });
+    }
+    if (mode === 'loop_with_pruning') {
+      const limit = parseEmptyRoundLimitInput(emptyRoundText);
+      if (limit === null) {
+        return { error: 'Enter a whole number of 0 or more for the empty-round limit (0 = unlimited).' };
+      }
+      if (limit !== DEFAULT_EMPTY_ROUND_LIMIT) options.noDiscoveryRoundLimit = limit;
+    }
+    return { options };
+  };
+
   const confirm = async (event) => {
     event.preventDefault();
-    if (!busy) await onConfirm?.(mode);
+    if (busy) return;
+    const { options, error: optionsError } = buildRunOptions();
+    if (optionsError) {
+      setAdvancedOpen(true);
+      setAdvancedLoaded(true);
+      setLocalError(optionsError);
+      return;
+    }
+    setLocalError('');
+    await onConfirm?.(mode, options);
   };
+
+  const clearLocalError = () => setLocalError('');
+  // Shown beside the collapsed Advanced button, so choices made there stay visible.
+  const advancedSummary = [
+    useDifferentModel ? `Proof model: ${modelConfig.modelId || 'not chosen'}` : '',
+    useDifferentValidator ? `Validator: ${validatorConfig.modelId || 'not chosen'}` : '',
+    mode === 'loop_with_pruning' && emptyRoundText.trim() !== String(DEFAULT_EMPTY_ROUND_LIMIT)
+      ? `Empty-round limit: ${emptyRoundText.trim() === '0' ? 'unlimited' : emptyRoundText.trim() || 'not set'}`
+      : '',
+  ].filter(Boolean).join(' · ');
+
+  // Enter in a text or number field must not start the run (the form's only submit is the button).
+  const blockImplicitSubmit = (event) => {
+    const target = event.target;
+    if (
+      event.key === 'Enter'
+      && target instanceof HTMLInputElement
+      && !['checkbox', 'radio', 'submit', 'button'].includes(target.type)
+    ) {
+      event.preventDefault();
+    }
+  };
+  const shownError = localError || error;
 
   return createPortal(
     <div
@@ -104,7 +224,11 @@ export default function ProofCheckModeModal({
         aria-labelledby={titleId}
         aria-describedby={`${descriptionId} ${statusId}`}
         tabIndex={-1}
+        // The model card's number steps (e.g. Context Window in 1024s) would block
+        // auto-filled limits; buildRunOptions checks every value instead.
+        noValidate
         onSubmit={confirm}
+        onKeyDown={blockImplicitSubmit}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <header className="proof-check-mode-modal__header">
@@ -167,14 +291,80 @@ export default function ProofCheckModeModal({
           ))}
         </fieldset>
 
+        <section className="proof-check-mode-modal__advanced">
+          <button
+            type="button"
+            className="proof-check-mode-modal__advanced-toggle"
+            aria-expanded={advancedOpen}
+            aria-controls={advancedId}
+            onClick={() => {
+              setAdvancedOpen((open) => !open);
+              setAdvancedLoaded(true);
+            }}
+          >
+            <span aria-hidden="true">{advancedOpen ? '▾' : '▸'}</span>
+            Advanced
+          </button>
+          <HelpTooltip
+            label="About the advanced proof check options"
+            anchorClassName="help-tooltip-anchor--inline"
+            useFixedPosition
+          >
+            Optional settings for this run only: run it with a different proof model or Validator model, and choose how many
+            empty rounds in a row end a continuous loop (0 = unlimited). Nothing here changes your saved settings.
+          </HelpTooltip>
+          {!advancedOpen && advancedSummary && (
+            <small className="proof-check-mode-modal__advanced-summary">{advancedSummary}</small>
+          )}
+          {/* Kept mounted once opened, so collapsing never drops a limit lookup in progress. */}
+          <div id={advancedId} hidden={!advancedOpen}>
+            {advancedLoaded && (
+              <ProofCheckAdvancedOptions
+                mode={mode}
+                capabilities={capabilities}
+                useDifferentModel={useDifferentModel}
+                onUseDifferentModelChange={(checked) => {
+                  setUseDifferentModel(checked);
+                  clearLocalError();
+                }}
+                modelConfig={modelConfig}
+                onModelConfigChange={(next) => {
+                  setModelConfig(next);
+                  clearLocalError();
+                }}
+                onLimitsLoadingChange={setLimitsLoading}
+                useDifferentValidator={useDifferentValidator}
+                onUseDifferentValidatorChange={(checked) => {
+                  setUseDifferentValidator(checked);
+                  clearLocalError();
+                }}
+                validatorConfig={validatorConfig}
+                onValidatorConfigChange={(next) => {
+                  setValidatorConfig(next);
+                  clearLocalError();
+                }}
+                onValidatorLimitsLoadingChange={setValidatorLimitsLoading}
+                emptyRoundText={emptyRoundText}
+                onEmptyRoundTextChange={(text) => {
+                  setEmptyRoundText(text);
+                  // A stop limit only means something for a loop run.
+                  setMode('loop_with_pruning');
+                  clearLocalError();
+                }}
+                disabled={busy}
+              />
+            )}
+          </div>
+        </section>
+
         <div
           id={statusId}
-          className={`proof-check-mode-modal__status ${error ? 'is-error' : ''}`}
-          role={error ? 'alert' : 'status'}
+          className={`proof-check-mode-modal__status ${shownError ? 'is-error' : ''}`}
+          role={shownError ? 'alert' : 'status'}
           aria-live="polite"
           aria-atomic="true"
         >
-          {error || (busy ? 'Starting proof run…' : '')}
+          {shownError || (busy ? 'Starting proof run…' : '')}
         </div>
 
         <footer className="proof-check-mode-modal__actions">

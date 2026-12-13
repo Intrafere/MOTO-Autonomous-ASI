@@ -503,6 +503,7 @@ PROVIDER_ALIASES = {
     "claude_api": "claude_api", "claude-api": "claude_api", "claude": "claude_api", "anthropic": "claude_api",
     "amazon_bedrock": "amazon_bedrock", "amazon-bedrock": "amazon_bedrock", "bedrock": "amazon_bedrock",
     "vllm": "vllm",
+    "openai_compatible": "openai_compatible", "openai-compatible": "openai_compatible", "custom": "openai_compatible",
 }
 
 
@@ -599,6 +600,28 @@ def _vllm_limits(client: Optional["MotoClient"], model: str) -> tuple[Optional[i
     )
 
 
+def _openai_compatible_limits(client: Optional["MotoClient"], model: str) -> tuple[Optional[int], Optional[int]]:
+    """Context window and max output saved for an OpenAI-compatible endpoint model ('<endpoint>::<model>')."""
+    if client is None:
+        return None, None
+    try:
+        listing = client.get("/api/cloud-access/openai-compatible/models")
+    except CliError:
+        return None, None
+    models = listing.get("models") if isinstance(listing, dict) else None
+    for entry in models or []:
+        if isinstance(entry, dict) and entry.get("id") == model:
+            context, output = entry.get("context_length"), entry.get("max_output_tokens")
+            if isinstance(context, int) and isinstance(output, int) and context > 0 and output > 0:
+                return context, output
+            return None, None
+    raise CliError(
+        f"No OpenAI-compatible endpoint set up in MOTO has a model '{model}' (use '<endpoint>::<model>'). "
+        f"Run `{PRIMARY_COMMAND} endpoints status` to list them.",
+        EXIT_USAGE,
+    )
+
+
 def resolve_role_spec(args: argparse.Namespace, client: Optional["MotoClient"]) -> RoleSpec:
     provider = PROVIDER_ALIASES.get(str(args.provider or "openrouter").strip().lower())
     if provider is None:
@@ -612,10 +635,14 @@ def resolve_role_spec(args: argparse.Namespace, client: Optional["MotoClient"]) 
         auto_context, auto_output = _vllm_limits(client, args.model)
         context = context if context is not None else auto_context
         max_tokens = max_tokens if max_tokens is not None else auto_output
+    if (context is None or max_tokens is None) and provider == "openai_compatible":
+        auto_context, auto_output = _openai_compatible_limits(client, args.model)
+        context = context if context is not None else auto_context
+        max_tokens = max_tokens if max_tokens is not None else auto_output
     if context is None or max_tokens is None:
         raise CliError(
             "Pass --context and --max-tokens for this model (MOTO only fills them in automatically for "
-            "OpenRouter and vLLM models it can look up while MOTO is running).",
+            "OpenRouter, vLLM, and OpenAI-compatible endpoint models it can look up while MOTO is running).",
             EXIT_USAGE,
         )
     if context <= 0 or max_tokens <= 0 or max_tokens >= context:
@@ -1499,6 +1526,296 @@ def _frontend_window_confirmed(pid: int, start_marker: object) -> bool:
     )
 
 
+def orphan_frontend_pids(instance_id: str) -> list[int]:
+    """Frontend windows the launcher started for this instance whose backend is gone.
+
+    A leftover frontend keeps the instance's frontend port busy, which stops a
+    relaunch; only windows positively identified as MOTO's own are returned.
+    """
+    state = _read_json_file(LAUNCHER_STATE_PATH)
+    if not isinstance(state, dict):
+        return []
+    pids: list[int] = []
+    for record in state.get("instances") or []:
+        if not isinstance(record, dict) or str(record.get("instance_id") or "default") != instance_id:
+            continue
+        frontend_pid = record.get("frontend_window_pid")
+        backend_pid = record.get("backend_window_pid")
+        if not isinstance(frontend_pid, int):
+            continue
+        if _pid_alive(backend_pid if isinstance(backend_pid, int) else None):
+            continue
+        if _pid_alive(frontend_pid) and _frontend_window_confirmed(
+            frontend_pid, record.get("frontend_window_started")
+        ):
+            pids.append(frontend_pid)
+    return pids
+
+
+# ---------------------------------------------------------------------------
+# Supervising (keep the backend alive for long unattended runs)
+# ---------------------------------------------------------------------------
+
+SUPERVISE_FIRST_RELAUNCH_WAIT = 60.0
+SUPERVISE_MAX_RELAUNCH_WAIT = 1800.0
+SUPERVISE_HEALTHY_SECONDS = 1800.0
+SUPERVISE_STARTUP_GRACE_SECONDS = 600.0
+
+
+SUPERVISE_HEALTH_TIMEOUT = 10.0
+SUPERVISE_GRACEFUL_EXIT_SECONDS = 60.0
+
+
+def _instance_is_healthy(instance: Instance) -> bool:
+    """This data root's backend answers, and accepts the control file's per-launch token.
+
+    A stale control file can point at a port another launch now serves; only the
+    current launch's token authenticates.
+    """
+    health = probe_health(instance.backend_url, timeout=SUPERVISE_HEALTH_TIMEOUT)
+    if not health or str(health.get("instance_id")) != instance.instance_id:
+        return False
+    return token_is_current(instance, timeout=SUPERVISE_HEALTH_TIMEOUT)
+
+
+def _looks_like_moto_backend(pid: Optional[int]) -> bool:
+    """True only when ``pid`` is positively a MOTO backend process.
+
+    A control file left by a crash keeps its PID, which the system can give to
+    an unrelated program; such a process must never be closed.
+    """
+    if not pid or pid <= 0:
+        return False
+    try:
+        if sys.platform == "win32":
+            result = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, check=False,
+            )
+            first = result.stdout.strip().split(",")[0].strip('"').lower()
+            return first.startswith("python")
+        cmdline = Path(f"/proc/{pid}/cmdline")
+        if cmdline.exists():
+            text = cmdline.read_bytes().replace(b"\0", b" ")
+        else:
+            text = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="], capture_output=True, check=False
+            ).stdout
+        return b"backend.api.main" in text or b"uvicorn" in text
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _run_launcher(env: dict) -> int:
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "moto_launcher.py")],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+    ).returncode
+
+
+@dataclass
+class SupervisorHooks:
+    """What the supervisor does to the outside world; tests replace these."""
+
+    read_instance: Callable[[Path], Optional[Instance]] = read_control_file
+    healthy: Callable[[Instance], bool] = _instance_is_healthy
+    pid_alive: Callable[[Optional[int]], bool] = _pid_alive
+    is_backend: Callable[[Optional[int]], bool] = _looks_like_moto_backend
+    graceful_exit: Callable[[int], bool] = request_graceful_exit
+    terminate: Callable[[int], None] = _terminate_tree
+    orphan_frontends: Callable[[str], list] = orphan_frontend_pids
+    launch: Callable[[dict], int] = _run_launcher
+    sleep: Callable[[float], None] = time.sleep
+    now: Callable[[], float] = time.monotonic
+
+
+def supervisor_launch_env(auto_resume: bool, data_root: Optional[Path] = None) -> dict:
+    env = os.environ.copy()
+    env["MOTO_LAUNCHER_NONINTERACTIVE"] = "1"  # never wait on an update prompt
+    env["MOTO_LAUNCHER_NO_BROWSER"] = "1"
+    if auto_resume:
+        env["MOTO_AUTONOMOUS_AUTO_RESUME_ENABLED"] = "1"
+    if data_root is not None and _root_key(data_root) != _root_key(DEFAULT_DATA_ROOT):
+        env["MOTO_DATA_ROOT"] = str(data_root)
+    return env
+
+
+def _root_key(path: Path) -> str:
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
+def supervised_data_root(explicit: Optional[str]) -> Path:
+    """The data root to watch: --data-root, then MOTO_DATA_ROOT/DATA_DIR, then the default."""
+    chosen = explicit or os.environ.get("MOTO_DATA_ROOT") or os.environ.get("DATA_DIR")
+    return Path(chosen).expanduser().resolve() if chosen else DEFAULT_DATA_ROOT
+
+
+def supervise(
+    data_root: Path,
+    *,
+    interval: float,
+    failures_before_restart: int,
+    auto_resume: bool,
+    report: Callable[[str, dict], None],
+    hooks: Optional[SupervisorHooks] = None,
+    max_cycles: Optional[int] = None,
+) -> None:
+    """Keep the MOTO backend for ``data_root`` running until interrupted.
+
+    Starting and resuming workflows is the backend's job (opt-in Autonomous
+    auto-resume); this loop only keeps the process alive. Relaunch waits grow
+    from 1 to 30 minutes while relaunched backends keep dying, and reset once a
+    backend has stayed healthy for 30 minutes.
+    """
+    hooks = hooks or SupervisorHooks()
+    failures = 0
+    relaunches = 0
+    launched_at: Optional[float] = None
+    healthy_since: Optional[float] = None
+    cycle = 0
+    while max_cycles is None or cycle < max_cycles:
+        cycle += 1
+        instance = hooks.read_instance(data_root)
+        if instance is not None and hooks.healthy(instance):
+            failures = 0
+            if healthy_since is None:
+                healthy_since = hooks.now()
+            if relaunches and hooks.now() - healthy_since >= SUPERVISE_HEALTHY_SECONDS:
+                relaunches = 0
+            hooks.sleep(interval)
+            continue
+        healthy_since = None
+        failures += 1
+        alive = (
+            instance is not None
+            and hooks.pid_alive(instance.pid)
+            and hooks.is_backend(instance.pid)
+        )
+        in_grace = (
+            launched_at is not None
+            and hooks.now() - launched_at < SUPERVISE_STARTUP_GRACE_SECONDS
+        )
+        if alive and (failures < failures_before_restart or in_grace):
+            hooks.sleep(interval)
+            continue
+        if alive:
+            report("backend_unresponsive", {"pid": instance.pid, "failed_checks": failures})
+            # Ask for MOTO's normal shutdown first (checkpoints, data-root lease).
+            if hooks.graceful_exit(instance.pid):
+                waited = 0.0
+                while waited < SUPERVISE_GRACEFUL_EXIT_SECONDS and hooks.pid_alive(instance.pid):
+                    hooks.sleep(5.0)
+                    waited += 5.0
+            if hooks.pid_alive(instance.pid):
+                hooks.terminate(instance.pid)
+        instance_id = instance.instance_id if instance is not None else "default"
+        for pid in hooks.orphan_frontends(instance_id):
+            report("closing_leftover_frontend", {"pid": pid})
+            hooks.terminate(pid)
+        if relaunches:
+            wait = min(
+                SUPERVISE_FIRST_RELAUNCH_WAIT * 2 ** (relaunches - 1),
+                SUPERVISE_MAX_RELAUNCH_WAIT,
+            )
+            report("relaunch_wait", {"seconds": int(wait), "relaunch": relaunches + 1})
+            hooks.sleep(wait)
+        report("relaunching", {"relaunch": relaunches + 1, "auto_resume": auto_resume})
+        code = hooks.launch(supervisor_launch_env(auto_resume, data_root))
+        relaunches += 1
+        failures = 0
+        launched_at = hooks.now()
+        report("relaunched" if code == 0 else "relaunch_failed", {"exit_code": code})
+        hooks.sleep(interval)
+
+
+def service_definition(platform: str, auto_resume: bool, data_root: Optional[Path] = None) -> str:
+    """A ready-to-install definition that runs ``moto supervise`` at logon or boot."""
+    python = preferred_python()
+    script = REPO_ROOT / "moto_cli.py"
+    flag = "" if auto_resume else " --no-auto-resume"
+    if data_root is not None and _root_key(data_root) != _root_key(DEFAULT_DATA_ROOT):
+        flag += f' --data-root "{data_root}"'
+    if platform == "win32":
+        argument = f'"{script}" supervise --yes{flag}'
+        return "\n".join([
+            "# Run once in PowerShell to start the supervisor at logon and restart it if it exits:",
+            f"$action = New-ScheduledTaskAction -Execute '{python}' -Argument '{argument}' -WorkingDirectory '{REPO_ROOT}'",
+            "$trigger = New-ScheduledTaskTrigger -AtLogOn",
+            "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+            "-RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit 0",
+            "Register-ScheduledTask -TaskName 'MOTO Supervisor' -Action $action -Trigger $trigger -Settings $settings",
+            "",
+        ])
+    # A user service keeps the desktop keyring (where MOTO stores provider keys) reachable.
+    return "\n".join([
+        "# Save as ~/.config/systemd/user/moto-supervisor.service, then run:",
+        "#   systemctl --user daemon-reload && systemctl --user enable --now moto-supervisor",
+        "#   loginctl enable-linger $USER   # keep it running after you log out",
+        "[Unit]",
+        "Description=MOTO Autonomous ASI supervisor",
+        "After=network-online.target",
+        "",
+        "[Service]",
+        f'WorkingDirectory="{REPO_ROOT}"',
+        f'ExecStart="{python}" "{script}" supervise --yes{flag}',
+        "Restart=always",
+        "RestartSec=30",
+        "",
+        "[Install]",
+        "WantedBy=default.target",
+        "",
+    ])
+
+
+_SUPERVISE_MESSAGES = {
+    "backend_unresponsive": "Backend PID {pid} stopped answering ({failed_checks} checks in a row); closing it.",
+    "closing_leftover_frontend": "Closing the leftover frontend window (PID {pid}).",
+    "relaunch_wait": "Waiting {seconds} s before relaunch {relaunch}, because the last one did not stay up.",
+    "relaunching": "Relaunching MOTO (relaunch {relaunch}).",
+    "relaunched": "MOTO relaunched.",
+    "relaunch_failed": "The launcher exited with code {exit_code}; trying again later.",
+}
+
+
+def cmd_supervise(args: argparse.Namespace) -> int:
+    auto_resume = not args.no_auto_resume
+    data_root = supervised_data_root(args.data_root)
+    if args.print_service:
+        print(service_definition(sys.platform, auto_resume, data_root))
+        return EXIT_OK
+    if not args.yes:
+        raise CliError(
+            "moto supervise relaunches MOTO whenever its backend stops or stops answering, "
+            "until you press Ctrl+C. Run it again with --yes to start.",
+            EXIT_USAGE,
+        )
+
+    def report(event: str, data: dict) -> None:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+        if args.json:
+            print(json.dumps({"event": event, "time": stamp, **data}), flush=True)
+        else:
+            text = _SUPERVISE_MESSAGES.get(event, event).format(**data)
+            print(f"[{stamp}] {text}", flush=True)
+
+    if not args.json:
+        mode = "on" if auto_resume else "off"
+        print(f"Supervising MOTO at {data_root} (Autonomous auto-resume {mode}). Press Ctrl+C to stop supervising.")
+    supervise(
+        data_root,
+        interval=max(5.0, float(args.interval)),
+        failures_before_restart=max(1, int(args.failures)),
+        auto_resume=auto_resume,
+        report=report,
+    )
+    return EXIT_OK
+
+
 # ---------------------------------------------------------------------------
 # Waiting
 # ---------------------------------------------------------------------------
@@ -1923,6 +2240,84 @@ def cmd_think(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 24/7 Director
+# ---------------------------------------------------------------------------
+
+DIRECTOR_TEMPLATE = "director"
+DIRECTOR_ROUTE = f"{THINK_PREFIX}/director"
+
+
+def _describe_director(result: Any) -> str:
+    director = result.get("director") if isinstance(result, dict) else None
+    if not isinstance(director, dict):
+        return "The 24/7 Director has not directed a run yet."
+    lines = [
+        f"Director: {director.get('status')} (episode {director.get('episode')})",
+        f"Goal: {_short(director.get('goal'), 300)}",
+    ]
+    if director.get("sub_goal"):
+        lines.append(f"Current focus: {_short(director.get('sub_goal'), 300)}")
+    last = director.get("last_decision") or {}
+    if last:
+        lines.append(f"Last decision: {last.get('decision')} at {last.get('at')}")
+        if last.get("progress_assessment"):
+            lines.append(f"Progress: {_short(last.get('progress_assessment'), 600)}")
+    if director.get("waiting_until"):
+        lines.append(f"Next start: {director.get('waiting_until')} ({director.get('waiting_reason')})")
+    if director.get("stop_after_episode"):
+        lines.append("Stops after this episode.")
+    if director.get("solved"):
+        lines.append(f"Solved at {director.get('solved_at')}: see `{PRIMARY_COMMAND} director solution`.")
+    return "\n".join(lines)
+
+
+def director_start_request(args: argparse.Namespace, instance: Instance, client: Optional["MotoClient"]) -> dict:
+    body = build_start_request(args, MODES["autonomous"], instance, client, template_mode=DIRECTOR_TEMPLATE)
+    body["autonomous_director_enabled"] = True
+    body["direct_answer_enabled"] = False
+    body.pop("max_runtime_seconds", None)
+    body.pop("director_review_interval_seconds", None)  # templates saved before scheduled reviews were removed
+    if args.no_progress_hours is not None:
+        body["director_no_progress_seconds"] = int(float(args.no_progress_hours) * 3600)
+    if getattr(args, "resume_on_restart", None) is not None:
+        body["director_resume_on_restart"] = bool(args.resume_on_restart)
+    return body
+
+
+def cmd_director(args: argparse.Namespace) -> int:
+    action = args.director_action
+    if action == "start":
+        if args.dry_run:
+            instance = resolve_instance_or_offline(args)
+            lookup = MotoClient(instance, timeout=30) if instance.backend_url else None
+            emit(args, director_start_request(args, instance, lookup))
+            return EXIT_OK
+        client = MotoClient(resolve_instance(args), timeout=300)
+        body = director_start_request(args, client.instance, client)
+        result = client.post(f"{THINK_PREFIX}/start", body)
+        emit(args, {"started": True, "message": _short(result.get("message") if isinstance(result, dict) else result),
+                    **client.get(DIRECTOR_ROUTE)}, _describe_director)
+        return EXIT_OK
+    client = MotoClient(resolve_instance(args), timeout=60)
+    if action in ("review", "stop-after-episode", "keep-going"):
+        control = {"review": "review_now", "stop-after-episode": "stop_after_episode",
+                   "keep-going": "cancel_stop_after_episode"}[action]
+        emit(args, client.post(f"{DIRECTOR_ROUTE}/control", {"action": control}), _describe_director)
+        return EXIT_OK
+    if action == "stop":
+        client.post(f"{THINK_PREFIX}/stop")
+    result = client.get(DIRECTOR_ROUTE)
+    if action == "solution":
+        solution = result.get("solution") if isinstance(result, dict) else None
+        if not solution:
+            raise CliError("The Director has not verified a solution yet.", EXIT_REJECTED, {"reason": "not_solved"})
+        emit(args, solution, lambda s: str(s.get("solution") or ""))
+        return EXIT_OK
+    emit(args, result, _describe_director)
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
 # Credentials
 # ---------------------------------------------------------------------------
 
@@ -2030,6 +2425,56 @@ def cmd_vllm(args: argparse.Namespace) -> int:
     body["clear_api_key"] = bool(args.clear_key)
     result = client.post(f"{VLLM_ROUTE}/config", body)
     emit(args, result, lambda r: f"vLLM setup saved; {_describe_vllm(r)}")
+    return EXIT_OK
+
+
+OPENAI_COMPATIBLE_ROUTE = "/api/cloud-access/openai-compatible"
+
+
+def _describe_endpoints(result: Any) -> str:
+    """One-line summary of the saved OpenAI-compatible endpoints."""
+    status = result.get("status") if isinstance(result, dict) else None
+    endpoints = (status or {}).get("endpoints") if isinstance(status, dict) else None
+    if not endpoints:
+        return "No OpenAI-compatible endpoints are set up."
+    parts = []
+    for endpoint in endpoints:
+        models = ", ".join(f"{endpoint.get('endpoint_id')}::{m.get('model_id')}" for m in endpoint.get("models") or [])
+        key = "key saved" if endpoint.get("has_api_key") else "no key"
+        parts.append(f"{endpoint.get('label')} ({endpoint.get('base_url')}, {key}): {models or 'no models'}")
+    return "; ".join(parts)
+
+
+def cmd_endpoints(args: argparse.Namespace) -> int:
+    """Check, save, or remove the user's OpenAI-compatible endpoints."""
+    client = MotoClient(resolve_instance(args), timeout=60)
+    if args.endpoints_action == "status":
+        emit(args, client.get(f"{OPENAI_COMPATIBLE_ROUTE}/status"), _describe_endpoints)
+        return EXIT_OK
+    if args.endpoints_action == "clear":
+        if not args.yes:
+            raise CliError("Removing every endpoint and its key cannot be undone; re-run with --yes.", EXIT_USAGE)
+        emit(args, client.delete(OPENAI_COMPATIBLE_ROUTE), lambda r: "OpenAI-compatible endpoints removed.")
+        return EXIT_OK
+    try:
+        payload = json.loads(_read_text_arg(args.file))
+    except (OSError, ValueError) as exc:
+        raise CliError(f"Could not read endpoints file {args.file}: {exc}", EXIT_USAGE)
+    endpoints = payload.get("endpoints") if isinstance(payload, dict) else payload
+    if not isinstance(endpoints, list):
+        raise CliError("The endpoints file must hold a JSON list of endpoints, or {\"endpoints\": [...]}.", EXIT_USAGE)
+    keys: dict[str, str] = {}
+    for pair in args.key_from_env or []:
+        endpoint_id, sep, variable = pair.partition("=")
+        value = os.environ.get(variable.strip(), "").strip() if sep else ""
+        if not sep or not endpoint_id.strip():
+            raise CliError(f"--key-from-env expects ENDPOINT=VAR, got '{pair}'.", EXIT_USAGE)
+        if not value:
+            raise CliError(f"Environment variable {variable.strip()} is empty or not set.", EXIT_USAGE)
+        keys[endpoint_id.strip()] = value
+    body = {"endpoints": endpoints, "keys": keys, "clear_keys": list(args.clear_key or [])}
+    result = client.request("PUT", f"{OPENAI_COMPATIBLE_ROUTE}/config", body=body)
+    emit(args, result, lambda r: f"Endpoints saved. {_describe_endpoints(r)}")
     return EXIT_OK
 
 
@@ -2146,6 +2591,12 @@ def cmd_proofs(args: argparse.Namespace) -> int:
     elif action == "check":
         source_type, source_id = _proof_source(args)
         body = {"source_type": source_type, "source_id": source_id, "run_mode": "loop_with_pruning" if args.loop else "one_round"}
+        if args.empty_rounds is not None:
+            if args.empty_rounds < 0:
+                raise CliError("--empty-rounds must be 0 or more.", EXIT_USAGE)
+            if not args.loop:
+                raise CliError("--empty-rounds applies only with --loop.", EXIT_USAGE)
+            body["no_discovery_round_limit"] = args.empty_rounds
         result = client.post("/api/proofs/check", body)
         emit(args, result, lambda r: f"Proof check {r.get('proof_run_id')} queued. Follow it with "
              f"`{PRIMARY_COMMAND} proofs run {r.get('proof_run_id')}` or `{PRIMARY_COMMAND} wait --proof-run {r.get('proof_run_id')}`.")
@@ -2581,16 +3032,34 @@ def build_parser() -> argparse.ArgumentParser:
                    "Stop the running workflow (progress is kept), then close MOTO cleanly (backend and app windows).")
     shutdown.add_argument("--wait", type=float, default=120.0, help="Seconds to let workflows finish stopping (default 120).")
     shutdown.add_argument("--force", action="store_true", help="Close immediately without stopping workflows first.")
+    supervise_parser = add(
+        "supervise", cmd_supervise,
+        "Keep MOTO running unattended: relaunch the backend when it stops or stops answering (needs --yes).",
+    )
+    supervise_parser.add_argument("--yes", action="store_true", help="Confirm: supervise until Ctrl+C.")
+    supervise_parser.add_argument("--interval", type=float, default=60.0, help="Seconds between health checks (default 60).")
+    supervise_parser.add_argument(
+        "--failures", type=int, default=3,
+        help="Failed checks in a row before an unresponsive backend is restarted (default 3).",
+    )
+    supervise_parser.add_argument(
+        "--no-auto-resume", action="store_true",
+        help="Do not turn on Autonomous auto-resume in relaunched backends.",
+    )
+    supervise_parser.add_argument(
+        "--print-service", action="store_true",
+        help="Print a Task Scheduler (Windows) or systemd (Linux) definition that runs the supervisor.",
+    )
 
     def add_model_options(target: argparse.ArgumentParser, required: bool = False) -> None:
         group = target.add_argument_group("model settings (one model for every role; adjust single roles with --set)")
         group.add_argument("--model", required=required, help="Model ID, for example openai/gpt-5. Builds fresh settings.")
         group.add_argument("--provider", default="openrouter",
-                           help="openrouter (default), lm_studio, vllm, codex, grok, kimi-code, sakana-fugu, claude-api, or amazon-bedrock.")
+                           help="openrouter (default), lm_studio, vllm, openai-compatible, codex, grok, kimi-code, sakana-fugu, claude-api, or amazon-bedrock.")
         group.add_argument("--host", help="OpenRouter host provider to pin (default: OpenRouter chooses).")
         group.add_argument("--reasoning", help="Reasoning effort: auto, xhigh, high, medium, low, minimal, none (max: Codex/Kimi/Claude/Bedrock).")
-        group.add_argument("--context", type=int, help="Context window in tokens (filled in for OpenRouter and vLLM models).")
-        group.add_argument("--max-tokens", dest="max_tokens", type=int, help="Max output tokens (filled in for OpenRouter and vLLM models).")
+        group.add_argument("--context", type=int, help="Context window in tokens (filled in for OpenRouter, vLLM, and OpenAI-compatible models).")
+        group.add_argument("--max-tokens", dest="max_tokens", type=int, help="Max output tokens (filled in for OpenRouter, vLLM, and OpenAI-compatible models).")
         group.add_argument("--submitters", type=int, default=3, help="Parallel brainstorm submitters, 1-10 (default 3).")
 
     def add_output_options(target: argparse.ArgumentParser) -> None:
@@ -2677,6 +3146,34 @@ def build_parser() -> argparse.ArgumentParser:
     think_wait.add_argument("--interval", type=float, default=15.0, help="Seconds between status checks (default 15).")
     think_actions.add_parser("stop", parents=[common], help="Stop at once without an answer (progress is kept; prefer finish).")
 
+    director = add("director", cmd_director,
+                   "Run Autonomous Research 24/7 under the Director until the goal is verified as solved.")
+    director_actions = director.add_subparsers(dest="director_action", metavar="ACTION", required=True)
+    director_start = director_actions.add_parser(
+        "start", parents=[common], help="Start directing a goal (uses your saved Autonomous Research settings).")
+    director_start.add_argument("--prompt", help="The goal to work on until it is solved.")
+    director_start.add_argument("--prompt-file", help="Read the goal from a file ('-' for stdin).")
+    director_start.add_argument("--no-progress-hours", type=float,
+                                help="Hours without new results before the Director steps in (default 3, at least 0.5).")
+    director_start.add_argument("--resume-on-restart", action=argparse.BooleanOptionalAction, default=None,
+                                help="Start the run again by itself after MOTO restarts (default off: "
+                                     "a restart leaves it stopped until Start).")
+    add_output_options(director_start)
+    director_start.add_argument("--config", help="Full start request JSON (default: settings last used).")
+    director_start.add_argument("--set", action="append", metavar="KEY=VALUE", help="Override one field (dotted paths allowed).")
+    director_start.add_argument("--dry-run", action="store_true", help="Print the request without starting.")
+    add_model_options(director_start)
+    director_start.set_defaults(max_runtime=None, final_answer=None)
+    for name, help_text in (
+        ("status", "The Director's state, episode, last decision, and next start."),
+        ("review", "Ask the Director to review the research at the next topic boundary."),
+        ("stop-after-episode", "End direction when the current episode ends."),
+        ("keep-going", "Cancel a pending stop-after-episode."),
+        ("solution", "Print the verified solution, once the goal is solved."),
+        ("stop", "Stop now (progress is kept; the Director stops directing)."),
+    ):
+        director_actions.add_parser(name, parents=[common], help=help_text)
+
     events = add("events", cmd_events, "Stream live activity (one JSON object per line with --json).")
     events.add_argument("--type", action="append", help="Only events of this type (repeatable).")
     events.add_argument("--limit", type=int, default=0, help="Stop after this many events.")
@@ -2744,6 +3241,20 @@ def build_parser() -> argparse.ArgumentParser:
     vllm_clear = vllm_actions.add_parser("clear", parents=[common], help="Remove the vLLM setup (needs --yes).")
     vllm_clear.add_argument("--yes", action="store_true", help="Confirm the removal.")
 
+    endpoints = add("endpoints", cmd_endpoints,
+                    "Check, save, or remove OpenAI-compatible endpoints (any hosted or self-run Chat Completions API).")
+    endpoints_actions = endpoints.add_subparsers(dest="endpoints_action", metavar="ACTION", required=True)
+    endpoints_actions.add_parser("status", parents=[common], help="List the saved endpoints and their models.")
+    endpoints_set = endpoints_actions.add_parser(
+        "set", parents=[common], help="Save the endpoint list from a JSON file (replaces the saved list).")
+    endpoints_set.add_argument("file", help="JSON file ('-' for stdin) with the endpoints and each model's limits.")
+    endpoints_set.add_argument("--key-from-env", action="append", metavar="ENDPOINT=VAR",
+                               help="Read an endpoint's API key from this environment variable (repeatable).")
+    endpoints_set.add_argument("--clear-key", action="append", metavar="ENDPOINT",
+                               help="Remove an endpoint's saved API key (repeatable).")
+    endpoints_clear = endpoints_actions.add_parser("clear", parents=[common], help="Remove every endpoint (needs --yes).")
+    endpoints_clear.add_argument("--yes", action="store_true", help="Confirm the removal.")
+
     login = add("login", cmd_login, "Sign in to OpenAI Codex or xAI Grok with your subscription (browser sign-in).")
     login.add_argument("provider", choices=list(OAUTH_PROVIDERS))
     login.add_argument("--no-browser", action="store_true", help="Print the sign-in link without opening a browser.")
@@ -2773,6 +3284,8 @@ def build_parser() -> argparse.ArgumentParser:
     proof_check.add_argument("source_id", nargs="?", help="Brainstorm topic ID or paper ID (history papers: SESSION:PAPER).")
     proof_check.add_argument("--loop", action="store_true",
                              help="Keep running rounds until 10 in a row find nothing (default: one round).")
+    proof_check.add_argument("--empty-rounds", type=int, metavar="N",
+                             help="With --loop: stop after N rounds in a row find nothing (default 10; 0 = never stop on its own).")
     proof_runs = proof_actions.add_parser("runs", parents=[common], help="List recent proof checks.")
     proof_runs.add_argument("--scope", choices=["autonomous", "manual"])
     proof_run = proof_actions.add_parser("run", parents=[common], help="Show one proof check.")

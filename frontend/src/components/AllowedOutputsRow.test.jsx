@@ -146,6 +146,21 @@ test('options are disabled while Mathematical Proofs is off or the run is locked
   expect(panel).toHaveTextContent('Turn on Mathematical Proofs to change these options.');
 });
 
+test('a locked run fixes proof types but still saves concurrent proof attempts', async () => {
+  const { updateProofSettings } = renderRow({ optionsLocked: true });
+  const panel = await openPanel();
+  expect(within(panel).getByRole('checkbox', { name: 'Master proofs' })).toBeDisabled();
+  expect(within(panel).getByRole('checkbox', { name: 'Single-shot proofs' })).toBeDisabled();
+  const input = within(panel).getByLabelText('Concurrent proof attempts');
+  expect(input).toBeEnabled();
+  expect(panel).toHaveTextContent('Concurrent proof attempts can change now');
+
+  fireEvent.change(input, { target: { value: '12' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(updateProofSettings).toHaveBeenCalledTimes(1));
+  expect(updateProofSettings.mock.calls[0][0]).toMatchObject({ max_parallel_candidates: 12 });
+});
+
 test('saves from other surfaces update the open panel, and Escape closes it', async () => {
   renderRow();
   const panel = await openPanel();

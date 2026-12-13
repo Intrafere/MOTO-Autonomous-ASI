@@ -28,7 +28,7 @@ class SubscriptionProviderCapability(BaseModel):
 
     id: str
     label: str
-    auth_kind: Literal["oauth_pkce", "api_key", "local_server"]
+    auth_kind: Literal["oauth_pkce", "api_key", "local_server", "custom_endpoint"]
     available: bool
 
 
@@ -51,6 +51,9 @@ class FeaturesResponse(BaseModel):
     claude_api_available: bool
     amazon_bedrock_available: bool
     vllm_available: bool
+    openai_compatible_available: bool
+    autonomous_director_available: bool
+    chat_log_capture_available: bool
     subscription_providers: List[SubscriptionProviderCapability]
     syntheticlib_product_state: Literal[
         "coming_soon",
@@ -87,6 +90,8 @@ async def get_features() -> Dict[str, Any]:
             "generic_mode": is_generic,
             "lm_studio_enabled": not is_generic,
             "pdf_download_available": not is_generic,
+            "autonomous_director_available": not is_generic,
+            "chat_log_capture_available": not is_generic,
             **{provider.capability_flag: not is_generic for provider in CLOUD_PROVIDERS},
             "subscription_providers": [
                 {

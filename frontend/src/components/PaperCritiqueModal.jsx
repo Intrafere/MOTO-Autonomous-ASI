@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { normalizeRoleTemperature } from '../utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from '../utils/roleMaxCallTime';
+import { normalizeSuperchargeAcceptanceDepth } from '../utils/superchargeDepth';
 import { createPortal } from 'react-dom';
 import './critique-modal.css';
 
@@ -82,7 +84,9 @@ function readStoredValidatorConfig(paperType) {
         validator_openrouter_provider: config.validatorOpenrouterProvider,
         validator_openrouter_reasoning_effort: config.validatorOpenrouterReasoningEffort || 'auto',
         validator_supercharge_enabled: Boolean(config.validatorSuperchargeEnabled),
+        validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(config.validatorSuperchargeAcceptanceDepth),
         validator_temperature: normalizeRoleTemperature(config.validatorTemperature),
+        validator_max_call_seconds: normalizeRoleMaxCallSeconds(config.validatorMaxCallSeconds),
       };
     }
 
@@ -108,7 +112,9 @@ function readStoredValidatorConfig(paperType) {
       validator_openrouter_provider: localConfig.validator_openrouter_provider,
       validator_openrouter_reasoning_effort: localConfig.validator_openrouter_reasoning_effort || 'auto',
       validator_supercharge_enabled: Boolean(localConfig.validator_supercharge_enabled),
+      validator_supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(localConfig.validator_supercharge_acceptance_depth),
       validator_temperature: normalizeRoleTemperature(localConfig.validator_temperature),
+      validator_max_call_seconds: normalizeRoleMaxCallSeconds(localConfig.validator_max_call_seconds),
     };
   } catch (error) {
     console.warn('Could not read validator config from localStorage:', error);

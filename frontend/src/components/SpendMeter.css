@@ -1,0 +1,92 @@
+.spend-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  margin-top: 0.75rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.spend-meter__note {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.spend-meter__bar {
+  height: 5px;
+  border-radius: 3px;
+  background: var(--surface-1, #222);
+  overflow: hidden;
+}
+
+.spend-meter__bar span {
+  display: block;
+  height: 100%;
+  background: rgba(91, 216, 155, 0.8);
+}
+
+.spend-meter__bar.is-ahead span {
+  background: rgba(255, 183, 77, 0.9);
+}
+
+.spend-meter__editor {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.25rem;
+}
+
+.spend-meter__model {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.spend-meter__fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.4rem;
+}
+
+.spend-meter__fields label,
+.spend-meter__target {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+}
+
+.spend-meter input {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 1px solid var(--border-subtle, #444);
+  border-radius: 5px;
+  background: var(--surface-1, #222);
+  color: var(--text-primary, #eee);
+  font-size: 0.75rem;
+}
+
+.spend-meter__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.spend-meter__actions button {
+  padding: 3px 9px;
+  border: 1px solid var(--border-subtle, #444);
+  border-radius: 6px;
+  background: var(--surface-1, #222);
+  color: inherit;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.spend-meter__actions button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

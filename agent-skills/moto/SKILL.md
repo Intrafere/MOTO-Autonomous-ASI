@@ -37,6 +37,7 @@ moto launch --no-browser --json          # takes a few minutes the first time
 moto keys set openrouter --from-env OPENROUTER_API_KEY --json
 moto keys status --json                  # what is connected
 moto vllm set http://127.0.0.1:8001 --json   # use a vLLM server; `moto vllm status` lists detected models
+moto endpoints set endpoints.json --key-from-env my-host=MY_HOST_API_KEY --json   # any OpenAI-compatible API; `moto endpoints status` lists them
 ```
 
 Subscription sign-in (OpenAI Codex, xAI Grok) needs the user's browser:
@@ -91,6 +92,20 @@ moto think answer --json               # read answer.content
 - It reuses the model settings saved for Autonomous Research (on a fresh
   install add `--model`, see below) and never changes them.
 
+
+## 24/7 Director: work on a goal until it is verified solved
+
+`moto director start --prompt-file goal.txt --json` runs Autonomous Research
+under the Director (desktop only). The research works on the goal by itself;
+the Director steps in only when a run ends (for example on a context overflow)
+or after a quiet period with no new results (`--no-progress-hours`, default 3),
+then starts new research episodes with a sharper focus when that helps,
+and stops on its own only when an independent verification and an adversarial
+check agree the whole goal is solved (`moto director solution`). It may never
+stop on an open-ended goal and spends provider usage the whole time.
+`moto director status`, `review`, `stop-after-episode`, `keep-going`, and `stop`
+control it. A MOTO restart leaves the run stopped until the next Start unless it
+was started with `--resume-on-restart`.
 ## Starting workflows
 
 `moto <mode> start` reuses the settings from the last start of that workflow.
@@ -101,9 +116,10 @@ moto autonomous start --model openai/gpt-5 --prompt-file prompt.txt --json
 ```
 
 - `--model` uses one model for every role. `--provider` is `openrouter`
-  (default), `lm_studio`, `vllm`, `codex`, `grok`, `kimi-code`, `sakana-fugu`,
-  `claude-api`, or `amazon-bedrock`. Context and output limits are filled in for
-  OpenRouter and vLLM models; for the others pass `--context` and `--max-tokens`. `--submitters N` (1-10, default 3).
+  (default), `lm_studio`, `vllm`, `openai-compatible` (model `<endpoint>::<model>`),
+  `codex`, `grok`, `kimi-code`, `sakana-fugu`, `claude-api`, or `amazon-bedrock`.
+  Context and output limits are filled in for OpenRouter, vLLM, and OpenAI-compatible
+  endpoint models; for the others pass `--context` and `--max-tokens`. `--submitters N` (1-10, default 3).
 - `--set key=value` changes one field (value parsed as JSON). Dotted paths reach
   nested fields: `--set validator_model=other/model`,
   `--set submitter_configs.*.model_id=other/model`.
@@ -154,7 +170,8 @@ automatically if the stream drops; events sent while disconnected are missed.
 
 `moto proofs check aggregator` (or `compiler`, `brainstorm TOPIC_ID`,
 `paper PAPER_ID`) looks for new Lean proofs in that source; add `--loop` to keep
-going until 10 rounds in a row find nothing. Then `moto proofs runs`,
+going until 10 rounds in a row find nothing (`--empty-rounds N` changes that
+number; 0 keeps it going until you stop it). Then `moto proofs runs`,
 `moto proofs run ID [--activity]`, `moto proofs stop ID`.
 
 ## Fixing problems
@@ -182,6 +199,12 @@ as PDFs. Example: `moto api GET /api/auto-research/paper-history`.
 - `moto launch [--no-browser]` starts MOTO. `moto open` opens the app.
 - `moto shutdown --json` stops the running workflow (progress is kept), then
   closes MOTO cleanly. `--force` closes immediately.
+- `moto supervise --yes` keeps MOTO running unattended until Ctrl+C. It
+  relaunches the backend when it dies or stops answering and turns on Autonomous
+  auto-resume, which restarts a run after recoverable stops. It never starts a
+  workflow by itself, and it relaunches MOTO even after `moto shutdown`. Run it
+  only when the user wants 24/7 operation. `moto supervise --print-service`
+  prints a Task Scheduler or systemd definition that runs it at logon or boot.
 - `moto update check`; `moto update apply --yes` installs an update (restart
   MOTO afterwards with `moto shutdown` and `moto launch`).
 - `moto <mode> clear --yes` permanently erases that workflow's progress. Only do

@@ -10,6 +10,40 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
+RAW_REASONING_KEY = "_moto_raw_reasoning"
+
+
+def _chat_log_capture_enabled() -> bool:
+    """True when Save chat logs is on (imported lazily to keep this module light)."""
+    try:
+        from backend.shared.chat_log_recorder import capture_enabled
+    except Exception:
+        return False
+    return capture_enabled()
+
+
+def _merge_reasoning_detail(blocks: List[Dict[str, Any]], item: Dict[str, Any]) -> None:
+    """Join a streamed ``reasoning_details`` fragment onto the block it continues.
+
+    A fragment continues the last block when it has the same type and the same
+    index or id; text, summary and data pieces are concatenated in order.
+    """
+    previous = blocks[-1] if blocks else None
+    same_block = (
+        previous is not None
+        and previous.get("type") == item.get("type")
+        and previous.get("index") == item.get("index")
+        and (item.get("id") in (None, previous.get("id")))
+    )
+    if not same_block:
+        blocks.append(dict(item))
+        return
+    for key, value in item.items():
+        if key in {"text", "summary", "data"} and isinstance(value, str) and isinstance(previous.get(key), str):
+            previous[key] += value
+        elif key not in previous or previous[key] in (None, ""):
+            previous[key] = value
+
 DONE_SENTINEL = "[DONE]"
 # SSE lines end only at CR, LF or CRLF. str.splitlines (and httpx's aiter_lines)
 # also break at U+0085/U+2028/U+2029, which JSON leaves unescaped in strings.
@@ -106,6 +140,8 @@ class ChatCompletionStreamAccumulator:
 
     def __init__(self) -> None:
         self._choices: Dict[int, Dict[str, Any]] = {}
+        # Structured reasoning is kept only for the optional chat-log record.
+        self._capture_reasoning = _chat_log_capture_enabled()
         self.response_id = ""
         self.model = ""
         self.provider = ""
@@ -162,7 +198,15 @@ class ChatCompletionStreamAccumulator:
             index = 0
         state = self._choices.setdefault(
             index,
-            {"content": [], "reasoning": {}, "refusal": [], "tool_calls": [], "finish_reason": None, "native_finish_reason": None},
+            {
+                "content": [],
+                "reasoning": {},
+                "reasoning_details": [],
+                "refusal": [],
+                "tool_calls": [],
+                "finish_reason": None,
+                "native_finish_reason": None,
+            },
         )
         self._record_error(choice.get("error"))
         if isinstance(choice.get("usage"), dict):
@@ -174,6 +218,11 @@ class ChatCompletionStreamAccumulator:
             for key in ("reasoning", "reasoning_content"):
                 if isinstance(delta.get(key), str):
                     state["reasoning"].setdefault(key, []).append(delta[key])
+            details = delta.get("reasoning_details")
+            if isinstance(details, list) and self._capture_reasoning:
+                for item in details:
+                    if isinstance(item, dict):
+                        _merge_reasoning_detail(state["reasoning_details"], item)
             if isinstance(delta.get("refusal"), str):
                 state["refusal"].append(delta["refusal"])
             tool_calls = delta.get("tool_calls")
@@ -265,6 +314,16 @@ class ChatCompletionStreamAccumulator:
             data["provider"] = self.provider
         if self.usage is not None:
             data["usage"] = self.usage
+        details = [
+            {"choice_index": index, **item}
+            for index in sorted(self._choices)
+            for item in self._choices[index]["reasoning_details"]
+        ]
+        if details:
+            # Structured reasoning (OpenRouter ``reasoning_details``). Kept only for
+            # the optional chat-log record; the router removes it before callers see
+            # the reply. The key matches ``chat_log_recorder.RAW_REASONING_KEY``.
+            data[RAW_REASONING_KEY] = details
         return data
 
     def error_body(self) -> Dict[str, Any]:

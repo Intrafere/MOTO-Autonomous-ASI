@@ -1,0 +1,91 @@
+/* Additional Modalities: its own full line of the composer options row, above
+   Allowed Outputs. The pill keeps the Allowed Outputs pill styles; this line
+   holds the pill and its options card so the card measures against this line
+   only and never moves the Allowed Outputs pill or the buttons after it. */
+.additional-modalities {
+  display: flex;
+  flex: 0 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.65rem;
+  min-width: 0;
+}
+
+.director-options-panel__field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-top: 0.75rem;
+}
+
+.director-options-panel__field + .director-options-panel__field {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.07));
+}
+
+.director-options-panel__input {
+  width: 72px;
+  height: 28px;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 0.5rem;
+  border: 1px solid var(--border-default, rgba(255, 255, 255, 0.1));
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text-primary, #e4e4ec);
+  font-size: 0.8rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.director-options-panel__input:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--gold, #1eff1c) 45%, transparent);
+}
+
+.director-options-panel__input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.director-options-panel__checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.07));
+  cursor: pointer;
+}
+
+.director-options-panel__checkbox input {
+  flex: 0 0 auto;
+  margin: 0.15rem 0 0;
+  accent-color: var(--gold, #1eff1c);
+  cursor: inherit;
+}
+
+.director-options-panel__checkbox:has(input:disabled) {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.director-options-panel__warning {
+  color: var(--text-secondary, #9d9db0);
+}
+
+@container composer-options (max-width: 600px) {
+  .additional-modalities {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 768px) {
+  .additional-modalities {
+    justify-content: flex-start;
+  }
+}

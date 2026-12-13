@@ -256,3 +256,120 @@ test('clears autonomous prompt after confirmed clear succeeds', async () => {
   expect(localStorage.getItem('autonomous_research_prompt')).toBeNull();
   expect(sessionStorage.getItem('autonomous_research_prompt')).toBeNull();
 });
+
+describe('Additional Modalities row', () => {
+  const desktopProps = {
+    ...baseProps,
+    capabilities: { genericMode: false, autonomousDirectorAvailable: true },
+  };
+
+  test('renders above Allowed Outputs with the Director option and its usage badge', () => {
+    render(<AutonomousResearchInterface {...desktopProps} />);
+
+    const director = screen.getByLabelText('Autonomous Director');
+    expect(director).toHaveAccessibleDescription(/^Very high usage\./);
+    // The note sits inside the very-high badge, so it shows in the badge's red.
+    expect(screen.getByText('(24/7 Autonomous)').closest('.usage-level-badge--very_high')).not.toBeNull();
+    const modalities = screen.getByText('Additional Modalities:');
+    const allowed = screen.getByText('Allowed Outputs:');
+    expect(modalities.compareDocumentPosition(allowed) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByLabelText('Creativity Emphasis Boost')).not.toBeInTheDocument();
+  });
+
+  test('turning the Director on reports the new config', () => {
+    const onConfigChange = vi.fn();
+    render(<AutonomousResearchInterface {...desktopProps} onConfigChange={onConfigChange} />);
+
+    fireEvent.click(screen.getByLabelText('Autonomous Director'));
+
+    expect(onConfigChange).toHaveBeenCalledWith(expect.objectContaining({
+      autonomous_director_enabled: true,
+      allow_research_papers: true,
+    }));
+  });
+
+  test('is hidden in hosted mode and when the backend has no Director', () => {
+    const { unmount } = render(<AutonomousResearchInterface {...baseProps} />);
+    expect(screen.queryByText('Additional Modalities:')).not.toBeInTheDocument();
+    unmount();
+
+    render(
+      <AutonomousResearchInterface
+        {...baseProps}
+        capabilities={{ genericMode: false, autonomousDirectorAvailable: false }}
+      />
+    );
+    expect(screen.queryByLabelText('Autonomous Director')).not.toBeInTheDocument();
+    expect(screen.queryByText('Additional Modalities:')).not.toBeInTheDocument();
+  });
+
+  test('keeps Creativity Emphasis Boost in the row for developer mode', () => {
+    const onConfigChange = vi.fn();
+    render(
+      <AutonomousResearchInterface
+        {...baseProps}
+        developerModeEnabled={true}
+        onConfigChange={onConfigChange}
+      />
+    );
+
+    expect(screen.getByText('Additional Modalities:')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Autonomous Director')).not.toBeInTheDocument();
+    const creativity = screen.getByLabelText('Creativity Emphasis Boost');
+    expect(creativity).toHaveAccessibleDescription(/^Medium usage\./);
+    fireEvent.click(creativity);
+    expect(onConfigChange).toHaveBeenCalledWith(expect.objectContaining({
+      creativity_emphasis_boost_enabled: true,
+    }));
+  });
+
+  test('Director options card saves no-progress hours within range', () => {
+    const onConfigChange = vi.fn();
+    render(
+      <AutonomousResearchInterface
+        {...desktopProps}
+        config={{ ...baseProps.config, director_no_progress_hours: 3 }}
+        onConfigChange={onConfigChange}
+      />
+    );
+
+    const toggle = screen.getByRole('button', { name: 'Director options' });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('region', { name: 'Director options' })).toBeInTheDocument();
+    expect(screen.getByText(/may never stop/)).toBeInTheDocument();
+
+    expect(screen.queryByLabelText(/Review every/)).not.toBeInTheDocument();
+    const noProgress = screen.getByLabelText('Step in after no progress for (hours)');
+    expect(noProgress).toHaveValue(3);
+    fireEvent.change(noProgress, { target: { value: '500' } });
+    fireEvent.blur(noProgress);
+    expect(onConfigChange).toHaveBeenLastCalledWith(expect.objectContaining({ director_no_progress_hours: 168 }));
+
+    fireEvent.change(noProgress, { target: { value: '0.1' } });
+    fireEvent.keyDown(noProgress, { key: 'Enter' });
+    expect(onConfigChange).toHaveBeenLastCalledWith(expect.objectContaining({ director_no_progress_hours: 0.5 }));
+  });
+
+  test('Director options card offers resume after restart, off by default', () => {
+    const onConfigChange = vi.fn();
+    render(
+      <AutonomousResearchInterface {...desktopProps} onConfigChange={onConfigChange} />
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Director options' }));
+    const resume = screen.getByRole('checkbox', { name: /Resume after MOTO restarts/ });
+    expect(resume).not.toBeChecked();
+    fireEvent.click(resume);
+    expect(onConfigChange).toHaveBeenLastCalledWith(expect.objectContaining({ director_resume_on_restart: true }));
+  });
+
+  test('locks the row while a run is active', () => {
+    render(<AutonomousResearchInterface {...desktopProps} isRunning={true} developerModeEnabled={true} />);
+
+    expect(screen.getByLabelText('Autonomous Director')).toBeDisabled();
+    expect(screen.getByLabelText('Creativity Emphasis Boost')).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Director options' }));
+    expect(screen.getByLabelText('Step in after no progress for (hours)')).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: /Resume after MOTO restarts/ })).toBeDisabled();
+  });
+});

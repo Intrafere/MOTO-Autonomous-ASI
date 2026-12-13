@@ -17,6 +17,8 @@ import {
 } from '../utils/manualProofSources';
 import { isCloudAccessProvider } from '../utils/oauthProviders';
 import { normalizeRoleTemperature } from '../utils/roleTemperature';
+import { normalizeRoleMaxCallSeconds } from '../utils/roleMaxCallTime';
+import { normalizeSuperchargeAcceptanceDepth } from '../utils/superchargeDepth';
 import { isReplayedProofRunActivity } from '../utils/proofRunActivityRecovery';
 
 export {
@@ -154,8 +156,13 @@ function readStoredJson(key) {
 
 // Sends the saved temperature (null is Default). The backend leaves it out on
 // routes that take none and still uses it if the role falls back to a local model.
+// The saved Max call time (null is Off) is sent beside it.
 function withRequestTemperature(role) {
-  return { ...role, temperature: normalizeRoleTemperature(role.temperature) };
+  return {
+    ...role,
+    temperature: normalizeRoleTemperature(role.temperature),
+    max_call_seconds: normalizeRoleMaxCallSeconds(role.max_call_seconds),
+  };
 }
 
 function roleFromSubmitterConfig(config = {}) {
@@ -168,7 +175,9 @@ function roleFromSubmitterConfig(config = {}) {
     context_window: toPositiveInteger(config.contextWindow ?? config.context_window),
     max_output_tokens: toPositiveInteger(config.maxOutputTokens ?? config.max_output_tokens),
     supercharge_enabled: Boolean(config.superchargeEnabled ?? config.supercharge_enabled),
+    supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(config.superchargeAcceptanceDepth ?? config.supercharge_acceptance_depth),
     temperature: config.temperature ?? null,
+    max_call_seconds: config.maxCallSeconds ?? config.max_call_seconds ?? null,
   });
 }
 
@@ -182,7 +191,9 @@ function roleFromAggregatorValidatorSettings(settings = {}) {
     context_window: toPositiveInteger(settings.validatorContextSize ?? settings.validator_context_size),
     max_output_tokens: toPositiveInteger(settings.validatorMaxOutput ?? settings.validator_max_output_tokens),
     supercharge_enabled: Boolean(settings.validatorSuperchargeEnabled ?? settings.validator_supercharge_enabled),
+    supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(settings.validatorSuperchargeAcceptanceDepth ?? settings.validator_supercharge_acceptance_depth),
     temperature: settings.validatorTemperature ?? settings.validator_temperature ?? null,
+    max_call_seconds: settings.validatorMaxCallSeconds ?? settings.validator_max_call_seconds ?? null,
   });
 }
 
@@ -196,7 +207,9 @@ function roleFromCompilerSettings(settings = {}, prefix) {
     context_window: toPositiveInteger(settings[`${prefix}ContextSize`]),
     max_output_tokens: toPositiveInteger(settings[`${prefix}MaxOutput`]),
     supercharge_enabled: Boolean(settings[`${prefix}SuperchargeEnabled`]),
+    supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(settings[`${prefix}SuperchargeAcceptanceDepth`]),
     temperature: settings[`${prefix}Temperature`] ?? null,
+    max_call_seconds: settings[`${prefix}MaxCallSeconds`] ?? null,
   });
 }
 
@@ -210,7 +223,9 @@ function roleFromAutonomousConfig(config, rolePrefix, fallbackModelId = '') {
     context_window: toPositiveInteger(config[`${rolePrefix}_context_window`]),
     max_output_tokens: toPositiveInteger(config[`${rolePrefix}_max_tokens`]),
     supercharge_enabled: Boolean(config[`${rolePrefix}_supercharge_enabled`]),
+    supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(config[`${rolePrefix}_supercharge_acceptance_depth`]),
     temperature: config[`${rolePrefix}_temperature`] ?? null,
+    max_call_seconds: config[`${rolePrefix}_max_call_seconds`] ?? null,
   });
 }
 
@@ -231,9 +246,13 @@ function roleWithDefaults(role = {}, defaults = {}) {
     supercharge_enabled: hasExplicitModel
       ? Boolean(role.supercharge_enabled)
       : Boolean(defaults.supercharge_enabled),
+    supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(hasExplicitModel
+      ? role.supercharge_acceptance_depth
+      : defaults.supercharge_acceptance_depth),
     // The role card always has its own temperature control, also while its model
     // falls back to the default role's, and Start requests send that value.
     temperature: role.temperature ?? null,
+    max_call_seconds: normalizeRoleMaxCallSeconds(role.max_call_seconds),
   };
 }
 
@@ -247,7 +266,9 @@ function roleFromAggregatorAssistantSettings(settings = {}, defaults = {}) {
     context_window: toPositiveInteger(settings.assistantContextSize),
     max_output_tokens: toPositiveInteger(settings.assistantMaxOutput),
     supercharge_enabled: Boolean(settings.assistantSuperchargeEnabled),
+    supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(settings.assistantSuperchargeAcceptanceDepth ?? settings.validatorSuperchargeAcceptanceDepth),
     temperature: normalizeRoleTemperature(settings.assistantTemperature),
+    max_call_seconds: normalizeRoleMaxCallSeconds(settings.assistantMaxCallSeconds),
   }, defaults);
 }
 
@@ -264,7 +285,9 @@ function competitionFromAutonomousConfig(config) {
       context_window: toPositiveInteger(route.context_window),
       max_output_tokens: toPositiveInteger(route.max_output_tokens ?? route.max_tokens),
       supercharge_enabled: Boolean(route.supercharge_enabled),
+      supercharge_acceptance_depth: normalizeSuperchargeAcceptanceDepth(route.supercharge_acceptance_depth),
       temperature: route.temperature ?? null,
+      max_call_seconds: route.max_call_seconds ?? null,
     })),
   };
 }
@@ -654,6 +677,9 @@ export function useProofCheckRuntime() {
     sourceId,
     scope = null,
     runMode = 'one_round',
+    proofModelOverride = null,
+    validatorModelOverride = null,
+    noDiscoveryRoundLimit = null,
   }) => {
     const resolvedScope = inferProofScope(sourceType, sourceId, scope);
     const sourceKey = buildSourceKey(sourceType, sourceId, resolvedScope);
@@ -672,6 +698,9 @@ export function useProofCheckRuntime() {
         scope: resolvedScope,
         runMode,
         proofRuntimeConfig: isProofRuntimeConfigComplete(proofRuntimeConfig) ? proofRuntimeConfig : null,
+        proofModelOverride,
+        validatorModelOverride,
+        noDiscoveryRoundLimit,
       });
       rememberRun(run);
       return run;

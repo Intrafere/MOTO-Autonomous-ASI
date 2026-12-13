@@ -1,10 +1,67 @@
 import React, { useEffect, useRef, useState } from 'react';
 import './settings-common.css';
 import SecretInput from './SecretInput';
+import { EFFORT_LEVELS } from './OpenAICompatibleModal';
 import { vllmAPI } from '../services/api';
 
 const DEFAULT_SERVER_PLACEHOLDER = 'http://127.0.0.1:8001';
 const AUTO_EMBEDDING = '';
+const DEFAULT_EFFORTS = ['low', 'medium', 'high'];
+const REASONING_STYLES = [
+  { value: 'none', label: 'None (model has no setting or always thinks)' },
+  { value: 'reasoning_effort', label: 'reasoning_effort field (e.g. gpt-oss)' },
+  { value: 'reasoning_object', label: 'reasoning object ({"effort": ...})' },
+  { value: 'thinking_switch', label: 'Thinking switch (chat_template_kwargs)' },
+];
+const LEVEL_STYLES = ['reasoning_effort', 'reasoning_object'];
+const THINKING_KEYS = [
+  { value: 'enable_thinking', label: 'enable_thinking (Qwen3 hybrid, GLM)' },
+  { value: 'thinking', label: 'thinking (DeepSeek V3.1+)' },
+];
+
+// Unknown saved values fall back to the defaults, so every control shows a real choice.
+function reasoningDraft(setting = {}) {
+  const efforts = Array.isArray(setting.reasoning_efforts)
+    ? EFFORT_LEVELS.filter((level) => setting.reasoning_efforts.includes(level))
+    : [];
+  return {
+    reasoning_style: REASONING_STYLES.some((style) => style.value === setting.reasoning_style)
+      ? setting.reasoning_style
+      : 'none',
+    reasoning_efforts: efforts.length ? efforts : [...DEFAULT_EFFORTS],
+    thinking_key: THINKING_KEYS.some((key) => key.value === setting.thinking_key)
+      ? setting.thinking_key
+      : THINKING_KEYS[0].value,
+  };
+}
+
+function settingsById(list) {
+  const result = {};
+  (Array.isArray(list) ? list : []).forEach((setting) => {
+    if (setting?.model_id) result[setting.model_id] = reasoningDraft(setting);
+  });
+  return result;
+}
+
+// The POST /config model_settings list: every model with a reasoning setting,
+// including saved ones whose server is not answering right now.
+export function buildVllmModelSettings(settings) {
+  return Object.entries(settings)
+    .filter(([, setting]) => setting.reasoning_style !== 'none')
+    .map(([modelId, setting]) => ({
+      model_id: modelId,
+      reasoning_style: setting.reasoning_style,
+      ...(LEVEL_STYLES.includes(setting.reasoning_style) ? { reasoning_efforts: setting.reasoning_efforts } : {}),
+      ...(setting.reasoning_style === 'thinking_switch' ? { thinking_key: setting.thinking_key } : {}),
+    }));
+}
+
+function chatModelIds(detected, status) {
+  const models = detected ? detected.chat_models : status?.models;
+  return [...new Set((Array.isArray(models) ? models : [])
+    .map((model) => (typeof model === 'string' ? model : model?.id))
+    .filter(Boolean))];
+}
 
 export function parseVllmServerList(text) {
   return String(text || '')
@@ -38,9 +95,78 @@ function ServerResults({ servers }) {
   );
 }
 
+function ModelReasoningEditor({ index, modelId, setting, disabled, onChange }) {
+  const id = (field) => `vllm-reasoning-${index}-${field}`;
+  const update = (patch) => onChange({ ...setting, ...patch });
+  const toggleEffort = (level, checked) => {
+    const next = checked
+      ? EFFORT_LEVELS.filter((item) => item === level || setting.reasoning_efforts.includes(item))
+      : setting.reasoning_efforts.filter((item) => item !== level);
+    update({ reasoning_efforts: next });
+  };
+  return (
+    <fieldset className="submitter-config-section" style={{ margin: '0.6rem 0', padding: '0.7rem' }}>
+      <legend className="settings-hint"><code>{modelId}</code></legend>
+      <label htmlFor={id('style')} className="settings-hint" style={{ display: 'block', marginBottom: '0.3rem' }}>
+        How {modelId} takes reasoning
+      </label>
+      <select
+        id={id('style')}
+        className="input-dark"
+        value={setting.reasoning_style}
+        disabled={disabled}
+        onChange={(event) => update({ reasoning_style: event.target.value })}
+        style={{ width: '100%' }}
+      >
+        {REASONING_STYLES.map((style) => (
+          <option key={style.value} value={style.value}>{style.label}</option>
+        ))}
+      </select>
+      {LEVEL_STYLES.includes(setting.reasoning_style) && (
+        <div role="group" aria-label={`Effort levels for ${modelId}`} style={{ display: 'flex', gap: '0.7rem', flexWrap: 'wrap', marginTop: '0.4rem' }}>
+          {EFFORT_LEVELS.map((level) => {
+            const checked = setting.reasoning_efforts.includes(level);
+            return (
+              <label key={level} className="settings-hint" style={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  disabled={disabled || (checked && setting.reasoning_efforts.length === 1)}
+                  onChange={(event) => toggleEffort(level, event.target.checked)}
+                />
+                {level}
+              </label>
+            );
+          })}
+        </div>
+      )}
+      {setting.reasoning_style === 'thinking_switch' && (
+        <>
+          <label htmlFor={id('key')} className="settings-hint" style={{ display: 'block', margin: '0.5rem 0 0.3rem' }}>
+            Thinking switch name for {modelId}
+          </label>
+          <select
+            id={id('key')}
+            className="input-dark"
+            value={setting.thinking_key}
+            disabled={disabled}
+            onChange={(event) => update({ thinking_key: event.target.value })}
+            style={{ width: '100%' }}
+          >
+            {THINKING_KEYS.map((key) => (
+              <option key={key.value} value={key.value}>{key.label}</option>
+            ))}
+          </select>
+        </>
+      )}
+    </fieldset>
+  );
+}
+
 // Setup window for the user's vLLM servers: addresses, optional API key, and the
-// embedding model used for RAG. Saving validates the servers first and detects
-// each served model and its context window.
+// embedding model used for RAG, plus how each chat model takes reasoning effort.
+// Saving validates the servers first and detects each served model and its
+// context window.
 export default function VllmConnectivityModal({
   isOpen,
   onClose,
@@ -58,6 +184,8 @@ export default function VllmConnectivityModal({
   const [busy, setBusy] = useState('');
   const [message, setMessage] = useState({ kind: '', text: '' });
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [modelSettings, setModelSettings] = useState({});
+  const [modelSettingsLoaded, setModelSettingsLoaded] = useState(false);
   const requestRef = useRef(0);
 
   const genericMode = Boolean(capabilities?.genericMode);
@@ -71,6 +199,8 @@ export default function VllmConnectivityModal({
     setDetected(null);
     setConfirmRemove(false);
     setMessage({ kind: '', text: '' });
+    setModelSettings({});
+    setModelSettingsLoaded(false);
     vllmAPI.getStatus()
       .then((result) => {
         if (requestRef.current !== requestId) return;
@@ -78,6 +208,8 @@ export default function VllmConnectivityModal({
         setSaved(nextSaved);
         setServersText((nextSaved.servers || []).join('\n'));
         setEmbeddingModel(AUTO_EMBEDDING);
+        setModelSettings(settingsById(nextSaved.model_settings));
+        setModelSettingsLoaded(true);
       })
       .catch((error) => {
         if (requestRef.current !== requestId) return;
@@ -95,6 +227,7 @@ export default function VllmConnectivityModal({
   const fromEnvironment = saved?.server_source === 'environment';
   const embeddingOptions = detected?.embedding_models || [];
   const chatModels = Array.isArray(status?.models) ? status.models : [];
+  const reasoningModelIds = chatModelIds(detected, status);
   const active = Boolean(status?.available && (status?.has_usable_chat_model || status?.embedding_ready));
 
   const run = async (action, work) => {
@@ -143,13 +276,22 @@ export default function VllmConnectivityModal({
     if (servers.length === 0) {
       throw new Error('Enter at least one vLLM server address.');
     }
-    const result = await vllmAPI.saveConfig({ ...requestOptions(), clearApiKey });
+    // Without the saved settings loaded, omit them so the backend keeps its own.
+    const result = await vllmAPI.saveConfig({
+      ...requestOptions(),
+      clearApiKey,
+      ...(modelSettingsLoaded ? { modelSettings: buildVllmModelSettings(modelSettings) } : {}),
+    });
     if (!isCurrent()) return;
     setDetected(result);
     setSaved(result.status || { configured: true });
     setServersText((result.status?.servers || servers).join('\n'));
     setApiKey('');
     setClearApiKey(false);
+    if (Array.isArray(result.status?.model_settings)) {
+      setModelSettings(settingsById(result.status.model_settings));
+      setModelSettingsLoaded(true);
+    }
     setMessage({ kind: 'success', text: `vLLM setup saved. ${describe(result)}` });
     onChanged?.(true, result);
   });
@@ -162,6 +304,8 @@ export default function VllmConnectivityModal({
     setDetected(null);
     setConfirmRemove(false);
     setEmbeddingModel(AUTO_EMBEDDING);
+    setModelSettings({});
+    setModelSettingsLoaded(true);
     setMessage({ kind: 'success', text: 'vLLM setup removed.' });
     onChanged?.(false, null);
   });
@@ -325,6 +469,31 @@ export default function VllmConnectivityModal({
                 </div>
               )}
             </div>
+
+            {reasoningModelIds.length > 0 && (
+              <div className="submitter-config-section" style={{ marginBottom: '1rem' }}>
+                <h3 style={{ marginTop: 0, color: '#fff', fontSize: '1rem' }}>Reasoning</h3>
+                <p className="settings-hint" style={{ marginTop: 0 }}>
+                  Choose how each chat model takes a reasoning setting, as its model card describes. With
+                  None, MOTO sends nothing. Changes apply when you save.
+                </p>
+                {!modelSettingsLoaded && (
+                  <p className="settings-hint" style={{ marginTop: 0 }}>
+                    The saved reasoning settings could not be loaded, so they cannot be changed now. Saving keeps them.
+                  </p>
+                )}
+                {reasoningModelIds.map((modelId, index) => (
+                  <ModelReasoningEditor
+                    key={modelId}
+                    index={index}
+                    modelId={modelId}
+                    setting={modelSettings[modelId] || reasoningDraft()}
+                    disabled={Boolean(busy) || !modelSettingsLoaded}
+                    onChange={(next) => setModelSettings((current) => ({ ...current, [modelId]: next }))}
+                  />
+                ))}
+              </div>
+            )}
 
             <div className="submitter-config-section">
               <h3 style={{ marginTop: 0, color: '#fff', fontSize: '1rem' }}>Readiness</h3>

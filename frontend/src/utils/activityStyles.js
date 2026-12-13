@@ -136,6 +136,127 @@ export const buildRejectionFeedbackNoticeActivity = (timestamp, data = {}) => ({
   },
 });
 
+const AUTO_RESUME_REASON_LABELS = {
+  backend_restart: 'the backend restarted',
+  internal_error: 'an unexpected error',
+  proof_stage_error: 'a proof check error',
+  lean_workspace_repair_required: 'a Lean 4 setup problem',
+  local_model_unavailable: 'an unavailable local model',
+};
+
+const formatAutoResumeDelay = (seconds = 0) => {
+  const value = Math.max(0, Math.round(Number(seconds) || 0));
+  if (value < 60) return `${value} s`;
+  const minutes = Math.round(value / 60);
+  return `${minutes} min`;
+};
+
+// Opt-in Autonomous auto-resume (MOTO_AUTONOMOUS_AUTO_RESUME_ENABLED).
+export const formatAutoResumeEventMessage = (event = '', data = {}) => {
+  const reason = AUTO_RESUME_REASON_LABELS[data.reason] || 'a recoverable stop';
+  const attempt = Number(data.attempt) > 1 ? ` (attempt ${data.attempt})` : '';
+  if (event === 'autonomous_auto_resume_scheduled') {
+    return `Research stopped after ${reason}; resuming automatically in ${formatAutoResumeDelay(data.delay_seconds)}${attempt}`;
+  }
+  if (event === 'autonomous_auto_resume_started') {
+    return `Research resumed automatically after ${reason}${attempt}`;
+  }
+  const detail = data.error_detail ? `: ${data.error_detail}` : '';
+  return `Automatic resume could not start${attempt}${detail}. It will try again.`;
+};
+
+export const DIRECTOR_EVENTS = Object.freeze([
+  'director_episode_started',
+  'director_review_started',
+  'director_decision',
+  'director_verification_failed',
+  'director_goal_solved',
+  'director_waiting',
+  'director_start_failed',
+  'director_review_failed',
+]);
+
+const DIRECTOR_DECISION_LABELS = {
+  continue_session: 'continue the current session',
+  rescope_prompt: 'narrow the focus and start a new episode',
+  new_session: 'start a new episode',
+  candidate_solved: 'check whether the goal is solved',
+  wait_for_repair: 'wait for a provider or setup fix',
+};
+
+const DIRECTOR_REVIEW_REASON_LABELS = {
+  user_requested: 'you asked for a review',
+  no_progress: 'no recent progress',
+  final_answer_complete: 'the final answer is done',
+  context_overflow: 'a prompt did not fit',
+  proof_truncation: 'proof replies kept getting cut off',
+  provider_repair: 'a provider needs attention',
+};
+
+const humanizeDirectorReason = (reason) => (
+  DIRECTOR_REVIEW_REASON_LABELS[reason]
+  || String(reason || '').replace(/_/g, ' ').trim()
+);
+
+const formatDirectorDelay = (seconds = 0) => {
+  const value = Math.max(0, Math.round(Number(seconds) || 0));
+  if (value < 60) return `${value} s`;
+  if (value < 3600) return `${Math.round(value / 60)} min`;
+  const hours = value / 3600;
+  return `${Number.isInteger(hours) ? hours : hours.toFixed(1)} h`;
+};
+
+export const formatDirectorDecisionLabel = (decision) => (
+  DIRECTOR_DECISION_LABELS[decision] || String(decision || '').replace(/_/g, ' ').trim()
+);
+
+// The 24/7 Autonomous Director (desktop only).
+export const formatDirectorEventMessage = (event = '', data = {}) => {
+  const episode = Number(data.episode) > 0 ? ` ${data.episode}` : '';
+  switch (event) {
+    case 'director_episode_started':
+      if (data.resumed === true) return `Director: episode${episode} resumed`;
+      return data.sub_goal
+        ? `Director: episode${episode} started with a new focus`
+        : `Director: episode${episode} started`;
+    case 'director_review_started': {
+      const reason = humanizeDirectorReason(data.reason);
+      return `Director review started${reason ? ` (${reason})` : ''}`;
+    }
+    case 'director_decision': {
+      const label = formatDirectorDecisionLabel(data.decision) || 'no change';
+      const assessment = String(data.progress_assessment || '').trim();
+      const changes = Array.isArray(data.route_changes) && data.route_changes.length
+        ? ` (${data.route_changes.length} model change${data.route_changes.length === 1 ? '' : 's'})`
+        : '';
+      return `Director review: ${label}${changes}${assessment ? ` - ${assessment}` : ''}`;
+    }
+    case 'director_verification_failed': {
+      const first = String(data.first_reason || '').trim().replace(/[.\s]+$/, '');
+      return `Director: the solution did not pass verification yet${first ? ` - ${first}` : ''}. Research continues.`;
+    }
+    case 'director_goal_solved':
+      return 'Director: research goal solved and verified';
+    case 'director_waiting': {
+      const delay = formatDirectorDelay(data.delay_seconds);
+      if (data.repair) return `Director: waiting for a provider or setup fix; trying again in ${delay}`;
+      return data.new_episode === false
+        ? `Director: episode${episode} resumes in ${delay}`
+        : `Director: next episode starts in ${delay}`;
+    }
+    case 'director_start_failed': {
+      const detail = data.error_detail ? `: ${data.error_detail}` : '';
+      return `Director could not start the next episode${detail}. It will try again.`;
+    }
+    case 'director_review_failed': {
+      const detail = data.error_detail ? `: ${data.error_detail}` : '';
+      return `Director review failed${detail}. Research continues.`;
+    }
+    default:
+      return 'Director update';
+  }
+};
+
 export const formatSolutionPathEventMessage = (event = '', data = {}) => (
   withRouteIdentity(formatSolutionPathEventBase(event, data), data)
 );
@@ -726,7 +847,22 @@ export const getActivityIcon = (event = '', item = {}) => {
       return '▭';
     case 'reference_selection_complete':
       return '✓';
+    case 'director_goal_solved':
+      return '★';
+    case 'director_review_started':
+    case 'director_decision':
+      return '◈';
+    case 'director_episode_started':
+    case 'director_waiting':
+      return '⟳';
+    case 'director_verification_failed':
+    case 'director_start_failed':
+    case 'director_review_failed':
+      return '⚠';
     case 'auto_research_resumed':
+    case 'autonomous_auto_resume_scheduled':
+    case 'autonomous_auto_resume_started':
+    case 'autonomous_auto_resume_failed':
       return '↻';
     case 'tier3_started':
       return '★';
@@ -924,6 +1060,18 @@ export const getActivityClass = (event = '', item = {}) => {
 
   if (event === 'tier3_complete' || event === 'final_answer_complete') {
     return 'activity-tier3-complete';
+  }
+
+  if (event === 'director_goal_solved') {
+    return 'activity-director-solved';
+  }
+
+  if (
+    event === 'director_verification_failed'
+    || event === 'director_start_failed'
+    || event === 'director_review_failed'
+  ) {
+    return 'activity-warning';
   }
 
   if (event === 'hung_connection_alert') {
