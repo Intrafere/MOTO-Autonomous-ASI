@@ -98,7 +98,9 @@ def _load_json_object(raw_text: str) -> dict:
         parsed = parse_json(raw_text, escape_newline_latex_commands=False)
     except (ValueError, TypeError, RecursionError) as exc:
         detail = str(exc)
-        if "truncated" in detail:
+        if detail.startswith("JSON response is malformed"):
+            message = "response JSON closes a string with two quotes instead of one"
+        elif "truncated" in detail:
             message = "response JSON is incomplete; it looks cut off before the object was closed"
         elif "No JSON found" in detail:
             message = "response contains no JSON object"

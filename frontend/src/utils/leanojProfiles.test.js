@@ -4,18 +4,18 @@ import {
   settingsToLeanOJRequest,
 } from './leanojProfiles';
 
-test('recommended LeanOJ profiles use MiniMax M3 instead of Kimi K2.6', () => {
+test('recommended LeanOJ profiles use MiniMax M4 instead of Kimi K2.6', () => {
   const recommendedRoles = Object.values(LEANOJ_RECOMMENDED_PROFILES).flatMap((profile) => [
     ...(profile.submitters || []),
     ...Object.values(profile.roles || {}),
   ]);
-  const minimaxRoles = recommendedRoles.filter((role) => role.modelId === 'minimax/minimax-m3');
+  const minimaxRoles = recommendedRoles.filter((role) => role.modelId === 'minimax/minimax-m4');
 
   expect(recommendedRoles.map((role) => role.modelId)).not.toContain('moonshotai/kimi-k2.6');
   expect(minimaxRoles.length).toBeGreaterThan(0);
   minimaxRoles.forEach((role) => {
     expect(role.provider).toBe('openrouter');
-    expect(role.contextWindow).toBe(1048576);
+    expect(role.contextWindow).toBe(1000000);
     expect(role.maxOutputTokens).toBe(131072);
   });
 });

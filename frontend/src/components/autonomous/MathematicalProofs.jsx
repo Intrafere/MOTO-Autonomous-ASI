@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import './MathematicalProofs.css';
 import ProofGraph from './ProofGraph';
 import ProofCheckModeModal from './ProofCheckModeModal';
@@ -11,6 +11,7 @@ import {
   isProofRunBusy,
   MANUAL_AGGREGATOR_PROOF_SOURCE_ID,
   MANUAL_COMPILER_CURRENT_PROOF_SOURCE_ID,
+  splitSessionSourceId,
   useProofCheckRuntime,
 } from '../../hooks/useProofCheckRuntime';
 import { downloadTextFile } from '../../utils/downloadHelpers';
@@ -25,6 +26,7 @@ import {
   isMasterProof,
 } from '../../utils/proofPresentation';
 import MasterProofDetails from './MasterProofDetails';
+import { ProofHypothesisBadge, ProofHypothesisDetail } from './ProofHypothesisStatus';
 
 function formatDate(isoString) {
   if (!isoString) {
@@ -113,6 +115,33 @@ function isManualProofEvent(data = {}) {
     || trigger.startsWith('manual_compiler');
 }
 
+/**
+ * Whether a proof event is about the proof store this view shows.
+ *
+ * An earlier-session view (sessionId set) takes only events naming that session,
+ * by `session_id` or by a `{session_id}:{item_id}` source. The current view takes
+ * events naming no session or the active one; `getActiveSessionId` is asked only
+ * when an event names a session.
+ */
+async function proofEventIsForThisStore(data, { sessionId, proofScope, getActiveSessionId }) {
+  const eventSessionId = String(data?.session_id || '');
+  const sourceSessionId = splitSessionSourceId(data?.source_id)?.sessionId || '';
+  if (sessionId) {
+    return eventSessionId === sessionId || (!eventSessionId && sourceSessionId === sessionId);
+  }
+  if (proofScope !== 'autonomous' || !eventSessionId) {
+    return true;
+  }
+  if (typeof getActiveSessionId !== 'function') {
+    return true;
+  }
+  try {
+    return eventSessionId === await getActiveSessionId();
+  } catch {
+    return true;
+  }
+}
+
 function MathematicalProofs({
   api,
   refreshToken = 0,
@@ -122,7 +151,10 @@ function MathematicalProofs({
   title = 'Mathematical Proofs',
   description = 'Lean 4 verification runs automatically after brainstorm and paper completion.',
   defaultSourceType = 'brainstorm',
+  sessionId = '',
 }) {
+  // An earlier Autonomous session (24/7 Director episode); '' is the active store.
+  const boundSessionId = proofScope === 'autonomous' && sessionId ? String(sessionId) : '';
   const [proofs, setProofs] = useState([]);
   const [proofStatus, setProofStatus] = useState(null);
   const [brainstorms, setBrainstorms] = useState([]);
@@ -137,6 +169,8 @@ function MathematicalProofs({
   const [manualCheckPending, setManualCheckPending] = useState(false);
   const [manualCheckMessage, setManualCheckMessage] = useState('');
   const [dependencyStateByProofId, setDependencyStateByProofId] = useState({});
+  const graphRequestRef = useRef(0);
+  const appliedDependencyEventRef = useRef(null);
   const [viewMode, setViewMode] = useState('list');
   const [proofGraphState, setProofGraphState] = useState(createEmptyGraphState);
   const [proofSetRevision, setProofSetRevision] = useState(null);
@@ -200,19 +234,44 @@ function MathematicalProofs({
 
   useEffect(() => {
     loadProofs();
-  }, [refreshToken, proofScope]);
+  }, [refreshToken, proofScope, boundSessionId]);
 
   useEffect(() => {
-    const unsubscribe = websocket.on('proof_live_context_updated', (data = {}) => {
+    // Proof IDs restart in every session, so per-proof state never carries over.
+    setDependencyStateByProofId({});
+    setSelectedProofIds(new Set());
+    setExpandedProofId(null);
+    setLiveContextConfirm(null);
+    setBulkLiveContextConfirm(null);
+  }, [boundSessionId]);
+
+  useEffect(() => {
+    let disposed = false;
+    const getActiveSessionId = typeof api.getCurrentSession === 'function'
+      ? async () => {
+          const session = await api.getCurrentSession();
+          return session?.is_active && session?.session_id ? String(session.session_id) : '';
+        }
+      : null;
+    const unsubscribe = websocket.on('proof_live_context_updated', async (data = {}) => {
       if (data.scope !== proofScope) return;
+      const relevant = await proofEventIsForThisStore(data, {
+        sessionId: boundSessionId,
+        proofScope,
+        getActiveSessionId,
+      });
+      if (!relevant || disposed) return;
       loadProofs();
       setProofGraphState(createEmptyGraphState());
       if (typeof api.refreshLatestAssistantPack === 'function') {
         api.refreshLatestAssistantPack().catch(() => {});
       }
     });
-    return unsubscribe;
-  }, [api, proofScope]);
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [api, boundSessionId, proofScope]);
 
   useEffect(() => {
     if (!selectedProofId) {
@@ -299,7 +358,31 @@ function MathematicalProofs({
     if ((proofScope === 'manual') !== isManualProofEvent(latestDependencyEvent)) {
       return;
     }
+    if (appliedDependencyEventRef.current === latestDependencyEvent) {
+      // A refetch this event caused reloads the graph with it; never apply it twice.
+      return;
+    }
+    let disposed = false;
+    const event = latestDependencyEvent;
+    const getActiveSessionId = typeof api.getCurrentSession === 'function'
+      ? async () => {
+          const session = await api.getCurrentSession();
+          return session?.is_active && session?.session_id ? String(session.session_id) : '';
+        }
+      : null;
+    // Proof IDs restart per session: another session's edges never join this graph.
+    proofEventIsForThisStore(event, { sessionId: boundSessionId, proofScope, getActiveSessionId })
+      .then((relevant) => {
+        if (!relevant || disposed) return;
+        appliedDependencyEventRef.current = event;
+        applyDependencyEvent(event);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [api, boundSessionId, latestDependencyEvent, proofGraphState.loaded, proofScope, viewMode]);
 
+  function applyDependencyEvent(latestDependencyEvent) {
     setProofGraphState((previous) => {
       if (!previous.loaded) {
         return previous;
@@ -353,7 +436,13 @@ function MathematicalProofs({
         edgesMathlib,
       };
     });
-  }, [latestDependencyEvent, proofGraphState.loaded, proofScope, viewMode]);
+  }
+
+  useEffect(() => {
+    // A graph load still in flight belongs to the previous store.
+    graphRequestRef.current += 1;
+    setProofGraphState(createEmptyGraphState());
+  }, [api, boundSessionId, proofScope]);
 
   useEffect(() => {
     if (viewMode !== 'graph' || !proofStatus?.lean4_enabled) {
@@ -363,7 +452,10 @@ function MathematicalProofs({
       return;
     }
 
-    let cancelled = false;
+    // Marking the load as started re-runs this effect, so a cleanup flag would
+    // drop the answer; only a newer request (or a store change) supersedes it.
+    graphRequestRef.current += 1;
+    const request = graphRequestRef.current;
     setProofGraphState((previous) => ({
       ...previous,
       loading: true,
@@ -372,7 +464,7 @@ function MathematicalProofs({
 
     api.getProofGraph(proofScope)
       .then((response) => {
-        if (cancelled) {
+        if (graphRequestRef.current !== request) {
           return;
         }
         setProofGraphState({
@@ -385,7 +477,7 @@ function MathematicalProofs({
         });
       })
       .catch((err) => {
-        if (cancelled) {
+        if (graphRequestRef.current !== request) {
           return;
         }
         setProofGraphState({
@@ -397,10 +489,6 @@ function MathematicalProofs({
           edgesMathlib: [],
         });
       });
-
-    return () => {
-      cancelled = true;
-    };
   }, [api, proofGraphState.loaded, proofGraphState.loading, proofScope, proofStatus?.lean4_enabled, viewMode]);
 
   const availableBrainstorms = useMemo(
@@ -528,8 +616,12 @@ function MathematicalProofs({
     && selectableVisibleProofs.every((proof) => selectedProofIds.has(proof.proof_id));
   const showManualPanel = Boolean(proofStatus?.lean4_path);
   const effectiveProofStatus = sharedProofStatus || proofStatus;
-  const sourceRunState = manualSourceId
-    ? getSourceState(manualSourceType, manualSourceId, proofScope)
+  // Checks on an earlier session's items name that session in their source ID.
+  const checkSourceId = manualSourceId && boundSessionId
+    ? `${boundSessionId}:${manualSourceId}`
+    : manualSourceId;
+  const sourceRunState = checkSourceId
+    ? getSourceState(manualSourceType, checkSourceId, proofScope)
     : null;
   const manualChecksDisabled = (
     !manualCheckEnabled ||
@@ -563,13 +655,13 @@ function MathematicalProofs({
       setManualCheckMessage('');
       await queueManualProofCheck({
         sourceType: manualSourceType,
-        sourceId: manualSourceId,
+        sourceId: checkSourceId,
         scope: proofScope,
         runMode,
         ...runOptions,
       });
       setManualCheckMessage(
-        `Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for ${manualSourceType} ${manualSourceId}.`
+        `Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for ${manualSourceType} ${checkSourceId}.`
       );
       setShowProofCheckMode(false);
     } catch (err) {
@@ -682,6 +774,7 @@ function MathematicalProofs({
       status,
       proofSetRevision,
       proofScope,
+      sessionId: boundSessionId,
       items: eligibleProofs.map((proof) => {
         const payload = buildProofLiveContextMutation(proof, {
           status,
@@ -713,6 +806,7 @@ function MathematicalProofs({
     }
     if (
       bulkLiveContextConfirm.proofScope !== proofScope
+      || bulkLiveContextConfirm.sessionId !== boundSessionId
       || bulkLiveContextConfirm.proofSetRevision !== proofSetRevision
     ) {
       setBulkLiveContextConfirm(null);
@@ -971,14 +1065,14 @@ function MathematicalProofs({
       )}
       <ProofRunStatusControls
         run={sourceRunState}
-        sourceLabel={manualSourceId ? `${manualSourceType} ${manualSourceId}` : ''}
+        sourceLabel={checkSourceId ? `${manualSourceType} ${checkSourceId}` : ''}
         onStop={stopProofRun}
       />
       {showProofCheckMode && (
         <ProofCheckModeModal
-          sourceTitle={`${manualSourceType} ${manualSourceId}`}
+          sourceTitle={`${manualSourceType} ${checkSourceId}`}
           sourceType={manualSourceType}
-          sourceId={manualSourceId}
+          sourceId={checkSourceId}
           busy={manualCheckPending}
           error={manualCheckMessage.startsWith('Failed') ? manualCheckMessage : ''}
           onClose={() => setShowProofCheckMode(false)}
@@ -1169,6 +1263,11 @@ function MathematicalProofs({
                       {isMasterProof(proof) && (
                         <span className="math-proof-badge master-proof">{formatMasterProofBadge(proof)}</span>
                       )}
+                      <ProofHypothesisBadge
+                        proof={proof}
+                        className="math-proof-badge"
+                        reason={getDisplayedProofText(proof, 'hypothesis_status_reason')}
+                      />
                       <span className="math-proof-source">
                         {proof.source_type} {proof.source_id}
                       </span>
@@ -1198,7 +1297,7 @@ function MathematicalProofs({
                       className="math-proof-expand"
                       onClick={() => setExpandedProofId(isExpanded ? null : proof.proof_id)}
                       aria-expanded={isExpanded}
-                      aria-controls={`proof-details-${proof.proof_id}`}
+                      aria-controls={`proof-details-${boundSessionId || 'current'}-${proof.proof_id}`}
                     >
                       {isExpanded ? 'Hide Details' : 'View Details'}
                     </button>
@@ -1256,7 +1355,7 @@ function MathematicalProofs({
 
                 {isExpanded && (
                   <div
-                    id={`proof-details-${proof.proof_id}`}
+                    id={`proof-details-${boundSessionId || 'current'}-${proof.proof_id}`}
                     className="math-proof-details"
                     role="region"
                     aria-label={`Details for ${proof.theorem_name || theoremStatement}`}
@@ -1342,6 +1441,10 @@ function MathematicalProofs({
                         <div>{noveltyReasoning}</div>
                       </div>
                     )}
+                    <ProofHypothesisDetail
+                      proof={proof}
+                      reason={getDisplayedProofText(proof, 'hypothesis_status_reason')}
+                    />
 
                     <div className="math-proof-detail-block">
                       <strong>Discovery Ranking Scope</strong>

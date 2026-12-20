@@ -86,7 +86,7 @@ async def test_retiring_an_episode_records_its_session_and_lists_it_once_inactiv
     listing = await director_episode_archive.episode_listing("goal_2026-12-11_15-00")
     assert [item["topic_id"] for item in listing["brainstorms"]] == ["topic_001"]
     assert [item["proof_id"] for item in listing["proofs"]] == ["proof_001"]
-    assert listing["papers"] == []
+    assert listing["papers"] == [] and listing["pruned_papers"] == []
 
 
 async def _noop():
@@ -222,6 +222,291 @@ async def test_episode_routes_list_earlier_sessions_and_refuse_others(roots, mon
     assert payload["episodes"][0]["brainstorms"][0]["topic_id"] == "topic_001"
     detail = await routes.get_director_episode_brainstorm("s1", "topic_001")
     assert detail["topic_prompt"] == "Bound the top-prime residues"
+    # Same shape as the brainstorm reader route, plus the session.
+    assert detail == {"session_id": "s1", **(await routes.get_brainstorm("topic_001", session_id="s1"))}
     with pytest.raises(HTTPException) as refused:
         await routes.get_director_episode_brainstorm("other", "topic_001")
     assert refused.value.status_code == 404
+
+
+SEPARATOR = "=" * 80
+BRAINSTORM_TEXT = (
+    "BRAINSTORM DATABASE\n" + SEPARATOR + "\nSUBMISSION #1 | Accepted: 2026-12-11 10:05\n"
+    + SEPARATOR + "\nResidue idea A\n"
+)
+
+
+def _write_topic(session_root, topic_id: str, text: str = BRAINSTORM_TEXT) -> None:
+    folder = session_root / "brainstorms"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"brainstorm_{topic_id}_metadata.json").write_text(json.dumps({
+        "topic_id": topic_id,
+        "topic_prompt": f"Prompt of {topic_id}",
+        "status": "complete",
+        "submission_count": 1,
+        "created_at": "2026-12-11T10:00:00",
+        "last_activity": "2026-12-11T11:00:00",
+        "papers_generated": ["paper_001"],
+    }), encoding="utf-8")
+    (folder / f"brainstorm_{topic_id}.txt").write_text(text, encoding="utf-8")
+
+
+@pytest.fixture
+def two_sessions(roots, monkeypatch):
+    """An active session and a retired one, both holding topic_001."""
+    from backend.api.routes import autonomous as routes
+
+    active, retired = roots / "active_s", roots / "retired_s"
+    _write_topic(active, "topic_001", "ACTIVE TEXT\n")
+    _write_topic(retired, "topic_001")
+    (retired / "session_metadata.json").write_text(json.dumps({
+        "brainstorms": [{"topic_id": "topic_001", "status": "complete"}], "papers": [],
+    }), encoding="utf-8")
+    monkeypatch.setattr(session_manager, "_session_path", active)
+    monkeypatch.setattr(session_manager, "_session_id", "active_s")
+    monkeypatch.setattr(routes.brainstorm_memory, "_base_dir", active / "brainstorms")
+    changes: list[str] = []
+    monkeypatch.setattr(routes.translation_service, "note_outputs_changed", changes.append)
+    return SimpleNamespace(routes=routes, active=active, retired=retired, changes=changes)
+
+
+@pytest.mark.asyncio
+async def test_brainstorm_reader_reads_another_session_in_the_same_shape(two_sessions) -> None:
+    from fastapi import HTTPException
+
+    routes = two_sessions.routes
+    current = await routes.get_brainstorm("topic_001")
+    assert current["content"] == "ACTIVE TEXT\n"
+    # The active session's own ID is the active store too.
+    assert await routes.get_brainstorm("topic_001", session_id="active_s") == current
+
+    retired = await routes.get_brainstorm("topic_001", session_id="retired_s")
+    assert set(retired) == set(current)
+    assert retired["content"] == BRAINSTORM_TEXT
+    assert retired["submissions"] == [
+        {"number": 1, "timestamp": "2026-12-11 10:05", "content": "Residue idea A"}
+    ]
+    assert retired["last_activity"] == "2026-12-11T11:00:00"
+    assert retired["papers_generated"] == ["paper_001"]
+
+    for bad in ("missing", "..", "a/b"):
+        with pytest.raises(HTTPException) as refused:
+            await routes.get_brainstorm("topic_001", session_id=bad)
+        assert refused.value.status_code == 404
+    with pytest.raises(HTTPException) as absent:
+        await routes.get_brainstorm("topic_404", session_id="retired_s")
+    assert absent.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_deleting_another_sessions_brainstorm_leaves_the_active_session_alone(two_sessions, monkeypatch) -> None:
+    from fastapi import HTTPException
+
+    from backend.autonomous.core.proof_verification_stage import ProofVerificationStage
+
+    routes = two_sessions.routes
+
+    async def forbidden(*_args, **_kwargs):
+        raise AssertionError("the active session's metadata must not change")
+
+    monkeypatch.setattr(routes.research_metadata, "delete_brainstorm", forbidden)
+    monkeypatch.setattr(routes.research_metadata, "set_current_brainstorm", forbidden)
+    monkeypatch.setattr(routes.autonomous_coordinator, "clear_deleted_brainstorm_reference", forbidden)
+
+    # A proof check running on that brainstorm blocks the delete.
+    token = await ProofVerificationStage.reserve_source("brainstorm", "retired_s:topic_001")
+    try:
+        with pytest.raises(HTTPException) as busy:
+            await routes.delete_brainstorm("topic_001", confirm=True, session_id="retired_s")
+        assert busy.value.status_code == 400
+    finally:
+        await ProofVerificationStage.release_source("brainstorm", "retired_s:topic_001", token)
+    assert (two_sessions.retired / "brainstorms" / "brainstorm_topic_001.txt").exists()
+
+    result = await routes.delete_brainstorm("topic_001", confirm=True, session_id="retired_s")
+    assert result["success"] and result["session_id"] == "retired_s"
+    assert result["associated_papers"] == ["paper_001"]
+    assert not (two_sessions.retired / "brainstorms" / "brainstorm_topic_001.txt").exists()
+    assert not (two_sessions.retired / "brainstorms" / "brainstorm_topic_001_metadata.json").exists()
+    saved = json.loads((two_sessions.retired / "session_metadata.json").read_text(encoding="utf-8"))
+    assert saved["brainstorms"] == []
+    assert two_sessions.changes == ["autonomous_brainstorm_deleted"]
+    # The active session's topic of the same ID is untouched.
+    assert (await routes.get_brainstorm("topic_001"))["content"] == "ACTIVE TEXT\n"
+
+    with pytest.raises(HTTPException) as gone:
+        await routes.delete_brainstorm("topic_001", confirm=True, session_id="missing")
+    assert gone.value.status_code == 404
+
+
+def _pinned_run_manager(session_id: str, source_id: str):
+    """A run manager holding one unfinished check bound to ``session_id``."""
+    from backend.autonomous.core.proof_run_manager import ProofRunControl, ProofRunManager
+    from backend.shared.models import ProofRunSnapshot
+
+    manager = ProofRunManager()
+    manager._runs["proof-run-pinned"] = ProofRunControl(
+        snapshot=ProofRunSnapshot(
+            proof_run_id="proof-run-pinned",
+            run_mode="one_round",
+            scope="autonomous",
+            source_type="brainstorm",
+            source_id=source_id,
+            proof_store_id="store",
+            run_id=session_id,
+            lifecycle_generation=1,
+            status="running",
+        ),
+        source_session_id=session_id,
+    )
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_a_check_pinned_to_a_session_blocks_deleting_that_sessions_brainstorm(
+    two_sessions, monkeypatch
+) -> None:
+    """A plain check queued while the session was active is reserved under the plain
+    ID but stays bound to the session, so its brainstorm cannot be deleted under it."""
+    from fastapi import HTTPException
+
+    from backend.autonomous.core import proof_run_manager as manager_module
+
+    routes = two_sessions.routes
+    monkeypatch.setattr(
+        manager_module, "proof_run_manager", _pinned_run_manager("retired_s", "topic_001")
+    )
+    with pytest.raises(HTTPException) as busy:
+        await routes.delete_brainstorm("topic_001", confirm=True, session_id="retired_s")
+    assert busy.value.status_code == 400
+    assert (two_sessions.retired / "brainstorms" / "brainstorm_topic_001.txt").exists()
+
+    # The same check names the composite source too.
+    monkeypatch.setattr(
+        manager_module,
+        "proof_run_manager",
+        _pinned_run_manager("retired_s", "retired_s:topic_001"),
+    )
+    with pytest.raises(HTTPException):
+        await routes.delete_brainstorm("topic_001", confirm=True, session_id="retired_s")
+
+    # A check bound to the retired session never blocks the active session's topic_001.
+    async def no_change(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(routes.research_metadata, "delete_brainstorm", no_change)
+    monkeypatch.setattr(routes.research_metadata, "get_stats", lambda: _stats())
+    result = await routes.delete_brainstorm("topic_001", confirm=True)
+    assert result["success"]
+    assert not (two_sessions.active / "brainstorms" / "brainstorm_topic_001.txt").exists()
+    assert (two_sessions.retired / "brainstorms" / "brainstorm_topic_001.txt").exists()
+
+
+async def _stats():
+    return {}
+
+
+@pytest.mark.asyncio
+async def test_current_session_brainstorm_delete_refuses_during_a_proof_check(
+    two_sessions, monkeypatch
+) -> None:
+    from fastapi import HTTPException
+
+    from backend.autonomous.core import proof_run_manager as manager_module
+    from backend.autonomous.core.proof_verification_stage import ProofVerificationStage
+
+    routes = two_sessions.routes
+    active_file = two_sessions.active / "brainstorms" / "brainstorm_topic_001.txt"
+    token = await ProofVerificationStage.reserve_source("brainstorm", "active_s:topic_001")
+    try:
+        with pytest.raises(HTTPException) as busy:
+            await routes.delete_brainstorm("topic_001", confirm=True)
+        assert busy.value.status_code == 400
+    finally:
+        await ProofVerificationStage.release_source("brainstorm", "active_s:topic_001", token)
+    monkeypatch.setattr(
+        manager_module, "proof_run_manager", _pinned_run_manager("active_s", "topic_001")
+    )
+    with pytest.raises(HTTPException):
+        await routes.delete_brainstorm("topic_001", confirm=True)
+    assert active_file.exists()
+
+    # The running-coordinator guard for the active topic still applies first.
+    monkeypatch.setattr(routes.autonomous_coordinator, "_current_topic_id", "topic_001")
+    monkeypatch.setattr(type(routes.autonomous_coordinator), "is_active", property(lambda self: True))
+    with pytest.raises(HTTPException) as running:
+        await routes.delete_brainstorm("topic_001", confirm=True)
+    assert "autonomous research is running" in running.value.detail
+    assert active_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_plain_check_pinned_to_an_earlier_episode_never_blocks_the_active_topic(
+    two_sessions, monkeypatch
+) -> None:
+    """Topic IDs restart per session: an earlier episode's check holds the plain
+    reservation ``topic_001`` that the active session's own topic_001 also has."""
+    from backend.autonomous.core import proof_run_manager as manager_module
+    from backend.autonomous.core.proof_verification_stage import ProofVerificationStage
+
+    routes = two_sessions.routes
+    monkeypatch.setattr(
+        manager_module, "proof_run_manager", _pinned_run_manager("retired_s", "topic_001")
+    )
+
+    async def no_change(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(routes.research_metadata, "delete_brainstorm", no_change)
+    monkeypatch.setattr(routes.research_metadata, "get_stats", lambda: _stats())
+    token = await ProofVerificationStage.reserve_source("brainstorm", "topic_001")
+    try:
+        result = await routes.delete_brainstorm("topic_001", confirm=True)
+    finally:
+        await ProofVerificationStage.release_source("brainstorm", "topic_001", token)
+    assert result["success"]
+    assert not (two_sessions.active / "brainstorms" / "brainstorm_topic_001.txt").exists()
+    assert (two_sessions.retired / "brainstorms" / "brainstorm_topic_001.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_episode_listing_uses_the_current_list_shapes(two_sessions, monkeypatch) -> None:
+    from backend.autonomous.memory.paper_library import PaperLibrary
+
+    routes = two_sessions.routes
+    papers = two_sessions.retired / "papers"
+    (papers / "pruned").mkdir(parents=True)
+    paper = {
+        "paper_id": "paper_001", "title": "Reduction", "abstract": "We reduce.", "status": "complete",
+        "source_brainstorm_ids": ["topic_001"], "created_at": "2026-12-11T12:00:00", "word_count": 3,
+    }
+    (papers / "paper_paper_001_metadata.json").write_text(json.dumps(paper), encoding="utf-8")
+    (papers / "paper_paper_001.txt").write_text("Abstract\nWe reduce.\n", encoding="utf-8")
+    pruned = {**paper, "paper_id": "paper_002", "status": "pruned", "pruned_by": "user"}
+    (papers / "pruned" / "pruned_paper_paper_002_metadata.json").write_text(json.dumps(pruned), encoding="utf-8")
+    (papers / "pruned" / "pruned_paper_paper_002.txt").write_text("PRUNED\nbody\n", encoding="utf-8")
+
+    async def complete(self, paper_id):
+        return True
+
+    monkeypatch.setattr(PaperLibrary, "_is_paper_complete", complete)
+    listing = await director_episode_archive.episode_listing("retired_s")
+
+    current_brainstorm_keys = set((await routes.get_all_brainstorms())["brainstorms"][0])
+    assert set(listing["brainstorms"][0]) == current_brainstorm_keys
+
+    [listed] = listing["papers"]
+    current_paper_keys = {
+        "paper_id", "title", "abstract", "word_count", "proof_count", "paper_word_count", "proof_word_count",
+        "total_word_count", "paper_character_count", "proof_character_count", "total_character_count",
+        "source_brainstorm_ids", "referenced_papers", "status", "created_at", "model_usage", "critique_avg",
+    }
+    assert current_paper_keys <= set(listed)
+    assert (listed["session_id"], listed["history_id"]) == ("retired_s", "retired_s:paper_001")
+    [pruned_entry] = listing["pruned_papers"]
+    assert pruned_entry["paper_id"] == "paper_002" and pruned_entry["is_pruned"]
+    assert pruned_entry["history_id"] == "retired_s:paper_002"
+
+    assert await director_episode_archive.episode_listing("missing") == {
+        "brainstorms": [], "papers": [], "pruned_papers": [], "proofs": [],
+    }

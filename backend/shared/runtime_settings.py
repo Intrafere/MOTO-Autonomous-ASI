@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Dict
 
+from backend.shared.atomic_json import atomic_write_text
 from backend.shared.config import system_config
 from backend.shared.free_model_manager import free_model_manager
 from backend.shared.log_redaction import redact_log_text
@@ -19,6 +21,12 @@ from backend.shared.log_redaction import redact_log_text
 logger = logging.getLogger(__name__)
 
 RUNTIME_SETTINGS_FILENAME = "runtime_settings.json"
+
+# Every save reads the whole file, changes its own section and writes it back.
+# Saves run in worker threads, so without this lock two saves at once could each
+# write a copy missing the other's change (for example turning Save chat logs
+# back off at the next start).
+_SETTINGS_LOCK = threading.RLock()
 
 
 class RuntimeSettingsError(RuntimeError):
@@ -62,7 +70,13 @@ def _settings_path() -> Path:
     return Path(system_config.data_dir) / RUNTIME_SETTINGS_FILENAME
 
 
-def _read_settings() -> Dict[str, Any]:
+def _read_settings(*, for_update: bool = False) -> Dict[str, Any]:
+    """Return the saved settings, or ``{}`` when there are none.
+
+    With ``for_update`` (a save about to write the whole file back), a file that
+    exists but cannot be read right now raises instead of returning ``{}``, so a
+    brief Windows file lock never makes a save overwrite every other section.
+    """
     path = _settings_path()
     try:
         if not path.exists():
@@ -81,6 +95,8 @@ def _read_settings() -> Dict[str, Any]:
             redact_log_text(path, 240),
             redact_log_text(exc, 240),
         )
+        if for_update:
+            raise RuntimeSettingsError("Failed to read runtime settings") from exc
         return {}
 
     return payload if isinstance(payload, dict) else {}
@@ -89,13 +105,7 @@ def _read_settings() -> Dict[str, Any]:
 def _write_settings(payload: Dict[str, Any]) -> None:
     path = _settings_path()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = path.with_name(f".{path.name}.tmp")
-        temp_path.write_text(
-            json.dumps(payload, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-        temp_path.replace(path)
+        atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
     except OSError as exc:
         logger.warning(
             "Failed to persist runtime settings file %s: %s",
@@ -171,30 +181,34 @@ def _connectivity_toggles_from_config() -> Dict[str, Any]:
 
 def save_proof_runtime_settings() -> None:
     """Persist current non-secret Lean/SMT proof runtime settings."""
-    payload = _read_settings()
-    payload["proof_settings"] = _proof_settings_from_config()
-    _write_settings(payload)
+    with _SETTINGS_LOCK:
+        payload = _read_settings(for_update=True)
+        payload["proof_settings"] = _proof_settings_from_config()
+        _write_settings(payload)
 
 
 def save_free_model_runtime_settings() -> None:
     """Persist current non-secret free-model rotation settings."""
-    payload = _read_settings()
-    payload["free_model_settings"] = _free_model_settings_from_manager()
-    _write_settings(payload)
+    with _SETTINGS_LOCK:
+        payload = _read_settings(for_update=True)
+        payload["free_model_settings"] = _free_model_settings_from_manager()
+        _write_settings(payload)
 
 
 def save_chat_log_runtime_settings() -> None:
     """Persist the desktop Save chat logs choice (a flag only, never log content)."""
-    payload = _read_settings()
-    payload["chat_log_settings"] = {"capture_enabled": bool(system_config.chat_log_capture_enabled)}
-    _write_settings(payload)
+    with _SETTINGS_LOCK:
+        payload = _read_settings(for_update=True)
+        payload["chat_log_settings"] = {"capture_enabled": bool(system_config.chat_log_capture_enabled)}
+        _write_settings(payload)
 
 
 def save_connectivity_runtime_settings() -> None:
     """Persist current non-secret connectivity feature toggles."""
-    payload = _read_settings()
-    payload["connectivity_toggles"] = _connectivity_toggles_from_config()
-    _write_settings(payload)
+    with _SETTINGS_LOCK:
+        payload = _read_settings(for_update=True)
+        payload["connectivity_toggles"] = _connectivity_toggles_from_config()
+        _write_settings(payload)
 
 
 _SUBSCRIPTION_REGIONS_KEY = "subscription_endpoint_regions"
@@ -211,18 +225,19 @@ def get_subscription_endpoint_region(provider_id: str) -> str:
 
 def set_subscription_endpoint_region(provider_id: str, region_id: str) -> None:
     """Persist (or with an empty region, remove) a subscription provider's endpoint region."""
-    payload = _read_settings()
-    regions = payload.get(_SUBSCRIPTION_REGIONS_KEY)
-    regions = dict(regions) if isinstance(regions, dict) else {}
-    if region_id:
-        regions[provider_id] = region_id
-    else:
-        regions.pop(provider_id, None)
-    if regions:
-        payload[_SUBSCRIPTION_REGIONS_KEY] = regions
-    else:
-        payload.pop(_SUBSCRIPTION_REGIONS_KEY, None)
-    _write_settings(payload)
+    with _SETTINGS_LOCK:
+        payload = _read_settings(for_update=True)
+        regions = payload.get(_SUBSCRIPTION_REGIONS_KEY)
+        regions = dict(regions) if isinstance(regions, dict) else {}
+        if region_id:
+            regions[provider_id] = region_id
+        else:
+            regions.pop(provider_id, None)
+        if regions:
+            payload[_SUBSCRIPTION_REGIONS_KEY] = regions
+        else:
+            payload.pop(_SUBSCRIPTION_REGIONS_KEY, None)
+        _write_settings(payload)
 
 
 _VLLM_KEY = "vllm"
@@ -236,12 +251,13 @@ def get_vllm_runtime_settings() -> Dict[str, Any]:
 
 def save_vllm_runtime_settings(payload: Dict[str, Any] | None) -> None:
     """Persist (or with ``None``, remove) the vLLM settings, per-model reasoning included; the API key never goes here."""
-    settings = _read_settings()
-    if payload:
-        settings[_VLLM_KEY] = dict(payload)
-    else:
-        settings.pop(_VLLM_KEY, None)
-    _write_settings(settings)
+    with _SETTINGS_LOCK:
+        settings = _read_settings(for_update=True)
+        if payload:
+            settings[_VLLM_KEY] = dict(payload)
+        else:
+            settings.pop(_VLLM_KEY, None)
+        _write_settings(settings)
 
 
 _OPENAI_COMPATIBLE_KEY = "openai_compatible"
@@ -255,12 +271,13 @@ def get_openai_compatible_runtime_settings() -> Dict[str, Any]:
 
 def save_openai_compatible_runtime_settings(payload: Dict[str, Any] | None) -> None:
     """Persist (or with ``None``, remove) the endpoint list; endpoint keys never go here."""
-    settings = _read_settings()
-    if payload:
-        settings[_OPENAI_COMPATIBLE_KEY] = dict(payload)
-    else:
-        settings.pop(_OPENAI_COMPATIBLE_KEY, None)
-    _write_settings(settings)
+    with _SETTINGS_LOCK:
+        settings = _read_settings(for_update=True)
+        if payload:
+            settings[_OPENAI_COMPATIBLE_KEY] = dict(payload)
+        else:
+            settings.pop(_OPENAI_COMPATIBLE_KEY, None)
+        _write_settings(settings)
 
 
 _AUTO_TRANSLATE_KEY = "auto_translate"
@@ -278,12 +295,13 @@ def save_auto_translate_runtime_settings(payload: Dict[str, Any] | None) -> None
     The payload holds languages and translator role configs only; prompts and
     model responses are never stored here.
     """
-    settings = _read_settings()
-    if payload is None:
-        settings.pop(_AUTO_TRANSLATE_KEY, None)
-    else:
-        settings[_AUTO_TRANSLATE_KEY] = dict(payload)
-    _write_settings(settings)
+    with _SETTINGS_LOCK:
+        settings = _read_settings(for_update=True)
+        if payload is None:
+            settings.pop(_AUTO_TRANSLATE_KEY, None)
+        else:
+            settings[_AUTO_TRANSLATE_KEY] = dict(payload)
+        _write_settings(settings)
 
 
 def get_persisted_connectivity_toggles() -> Dict[str, bool]:

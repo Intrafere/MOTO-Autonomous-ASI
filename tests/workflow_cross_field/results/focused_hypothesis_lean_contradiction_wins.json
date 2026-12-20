@@ -1,0 +1,40 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "lean_contradiction_overrides_review",
+    "tier_not_novel"
+  ],
+  "faked_dependencies": [
+    "novelty assessment and Lean probe result supplied by the test"
+  ],
+  "fields": [
+    "hypothesis_novelty",
+    "proof_scope_isolation",
+    "prompt_context"
+  ],
+  "invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "observed_transition": "a Lean-proved contradiction overrides a review that called the theorem unconditional",
+  "real_components": [
+    "backend/autonomous/core/proof_novelty.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_hypothesis_lean_contradiction_wins",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:341bed00c4c239852fd9b69d68f4cd19c7ecc25cd11f2042229ee9ee2de3bb8d",
+  "test_file": "tests/unit/test_proof_hypothesis_status.py",
+  "test_selectors": [
+    "tests/unit/test_proof_hypothesis_status.py::test_lean_contradiction_overrides_a_model_unconditional"
+  ]
+}

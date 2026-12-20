@@ -1,4 +1,5 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useRef } from 'react';
+import useScrollToNewestActivity from '../hooks/useScrollToNewestActivity';
 import { getActivityClass, getActivityIcon } from '../utils/activityStyles';
 import { getActivityIdentity } from '../utils/activityNormalization';
 import './autonomous/AutonomousResearch.css';
@@ -27,15 +28,9 @@ export default function LiveActivityFeed({
   headerAction = null,
 }) {
   const feedRef = useRef(null);
-  const prevLengthRef = useRef(0);
   const visibleItems = maxItems ? items.slice(-maxItems) : items;
 
-  useEffect(() => {
-    if (visibleItems.length > prevLengthRef.current && feedRef.current) {
-      feedRef.current.scrollTop = feedRef.current.scrollHeight;
-    }
-    prevLengthRef.current = visibleItems.length;
-  }, [visibleItems.length]);
+  useScrollToNewestActivity(feedRef, visibleItems);
 
   return (
     <div className="activity-section">

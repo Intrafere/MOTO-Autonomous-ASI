@@ -387,7 +387,7 @@ class OpenRouterRateLimitClassificationTests(IsolatedAsyncioTestCase):
         await self._cooldown_error()
         # The provider's reset passes.
         OpenRouterClient._free_tier_resets_at = int(time.time()) - 1
-        self.manager._oauth_provider_cooldowns["openrouter"]["cooldown_until"] = int(time.time()) - 1
+        self.manager._provider_cooldowns["openrouter"]["cooldown_until"] = int(time.time()) - 1
 
         await self._generate()
         await self._generate()

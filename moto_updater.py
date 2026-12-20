@@ -35,7 +35,7 @@ _DEFAULT_MANIFEST = {
     "version": "0.0.0-dev",
     "build_commit": "dev",
     "update_channel": "main",
-    "api_contract_version": "build6-v136",
+    "api_contract_version": "build6-v141",
 }
 
 _DEFAULT_PRESERVED_ROOTS = {
@@ -833,6 +833,34 @@ def register_active_instance(
         }
     )
     _save_launcher_state({"instances": active_instances})
+
+
+def replace_active_instance_backend(
+    instance_id: str,
+    old_backend_pid: int,
+    new_backend_pid: int,
+) -> bool:
+    """Point one launcher record at a backend restarted by Save & Restart.
+
+    Only the record for ``instance_id`` whose backend is ``old_backend_pid``
+    changes; its frontend fields stay as they are. Returns whether a record
+    was updated.
+    """
+    payload = _load_launcher_state()
+    instances = [dict(item) for item in payload["instances"] if isinstance(item, dict)]
+    updated = False
+    for instance in instances:
+        if (
+            str(instance.get("instance_id", "")).strip() == instance_id
+            and _coerce_int(instance.get("backend_window_pid")) == old_backend_pid
+        ):
+            instance["backend_window_pid"] = new_backend_pid
+            instance["backend_window_started"] = _process_start_marker(new_backend_pid)
+            updated = True
+            break
+    if updated:
+        _save_launcher_state({"instances": instances})
+    return updated
 
 
 def load_last_instance_record() -> dict | None:

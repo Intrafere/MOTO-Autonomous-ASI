@@ -60,6 +60,7 @@ second hand-maintained registry drifting from executable coverage.
 - `proof_framing.allowed_outputs_gate`
 - `proof_loop.automatic_round_policy_preserved`
 - `proof_loop.continuous_explicit_ownership`
+- `proof_novelty.collapsed_hypotheses_stored_not_novel`
 - `proof_novelty.group_atomic_same_run`
 - `proof_pruning.artifacts_and_future_memory_preserved`
 - `proof_pruning.commit_lifecycle_fenced`
@@ -116,6 +117,12 @@ second hand-maintained registry drifting from executable coverage.
 |----|-----|
 | `model_output.contract_failure_not_semantic` | A broken model reply raises a typed error naming the failing item and field; it never becomes a semantic rejection, provider wait, or silent decision. Submitter output still returns to that submitter's feedback; validator/selector output is retried once, then re-asked or requeued with operational activity. |
 | `model_output.normalizations_visible_and_guarded` | Only guarded stray-character, trailing-comma, and repairable free-text key-label repairs apply (never protected keys, value positions, or truncated output), and each one is published as route-identified `model_output_normalized` activity. |
+
+## Proof hypothesis novelty laws
+
+| ID | Law |
+|----|-----|
+| `proof_novelty.collapsed_hypotheses_stored_not_novel` | A Lean-verified theorem whose hypotheses are contradictory or confined to an already-solved case is stored and rated `not_novel` standalone, never discarded; a Lean-proved contradiction always wins over the review, and a malformed or unreasoned hypothesis status never fails or changes the primary novelty decision. |
 
 ## Build 07 proof-pruning and continuous-loop laws
 

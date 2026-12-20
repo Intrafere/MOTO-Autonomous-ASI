@@ -3,73 +3,53 @@ import packageInfo from '../../package.json';
 export const BUNDLED_VERSION = packageInfo.version;
 export const MOTO_GITHUB_URL = 'https://github.com/Intrafere/MOTO-Autonomous-ASI';
 export const releaseNotes = {
-  '1.1.14': {
-    summary: 'Verified proofs now pass a Lean axiom audit, Supercharge becomes a step-by-step brainstorm with a set Acceptance Depth, proof checks gain per-run model choices and run side by side with Autonomous Research, same-model roles run in parallel on every provider except a single LM Studio copy, and LeanOJ, master proofs, and translation get a round of fixes.',
+  '1.1.15': {
+    summary: 'A new Save & Restart button brings MOTO back exactly where it was, MOTO now checks whether the hypotheses of a conditional theorem can actually hold, and older research can be sent back to Lean 4 from the Completed Works Library.',
     sections: [
       {
-        title: 'Stronger proof checking',
+        title: 'Save & Restart',
         tone: 'feature',
-        intro: 'Lean accepting a proof is no longer the last word.',
+        intro: 'Restart MOTO without losing your place.',
         items: [
-          'After Lean accepts a complete proof, MOTO now runs a **kernel axiom audit**: it asks Lean which axioms the proof depends on and rejects it if it uses anything beyond propext, Classical.choice, and Quot.sound.',
-          'This catches added assumptions the source scan cannot see, native_decide, and files that end early with #exit. It covers Autonomous and manual proof checks, compiler rigor, brainstorm proofs, master proofs, and LeanOJ final solutions (a LeanOJ template\'s own axioms stay allowed).',
-          'Each accepted proof is now checked by Lean twice, so storing it takes a little longer. If the audit itself cannot run, the Lean-accepted proof is kept.',
-          'SMT tactic hints now suggest decide instead of nativeDecide.',
+          'A new **Save & Restart** button sits at the top right, beside the version button. It restarts MOTO\'s backend and continues whatever was running from its saved progress: the Aggregator, Single Paper Writer, Autonomous Research (with the 24/7 Director or a direct answer), or the Proof Solver.',
+          'Every running proof check, one round or a continuous loop, starts again on the same source with the same models and limits and keeps counting its rounds. Model calls that were still running are sent again.',
+          'Before anything happens, a confirmation lists exactly what will resume. The page then waits while MOTO comes back and reloads by itself, or lists anything that could not resume.',
+          'A runtime limit keeps the time it had left, and the 24/7 Director continues even when "Resume after MOTO restarts" is off.',
+          'Agents and scripts can do the same with moto restart --yes (moto restart --dry-run only shows what would resume). Save & Restart needs a MOTO opened by its launcher; plain restarts and crashes behave as before.',
         ],
       },
       {
-        title: 'Supercharge, one step at a time',
+        title: 'Conditional theorems are checked',
+        tone: 'feature',
+        intro: 'A proof of "if these assumptions hold, then the result follows" only helps if the assumptions can hold where the problem is still open.',
+        items: [
+          'Proof discovery now has to explain why a conditional theorem\'s assumptions can hold, and the Validator rejects candidates whose assumptions contradict each other, only cover a case that is already solved, or come with no credible reason, before any proof attempts are spent.',
+          'After Lean accepts a proof, MOTO runs a quick **Lean hypothesis check** that tries to prove the assumptions contradictory, and the novelty review says whether they are unconditional, shown to hold, unverified, already solved, or contradictory.',
+          'A proof with contradictory or already-solved assumptions is still saved but rated **not novel**, and no longer counts toward group novelty ratings. Impossibility results are never downgraded. When the review (not Lean) reached that verdict on a brainstorm, proving the assumptions fail becomes an open target for later rounds.',
+          'Proof cards in Mathematical Proofs and the Proof Library show the hypothesis status with its reason, and later prompts mark conditional proofs whose assumptions were not shown to hold. The Proof Solver views do not show it yet.',
+          'Proof discovery, brainstorm Lean proofs, and Single Paper Writer rigor now prefer the unconditional version of a result when it is within reach.',
+        ],
+      },
+      {
+        title: 'Send older research back to Lean 4',
         tone: 'feature',
         items: [
-          'Supercharge now works like a MOTO brainstorm instead of merging four answers written at once. The role answers, the workflow\'s **Validator** accepts or rejects it with feedback, and the role then tries to improve on its accepted answer or asks to keep it (the Validator reviews keep requests too).',
-          'Checking Supercharge shows an **Acceptance Depth** box: how many accepted answers the role needs, 3 by default. A Supercharged role uses at least that many calls plus as many Validator calls, and more when answers are rejected.',
-          'The role sees its five most recent rejected attempts with the Validator\'s feedback, oldest left out first when the prompt is full.',
+          'A new **Stage 1 Brainstorm History** tab in the Completed Works Library lists the brainstorms of every research run, grouped by run, each with the same "Try to prove with Lean 4 theorem prover" button, run status, and Stop control as in the current run.',
+          'In the **Proof Library**, each research run\'s collection now has its own Lean 4 button. It works only from that run\'s verified proofs in the list you are viewing (Novel, Duplicate Novel, Not Novel, or All) and stores new proofs in that run\'s collection.',
         ],
       },
       {
-        title: 'More control over proof checks',
+        title: 'Changes',
         items: [
-          'The proof check menu has a new **Advanced** section. You can pick a different **proof model** or **Validator model** for that run only, starting from your current choice; your saved settings do not change.',
-          '**Stop after this many empty rounds in a row** sets when a loop run ends on its own (10 by default; 0 runs until you press Stop). The moto CLI gets the same limit with --empty-rounds N.',
-          'Proof checks on the same brainstorm or paper now **run side by side**. Autonomous Research no longer pauses while your own check runs on the source it has reached. If two checks pick the same master proof, they take turns on its saved scaffold and Live Activity shows the wait.',
-          '**Concurrent Proof Attempts** can now be changed while a run is active, under Allowed Outputs or in Advanced Settings. The new number applies from the next proof round.',
+          'Proofs that take a shortcut are now caught during the attempt, and the model gets to fix them. native_decide, decide +native, and #exit are spotted before Lean runs, and the axiom check happens right after each accepted attempt. Before, a proof rejected by the axiom check ended its theorem with no further attempts.',
+          'The recommended Autonomous and Proof Solver profiles now use OpenRouter\'s always-latest model names where one exists (Gemini Pro, DeepSeek Pro, GPT Sol, Grok), and point at **MiniMax M4** and **GPT-6.2 Sol Pro** otherwise. A one-time update moves saved settings off the replaced models; models you pick afterwards are never changed.',
+          'When a model uses up its whole output limit while still thinking, MOTO now resends the request on every provider with a note asking it to reach its answer sooner, shown in Live Activity. Press Stop to end the resends.',
         ],
       },
       {
-        title: 'More work at once',
+        title: 'Fixes',
         items: [
-          'When every Aggregator role uses the **same model on vLLM, OpenRouter, or another cloud provider**, the submitters now run in parallel. Only a single local LM Studio model with one loaded copy still runs one call at a time.',
-          'OpenRouter calls for one model are no longer limited to 3 at once; rate limits are handled by the usual retry and cooldown waits.',
-          'vLLM calls are spread over every listed server that serves the model, going to the least busy one; a server that fails is skipped for 30 seconds.',
-          'LM Studio with several loaded copies of a model sends extra calls to the least busy copy instead of queuing them all on the first.',
-          'Auto Top-p Translate with batch translation on starts every waiting translation at once when both its translator and validator use vLLM.',
-        ],
-      },
-      {
-        title: 'LeanOJ',
-        items: [
-          'A validator\'s rejection of a Lean-verified brainstorm submission is now kept: the proof is still saved but no longer enters accepted memory or counts toward phase limits.',
-          'The final proof solver\'s recent-feedback window now shows only its own latest final attempts.',
-          'Topic generation no longer hangs when the validator returns an unusable reply while the topic queue is full; such replies are retried instead of recorded as rejections.',
-        ],
-      },
-      {
-        title: 'Other fixes',
-        items: [
-          'Master proof steps answered with the **whole Lean file** (as Leanstral does) are no longer rejected before Lean runs; MOTO leaves out the unchanged scaffold copies and checks only the new proof.',
-          'Two proof checks writing at the same time can no longer lose a proof.',
-          'Auto Top-p Translate no longer rejects correct translations that open with an ordinal number, such as German "3. Oktober".',
-          'Autonomous Research now counts every accepted brainstorm submission, including ones later removed by cleanup, toward the 30-acceptance limit and the every-10 completion review, also after a resume.',
-          'An Autonomous topic, completion-review, or Tier 3 validation prompt that is too large now stops with the context-overflow message instead of counting as a rejection.',
-          'Aggregator cleanup review no longer shows proofs pruned from the run\'s context.',
-          'The connectivity panel answers immediately, refreshing proof index, LM Studio, and vLLM status in the background.',
-          'Boost Next keeps a reasoning-effort step-down on the Boost route and uses one boost count per answer.',
-        ],
-      },
-      {
-        title: 'Highlighted models',
-        items: [
-          '**Goedel-Prover-V3 27B** joins the Highlighted Models leaderboard in third place: an open-source model that is strong at proofs for its small size. Kimi K3 leaves the leaderboard; Kimi stays in the main model list.',
+          '**Save chat logs** now stays on until you turn it off.',
         ],
       },
     ],

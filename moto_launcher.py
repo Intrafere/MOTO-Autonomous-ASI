@@ -5,8 +5,8 @@ This is an internal script. Use "Click To Launch MOTO.bat" on Windows or "linux-
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import hashlib
 import importlib
 import json
@@ -27,7 +27,7 @@ import sys
 import sysconfig
 import tarfile
 import time
-from typing import Sequence
+from typing import Callable, Sequence
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 import webbrowser
@@ -51,6 +51,7 @@ from moto_updater import (
     consume_internal_launcher_args,
     load_last_instance_record,
     register_active_instance,
+    replace_active_instance_backend,
     save_last_instance_record,
     show_yes_no_dialog,
     windows_kernel32,
@@ -3070,7 +3071,220 @@ def print_success_footer(
     print()
 
 
+RESTART_HELPER_FLAG = "--moto-restart-backend"
+RESTART_REQUEST_SCHEMA = "moto-save-restart-request-v1"
+RESTART_PENDING_FILE_NAME = "pending.json"
+RESTART_RESULT_FILE_NAME = "last_restart.json"
+RESTART_RELEASE_WAIT_SECONDS = 60.0
+
+
+class RestartRequestError(ValueError):
+    """The Save & Restart request file is missing, unreadable, or malformed."""
+
+
+@dataclass(frozen=True)
+class RestartRequest:
+    restart_id: str
+    backend_pid: int
+    python_executable: str
+    instance_id: str
+    backend_host: str
+    backend_port: int
+    data_root: str
+    log_root: str
+    write_runtime_lock: bool
+    deadline_seconds: float
+
+
+def terminate_single_process(pid: int) -> None:
+    """Force-stop one process only, never its children.
+
+    The Save & Restart helper is a child of the backend it replaces, so ending
+    that backend's whole process tree would end the helper too.
+    """
+    if pid <= 0 or not is_pid_running(pid):
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            os.kill(pid, 9)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+@dataclass
+class RestartHelperHooks:
+    """What the Save & Restart helper does to the outside world; tests replace these."""
+
+    pid_running: Callable[[int], bool] = is_pid_running
+    terminate_old_backend: Callable[[int], None] = terminate_single_process
+    terminate: Callable[[int], None] = terminate_process_tree
+    lease_held: Callable[[str], bool] = backend_lease_is_held
+    port_busy: Callable[[int], bool] = port_in_use
+    launch: Callable[..., LaunchedService] = launch_service
+    wait_healthy: Callable[[str, LaunchedService], object] = wait_for_backend_health
+    write_lock: Callable[[str, int, str, int], None] = write_runtime_lock
+    replace_record: Callable[[str, int, int], bool] = replace_active_instance_backend
+    environ: Callable[[], dict[str, str]] = field(default=lambda: os.environ.copy())
+    sleep: Callable[[float], None] = time.sleep
+    monotonic: Callable[[], float] = time.monotonic
+
+
+def _restart_log(message: str) -> None:
+    print(f"[{datetime.now().isoformat(timespec='seconds')}] {message}", flush=True)
+
+
+def load_restart_request(request_path: Path) -> RestartRequest:
+    """Read and validate the request the backend wrote for this helper."""
+    try:
+        payload = json.loads(request_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RestartRequestError(f"Could not read the restart request: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("schema") != RESTART_REQUEST_SCHEMA:
+        raise RestartRequestError("The restart request has an unknown format.")
+
+    def text(name: str) -> str:
+        value = payload.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise RestartRequestError(f"The restart request has no valid '{name}'.")
+        return value.strip()
+
+    def positive_int(name: str, upper: int | None = None) -> int:
+        value = payload.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise RestartRequestError(f"The restart request has no valid '{name}'.")
+        if upper is not None and value > upper:
+            raise RestartRequestError(f"The restart request has no valid '{name}'.")
+        return value
+
+    write_lock = payload.get("write_runtime_lock")
+    if not isinstance(write_lock, bool):
+        raise RestartRequestError("The restart request has no valid 'write_runtime_lock'.")
+    deadline = payload.get("deadline_seconds")
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline <= 0:
+        raise RestartRequestError("The restart request has no valid 'deadline_seconds'.")
+    python_executable = text("python_executable")
+    if not Path(python_executable).is_file():
+        raise RestartRequestError(f"The backend's Python was not found: {python_executable}")
+    return RestartRequest(
+        restart_id=text("restart_id"),
+        backend_pid=positive_int("backend_pid"),
+        python_executable=python_executable,
+        instance_id=text("instance_id"),
+        backend_host=text("backend_host"),
+        backend_port=positive_int("backend_port", 65535),
+        data_root=text("data_root"),
+        log_root=text("log_root"),
+        write_runtime_lock=write_lock,
+        deadline_seconds=float(deadline),
+    )
+
+
+def _wait_until(condition: Callable[[], bool], seconds: float, hooks: RestartHelperHooks) -> bool:
+    deadline = hooks.monotonic() + seconds
+    while not condition():
+        if hooks.monotonic() >= deadline:
+            return False
+        hooks.sleep(0.5)
+    return True
+
+
+def _write_restart_result(restart_dir: Path, result: dict) -> None:
+    restart_dir.mkdir(parents=True, exist_ok=True)
+    target = restart_dir / RESTART_RESULT_FILE_NAME
+    temporary = restart_dir / f".{RESTART_RESULT_FILE_NAME}.{os.getpid()}.tmp"
+    temporary.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    os.replace(temporary, target)
+
+
+def _restart_backend(request: RestartRequest, hooks: RestartHelperHooks) -> int:
+    old_pid = request.backend_pid
+    _restart_log(f"Waiting for the old backend (PID {old_pid}) to save and close...")
+    if not _wait_until(lambda: not hooks.pid_running(old_pid), request.deadline_seconds, hooks):
+        _restart_log(f"The old backend did not close in time; ending PID {old_pid}.")
+        hooks.terminate_old_backend(old_pid)
+        if not _wait_until(lambda: not hooks.pid_running(old_pid), RESTART_RELEASE_WAIT_SECONDS, hooks):
+            raise RuntimeError(f"The old backend (PID {old_pid}) could not be closed.")
+    if not _wait_until(lambda: not hooks.lease_held(request.data_root), RESTART_RELEASE_WAIT_SECONDS, hooks):
+        raise RuntimeError("The data folder is still in use by another MOTO backend.")
+    if not _wait_until(lambda: not hooks.port_busy(request.backend_port), RESTART_RELEASE_WAIT_SECONDS, hooks):
+        raise RuntimeError(f"Port {request.backend_port} is still in use.")
+
+    _restart_log("Starting the backend again...")
+    service = hooks.launch(
+        title=f"MOTO Backend [{request.instance_id}]",
+        service_slug="backend",
+        args=[
+            request.python_executable,
+            "-m",
+            "uvicorn",
+            "backend.api.main:app",
+            "--host",
+            request.backend_host,
+            "--port",
+            str(request.backend_port),
+            "--no-access-log",
+        ],
+        cwd=str(SCRIPT_DIR),
+        env=hooks.environ(),
+        log_root=request.log_root,
+    )
+    try:
+        hooks.wait_healthy(f"http://localhost:{request.backend_port}", service)
+    except BaseException:
+        hooks.terminate(service.pid)
+        raise
+    _restart_log(f"Backend is healthy (PID {service.pid}).")
+    if request.write_runtime_lock:
+        hooks.write_lock(request.data_root, service.pid, request.instance_id, request.backend_port)
+    if not hooks.replace_record(request.instance_id, old_pid, service.pid):
+        _restart_log("Warning: no launcher record matched the old backend; it was not updated.")
+    return service.pid
+
+
+def run_restart_helper(request_path: Path, hooks: RestartHelperHooks | None = None) -> int:
+    """Restart only the backend for Save & Restart; 0 on success, 1 on failure."""
+    hooks = hooks or RestartHelperHooks()
+    restart_dir = request_path.parent
+    restart_id: str | None = None
+    new_pid: int | None = None
+    error: str | None = None
+    try:
+        request = load_restart_request(request_path)
+        restart_id = request.restart_id
+        _restart_log(f"Save & Restart {restart_id} for instance '{request.instance_id}'.")
+        new_pid = _restart_backend(request, hooks)
+    except Exception as exc:  # reported in the result file and the helper log
+        error = str(exc) or type(exc).__name__
+        _restart_log(f"Save & Restart failed: {error}")
+    finally:
+        try:
+            _write_restart_result(restart_dir, {
+                "ok": error is None,
+                "restart_id": restart_id,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                "error": error,
+                "new_backend_pid": new_pid,
+            })
+        except OSError as exc:
+            _restart_log(f"Could not write the restart result: {exc}")
+        with contextlib.suppress(OSError):
+            (restart_dir / RESTART_PENDING_FILE_NAME).unlink(missing_ok=True)
+    return 0 if error is None else 1
+
+
 def main() -> int:
+    if sys.argv[1:2] == [RESTART_HELPER_FLAG]:
+        if len(sys.argv) != 3:
+            print(f"Usage: moto_launcher.py {RESTART_HELPER_FLAG} <request.json>", flush=True)
+            return 1
+        return run_restart_helper(Path(sys.argv[2]))
     launcher_args, cleanup_targets = consume_internal_launcher_args(sys.argv[1:])
     _enable_ansi_on_windows()
 

@@ -30,6 +30,7 @@ PROOF_TRANSLATION_FIELDS = (
     "formal_sketch",
     "novelty_reasoning",
     "novelty_group_claim",
+    "hypothesis_status_reason",
 )
 
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\r?\n(?:[ \t]*\r?\n)*")

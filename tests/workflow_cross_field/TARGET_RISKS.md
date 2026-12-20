@@ -30,30 +30,31 @@ Schema version: 2.
 | 22 | `risk.bulk_mutation_partial_publish` — Bulk mutation partially publishes | critical | 0 | model: passed | none |
 | 23 | `risk.candidate_list_ownership_mismatch` — Candidate-list review crosses its ownership boundary | critical | 0 | focused_production: passed | none |
 | 24 | `risk.clear_destroys_history` — Clear destroys history or leaves active state | high | 0 | model: passed; real_coordinator: passed | none |
-| 25 | `risk.direct_source_duplicated_by_rag` — Direct source is duplicated or displaced by RAG | high | 0 | model: passed; real_coordinator: passed | none |
-| 26 | `risk.feedback_projection_corruption` — Feedback projection truncates or drops newest | high | 0 | model: passed | none |
-| 27 | `risk.group_novelty_partial_context` — Group novelty becomes partial or cross-run | critical | 0 | model: passed | none |
-| 28 | `risk.invariant.events.frontend_events_include_scope_phase` — Product law is violated: events.frontend_events_include_scope_phase | medium | 0 | model: passed | none |
-| 29 | `risk.invariant.events.proof_verified_after_registration` — Product law is violated: events.proof_verified_after_registration | medium | 0 | model: passed; focused_production: passed | none |
-| 30 | `risk.invariant.outputs.papers_only_skips_proof_work` — Product law is violated: outputs.papers_only_skips_proof_work | medium | 0 | model: passed; real_coordinator: passed | none |
-| 31 | `risk.invariant.prompt.user_prompt_direct_injected` — Product law is violated: prompt.user_prompt_direct_injected | medium | 0 | model: passed; focused_production: passed | none |
-| 32 | `risk.invariant.proof_loop.automatic_round_policy_preserved` — Product law is violated: proof_loop.automatic_round_policy_preserved | medium | 0 | model: passed; real_coordinator: passed | none |
-| 33 | `risk.invariant.proof_pruning.commit_lifecycle_fenced` — Product law is violated: proof_pruning.commit_lifecycle_fenced | medium | 0 | model: passed; real_coordinator: passed | none |
-| 34 | `risk.invariant.proof_pruning.context_overflow_truthful` — Product law is violated: proof_pruning.context_overflow_truthful | medium | 0 | model: passed; real_coordinator: passed | none |
-| 35 | `risk.invariant.proof_pruning.occurrence_scope_isolated` — Product law is violated: proof_pruning.occurrence_scope_isolated | medium | 0 | model: passed; real_coordinator: passed | none |
-| 36 | `risk.invariant.proof_pruning.owning_run_context_excludes_pruned` — Product law is violated: proof_pruning.owning_run_context_excludes_pruned | medium | 0 | model: passed; real_coordinator: passed | none |
-| 37 | `risk.invariant.proof_pruning.semantic_distinct_review_preserves_unique_routes` — Product law is violated: proof_pruning.semantic_distinct_review_preserves_unique_routes | medium | 0 | model: passed; real_coordinator: passed | none |
-| 38 | `risk.invariant.proof_pruning.validator_gates_automatic_mutation` — Product law is violated: proof_pruning.validator_gates_automatic_mutation | medium | 0 | model: passed; real_coordinator: passed | none |
-| 39 | `risk.invariant.runtime.single_active_workflow` — Product law is violated: runtime.single_active_workflow | medium | 0 | model: passed; real_route: passed; browser_smoke: passed | none |
-| 40 | `risk.leanoj_parent_control_stale_commit` — LeanOJ child overrides parent control | critical | 0 | model: passed | none |
-| 41 | `risk.model_output_contract_mislabeled` — Malformed model output is mislabeled as a decision or silently rewritten | critical | 0 | model: passed; focused_production: passed | none |
-| 42 | `risk.proof_competition_wrong_order` — Proof competition violates ordered fallback | high | 0 | model: passed | none |
-| 43 | `risk.proof_framing_output_mismatch` — Proof framing ignores output gate | high | 0 | model: passed | none |
-| 44 | `risk.proof_run_identity_drift` — Proof run identity drifts across lifecycle | critical | 0 | model: passed | none |
-| 45 | `risk.proof_scope_leak` — Proof records leak across scopes | critical | 0 | model: passed; real_coordinator: passed | none |
-| 46 | `risk.provider_error_activity_source_unattributed` — Provider-error activity source publishes without route identity | critical | 0 | model: passed; real_coordinator: passed | none |
-| 47 | `risk.provider_pause_loses_checkpoint` — Provider pause loses resumable work | critical | 0 | model: passed; real_coordinator: passed | none |
-| 48 | `risk.provider_role_or_cooldown_alias` — Provider role or cooldown scope aliases | critical | 0 | model: passed | none |
-| 49 | `risk.runtime_root_double_owner` — Runtime root gains competing owner | critical | 0 | model: passed | none |
-| 50 | `risk.sleep_owner_leak` — Sleep inhibition owner leaks | medium | 0 | model: passed | none |
-| 51 | `risk.solution_path_stale_commit` — Solution path accepts stale or unreviewed revision | critical | 0 | model: passed | none |
+| 25 | `risk.conditional_proof_novelty_inflated` — Conditional proof with dead hypotheses is rated novel or lost | high | 0 | model: passed; focused_production: passed | none |
+| 26 | `risk.direct_source_duplicated_by_rag` — Direct source is duplicated or displaced by RAG | high | 0 | model: passed; real_coordinator: passed | none |
+| 27 | `risk.feedback_projection_corruption` — Feedback projection truncates or drops newest | high | 0 | model: passed | none |
+| 28 | `risk.group_novelty_partial_context` — Group novelty becomes partial or cross-run | critical | 0 | model: passed | none |
+| 29 | `risk.invariant.events.frontend_events_include_scope_phase` — Product law is violated: events.frontend_events_include_scope_phase | medium | 0 | model: passed | none |
+| 30 | `risk.invariant.events.proof_verified_after_registration` — Product law is violated: events.proof_verified_after_registration | medium | 0 | model: passed; focused_production: passed | none |
+| 31 | `risk.invariant.outputs.papers_only_skips_proof_work` — Product law is violated: outputs.papers_only_skips_proof_work | medium | 0 | model: passed; real_coordinator: passed | none |
+| 32 | `risk.invariant.prompt.user_prompt_direct_injected` — Product law is violated: prompt.user_prompt_direct_injected | medium | 0 | model: passed; focused_production: passed | none |
+| 33 | `risk.invariant.proof_loop.automatic_round_policy_preserved` — Product law is violated: proof_loop.automatic_round_policy_preserved | medium | 0 | model: passed; real_coordinator: passed | none |
+| 34 | `risk.invariant.proof_pruning.commit_lifecycle_fenced` — Product law is violated: proof_pruning.commit_lifecycle_fenced | medium | 0 | model: passed; real_coordinator: passed | none |
+| 35 | `risk.invariant.proof_pruning.context_overflow_truthful` — Product law is violated: proof_pruning.context_overflow_truthful | medium | 0 | model: passed; real_coordinator: passed | none |
+| 36 | `risk.invariant.proof_pruning.occurrence_scope_isolated` — Product law is violated: proof_pruning.occurrence_scope_isolated | medium | 0 | model: passed; real_coordinator: passed | none |
+| 37 | `risk.invariant.proof_pruning.owning_run_context_excludes_pruned` — Product law is violated: proof_pruning.owning_run_context_excludes_pruned | medium | 0 | model: passed; real_coordinator: passed | none |
+| 38 | `risk.invariant.proof_pruning.semantic_distinct_review_preserves_unique_routes` — Product law is violated: proof_pruning.semantic_distinct_review_preserves_unique_routes | medium | 0 | model: passed; real_coordinator: passed | none |
+| 39 | `risk.invariant.proof_pruning.validator_gates_automatic_mutation` — Product law is violated: proof_pruning.validator_gates_automatic_mutation | medium | 0 | model: passed; real_coordinator: passed | none |
+| 40 | `risk.invariant.runtime.single_active_workflow` — Product law is violated: runtime.single_active_workflow | medium | 0 | model: passed; real_route: passed; browser_smoke: passed | none |
+| 41 | `risk.leanoj_parent_control_stale_commit` — LeanOJ child overrides parent control | critical | 0 | model: passed | none |
+| 42 | `risk.model_output_contract_mislabeled` — Malformed model output is mislabeled as a decision or silently rewritten | critical | 0 | model: passed; focused_production: passed | none |
+| 43 | `risk.proof_competition_wrong_order` — Proof competition violates ordered fallback | high | 0 | model: passed | none |
+| 44 | `risk.proof_framing_output_mismatch` — Proof framing ignores output gate | high | 0 | model: passed | none |
+| 45 | `risk.proof_run_identity_drift` — Proof run identity drifts across lifecycle | critical | 0 | model: passed | none |
+| 46 | `risk.proof_scope_leak` — Proof records leak across scopes | critical | 0 | model: passed; real_coordinator: passed | none |
+| 47 | `risk.provider_error_activity_source_unattributed` — Provider-error activity source publishes without route identity | critical | 0 | model: passed; real_coordinator: passed | none |
+| 48 | `risk.provider_pause_loses_checkpoint` — Provider pause loses resumable work | critical | 0 | model: passed; real_coordinator: passed | none |
+| 49 | `risk.provider_role_or_cooldown_alias` — Provider role or cooldown scope aliases | critical | 0 | model: passed | none |
+| 50 | `risk.runtime_root_double_owner` — Runtime root gains competing owner | critical | 0 | model: passed | none |
+| 51 | `risk.sleep_owner_leak` — Sleep inhibition owner leaks | medium | 0 | model: passed | none |
+| 52 | `risk.solution_path_stale_commit` — Solution path accepts stale or unreviewed revision | critical | 0 | model: passed | none |

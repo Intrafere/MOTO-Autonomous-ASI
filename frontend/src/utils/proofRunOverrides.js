@@ -1,21 +1,34 @@
 import { roleFromSettings, roleToSettings } from '../components/translation/translatorRoleConfig';
 import { normalizeSuperchargeAcceptanceDepth } from './superchargeDepth';
+import { parseConcurrentProofAttempts } from './proofRuntimeSettings';
 
 // Per-run options of a user-started proof check (the proof-check menu's Advanced
-// section): a different proof-solving or Validator model for this run only, and how many
-// rounds in a row may find nothing before a continuous run ends.
+// section): a different proof-solving or Validator model for this run only, how many
+// rounds in a row may find nothing before a continuous run ends, and how many proof
+// attempts run at once (Concurrent Proof Attempts) for this run.
 
 export const DEFAULT_EMPTY_ROUND_LIMIT = 10;
+
+// Text typed in the concurrent-attempts box -> null while blank (keep the saved
+// setting), a whole number from 0 (no limit) to the setting's maximum, or NaN while invalid.
+export function parseRunConcurrencyInput(text) {
+  const trimmed = String(text ?? '').trim();
+  if (trimmed === '') return null;
+  const parsed = parseConcurrentProofAttempts(trimmed);
+  return parsed === null ? Number.NaN : parsed;
+}
 
 export const PROOF_RUN_MODEL_TITLE = 'Proof Model for This Run';
 
 export const PROOF_RUN_VALIDATOR_TITLE = 'Validator Model for This Run';
 
 // snake_case proof role (as the proof runtime snapshot holds it) -> RoleModelEditor config.
+// Supercharge always starts off for a per-run model, even when the saved role uses it;
+// the saved Acceptance Depth is kept for when the user turns it on.
 export function proofRoleToEditorConfig(role, options = {}) {
   return {
     ...roleFromSettings(role, options),
-    superchargeEnabled: Boolean(role?.supercharge_enabled),
+    superchargeEnabled: false,
     superchargeAcceptanceDepth: normalizeSuperchargeAcceptanceDepth(role?.supercharge_acceptance_depth),
   };
 }

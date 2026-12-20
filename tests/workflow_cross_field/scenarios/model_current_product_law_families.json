@@ -18,7 +18,8 @@
     "proof_novelty.group_atomic_same_run",
     "leanoj.parent_control_generation_fences_children",
     "model_output.contract_failure_not_semantic",
-    "model_output.normalizations_visible_and_guarded"
+    "model_output.normalizations_visible_and_guarded",
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
   ],
   "blocked_dependencies": [],
   "coverage_classification": "deterministic_model_evidence",
@@ -40,6 +41,7 @@
     "group_novelty",
     "leanoj_parent_control",
     "model_output_contract",
+    "hypothesis_novelty",
     "runtime_exclusivity",
     "workflow_filesystem_state"
   ],
@@ -57,7 +59,8 @@
     "proof_novelty.group_atomic_same_run",
     "leanoj.parent_control_generation_fences_children",
     "model_output.contract_failure_not_semantic",
-    "model_output.normalizations_visible_and_guarded"
+    "model_output.normalizations_visible_and_guarded",
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
   ],
   "must_exercise": [
     "current_product_laws"
@@ -67,7 +70,7 @@
   "runner": "pytest",
   "scenario_id": "model_current_product_law_families",
   "schema_version": 2,
-  "source_identity": "workflow-source-v1:d8ca4ad20cc8aab87d27633b325bd93310fd486315f295c4c66f3382daad61bf",
+  "source_identity": "workflow-source-v1:cb49d0547bca4577c745c7e72b63b5498fd6d9f24bfd1ef5612a9e837d8539a7",
   "test_selectors": [
     "tests/workflow_scenarios/test_cross_field_analysis.py::test_model_cross_field_scenarios_preserve_invariants_and_exercise_fields"
   ]

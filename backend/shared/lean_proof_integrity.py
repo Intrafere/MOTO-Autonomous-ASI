@@ -84,12 +84,33 @@ def find_introduced_declaration_devices(lean_code: str, allowed_baseline: str = 
     return introduced
 
 
+# Source-level shortcuts the kernel axiom audit would reject anyway (or, for
+# `#exit`, could not audit). Spotting them in the text rejects the attempt
+# before Lean runs.
+_PROOF_SHORTCUT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("native_decide", re.compile(r"(?<![A-Za-z0-9_'.])native_decide(?![A-Za-z0-9_'])")),
+    ("decide +native", re.compile(r"(?<![A-Za-z0-9_'.])decide\s*\(?\s*\+\s*native(?![A-Za-z0-9_'])")),
+    ("#exit", re.compile(r"(?m)^\s*#exit\b")),
+)
+
+
+def find_proof_shortcuts(code: str) -> set[str]:
+    """Return the compiler-trust and early-exit shortcuts used in Lean source."""
+    stripped = strip_lean_comments_and_strings(code)
+    return {name for name, pattern in _PROOF_SHORTCUT_PATTERNS if pattern.search(stripped)}
+
+
 def validate_lean_proof_integrity(
     *,
     lean_code: str,
     allowed_baseline: str = "",
 ) -> LeanProofIntegrityResult:
-    """Reject fake declaration devices that Lean accepts but MOTO does not."""
+    """Source scan for proof devices Lean accepts but MOTO does not.
+
+    Runs before Lean: new axiom/constant/opaque declarations, `native_decide`
+    (and `decide +native`), and `#exit`. Devices already present in the allowed
+    baseline (a LeanOJ template) are not counted.
+    """
     introduced = find_introduced_declaration_devices(
         lean_code=lean_code,
         allowed_baseline=allowed_baseline,
@@ -105,6 +126,25 @@ def validate_lean_proof_integrity(
                 f"{', '.join(introduced[:8])}. Do not prove results by adding fake assumptions; "
                 "use constructive Lean/Mathlib proof terms or tactics."
             ),
+        )
+    shortcuts = sorted(find_proof_shortcuts(lean_code) - find_proof_shortcuts(allowed_baseline))
+    if shortcuts:
+        if shortcuts == ["#exit"]:
+            detail = (
+                "it contains `#exit`, which stops Lean before the end of the file, so the rest "
+                "of the file is never checked. Remove `#exit` and submit the complete file."
+            )
+        else:
+            detail = (
+                f"it uses {', '.join(f'`{name}`' for name in shortcuts)}, which trusts compiled "
+                "evaluation the Lean kernel does not check. Prove the same step with `decide`, "
+                "`norm_num`, `simp`, `omega`, or other kernel-checked tactics."
+            )
+        return LeanProofIntegrityResult(
+            valid=False,
+            category="forbidden_proof_shortcut",
+            introduced_devices=shortcuts,
+            reason=f"LEAN PROOF INTEGRITY REJECTED before Lean ran: {detail}",
         )
     return LeanProofIntegrityResult(valid=True)
 

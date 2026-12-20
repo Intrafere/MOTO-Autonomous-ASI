@@ -323,6 +323,14 @@ class SystemConfig(BaseSettings):
         default=600,
         validation_alias=AliasChoices("MOTO_LEAN4_LSP_IDLE_TIMEOUT", "LEAN4_LSP_IDLE_TIMEOUT"),
     )
+    # Most subprocess Lean checks that may run at once. Each further check past
+    # the first starts only while enough memory is free for another Mathlib load.
+    lean4_max_parallel_checks: int = Field(
+        default=3,
+        validation_alias=AliasChoices(
+            "MOTO_LEAN4_MAX_PARALLEL_CHECKS", "LEAN4_MAX_PARALLEL_CHECKS"
+        ),
+    )
     leanoj_auto_resume_enabled: bool = Field(
         default=False,
         validation_alias=AliasChoices("MOTO_LEANOJ_AUTO_RESUME_ENABLED", "LEANOJ_AUTO_RESUME_ENABLED"),

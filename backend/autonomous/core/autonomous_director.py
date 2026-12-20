@@ -70,6 +70,8 @@ HISTORY_IN_PROMPT = 12
 FEEDBACK_LIMIT = 5
 EPISODE_START_DELAY_SECONDS = 5.0
 BOOT_DELAY_SECONDS = 20.0
+# A Save & Restart continues the run right after the backend is back.
+SAVE_RESTART_DELAY_SECONDS = 3.0
 FIRST_RETRY_SECONDS = 30.0
 MAX_RETRY_SECONDS = 1800.0
 HEALTHY_EPISODE_SECONDS = 1800.0
@@ -357,18 +359,48 @@ class AutonomousDirector:
         self._cancel_generation += 1
         self._cancel_pending()
 
-    def resume_at_boot(self) -> Optional[asyncio.Task]:
+    def resume_at_boot(self, *, force: bool = False) -> Optional[asyncio.Task]:
         """After a backend restart, continue directing only when the user opted in.
 
         Otherwise the run stays stopped like a user Stop: its research checkpoint is
-        kept and the next Start resumes it.
+        kept and the next Start resumes it. ``force`` is a Save & Restart the user
+        asked for: the run continues as it was whatever its restart option says.
         """
         if not self.available or not self.owns_run:
             return None
+        if force:
+            return self._resume_after_save_restart()
         if not self._ensure_loaded().get("resume_on_restart"):
             self._stop(BACKEND_RESTART_STOP_REASON)
             return None
         return self._schedule_start(BOOT_DELAY_SECONDS, reason="backend_restart")
+
+    def save_restart_holds_for_repair(self) -> bool:
+        """True while the run waits, with no start scheduled, for the user to fix settings."""
+        state = self._ensure_loaded()
+        return state.get("status") == STATUS_REPAIR_WAIT and not state.get("waiting_until")
+
+    def _resume_after_save_restart(self) -> Optional[asyncio.Task]:
+        """Continue the run as it was: a hold for the user's repair stays a hold,
+        and a scheduled wait keeps the time it had left."""
+        if self.save_restart_holds_for_repair():
+            return None
+        state = self._ensure_loaded()
+        status = state.get("status")
+        delay = SAVE_RESTART_DELAY_SECONDS
+        if status in {STATUS_WAITING, STATUS_REPAIR_WAIT}:
+            try:
+                until = datetime.fromisoformat(str(state.get("waiting_until")))
+                delay = max(delay, until.timestamp() - time.time())
+            except (TypeError, ValueError):
+                pass
+        generation = self._cancel_generation
+        reason = "save_restart"
+        if status in {STATUS_WAITING, STATUS_REPAIR_WAIT}:
+            reason = str(state.get("waiting_reason") or reason)
+        return self._task_replace(
+            self._start_next(delay, generation, reason, repair=status == STATUS_REPAIR_WAIT)
+        )
 
     async def shutdown(self) -> None:
         # Read the task first: cancelling clears the handle, and the cancelled

@@ -3,13 +3,15 @@ import { createPortal } from 'react-dom';
 import HelpTooltip from '../HelpTooltip';
 import UsageLevelBadge from '../UsageLevelBadge';
 import ProofCheckAdvancedOptions from './ProofCheckAdvancedOptions';
-import { api } from '../../services/api';
+import { api, autonomousAPI } from '../../services/api';
 import { buildProofRuntimeConfigForSource } from '../../hooks/useProofCheckRuntime';
 import { normalizeFeaturesPayload } from '../../utils/featureCapabilities';
+import { MAX_CONCURRENT_PROOF_ATTEMPTS } from '../../utils/proofRuntimeSettings';
 import {
   DEFAULT_EMPTY_ROUND_LIMIT,
   editorConfigToProofRole,
   parseEmptyRoundLimitInput,
+  parseRunConcurrencyInput,
   proofRoleToEditorConfig,
   proofRunModelProblem,
 } from '../../utils/proofRunOverrides';
@@ -26,7 +28,7 @@ const MODE_OPTIONS = [
     value: 'loop_with_pruning',
     title: 'Run Rounds on Loop With Pruning',
     description: 'Run proof-search rounds continuously until you press Stop, a hard repair condition ends the run, or 10 consecutive rounds find no candidates (change this under Advanced). Each empty round is reported in Live Activity.',
-    help: 'Runs proof rounds continuously in the current backend process. The no-discovery streak resets whenever a round finds at least one candidate, so the total number of rounds remains unlimited while discovery makes progress. The run completes normally after 10 consecutive empty rounds; Advanced changes that number, and 0 keeps the loop going until you press Stop. A backend restart or hard provider, model, source, or runtime repair condition also ends it. After every three accepted novel proofs, or material proof-memory context pressure, Rigor & Proofs may propose at most one redundant occurrence and Validator must approve. Nothing is deleted; no-prune is normal.',
+    help: 'Runs proof rounds continuously in the current backend process. The no-discovery streak resets whenever a round finds at least one candidate, so the total number of rounds remains unlimited while discovery makes progress. The run completes normally after 10 consecutive empty rounds; Advanced changes that number, and 0 keeps the loop going until you press Stop. Closing MOTO or a hard provider, model, source, or runtime repair condition also ends it; Save & Restart continues it with the same round count. After every three accepted novel proofs, or material proof-memory context pressure, Rigor & Proofs may propose at most one redundant occurrence and Validator must approve. Nothing is deleted; no-prune is normal.',
   },
 ];
 
@@ -39,7 +41,8 @@ function getSourceTitlePreview(sourceTitle) {
 }
 
 // Confirms a user-started proof check: run mode plus optional per-run Advanced options.
-// onConfirm(mode, { proofModelOverride, validatorModelOverride, noDiscoveryRoundLimit }) receives null for
+// onConfirm(mode, { proofModelOverride, validatorModelOverride, noDiscoveryRoundLimit,
+// maxParallelCandidates }) receives null for
 // options left at their defaults.
 export default function ProofCheckModeModal({
   sourceTitle = '',
@@ -82,6 +85,9 @@ export default function ProofCheckModeModal({
   const [limitsLoading, setLimitsLoading] = useState(false);
   const [validatorLimitsLoading, setValidatorLimitsLoading] = useState(false);
   const [emptyRoundText, setEmptyRoundText] = useState(String(DEFAULT_EMPTY_ROUND_LIMIT));
+  // Blank keeps the saved Concurrent Proof Attempts setting for this run.
+  const [concurrencyText, setConcurrencyText] = useState('');
+  const [savedConcurrency, setSavedConcurrency] = useState(null);
   const [localError, setLocalError] = useState('');
 
   // Desktop vs hosted providers for the model cards; desktop until /api/features answers.
@@ -98,6 +104,21 @@ export default function ProofCheckModeModal({
       isCurrent = false;
     };
   }, [anyModelCard, capabilities]);
+
+  // The saved Concurrent Proof Attempts setting, shown as the box's default.
+  useEffect(() => {
+    if (!advancedLoaded || savedConcurrency !== null) return undefined;
+    let isCurrent = true;
+    autonomousAPI.getProofStatus()
+      .then((status) => {
+        const saved = status?.proof_max_parallel_candidates;
+        if (isCurrent && Number.isInteger(saved)) setSavedConcurrency(saved);
+      })
+      .catch((err) => console.error('Failed to load the saved concurrent proof attempts setting:', err));
+    return () => {
+      isCurrent = false;
+    };
+  }, [advancedLoaded, savedConcurrency]);
 
   // Mount-only: callers pass inline callbacks, and re-running on each parent render
   // would pull focus away from the Advanced fields while the user types.
@@ -144,7 +165,12 @@ export default function ProofCheckModeModal({
 
   // Per-run options, or an error message when one keeps the run from starting.
   const buildRunOptions = () => {
-    const options = { proofModelOverride: null, validatorModelOverride: null, noDiscoveryRoundLimit: null };
+    const options = {
+      proofModelOverride: null,
+      validatorModelOverride: null,
+      noDiscoveryRoundLimit: null,
+      maxParallelCandidates: null,
+    };
     if (useDifferentModel) {
       if (limitsLoading) {
         return { error: 'Still loading the context window and max output for the chosen model…' };
@@ -168,6 +194,14 @@ export default function ProofCheckModeModal({
       }
       if (limit !== DEFAULT_EMPTY_ROUND_LIMIT) options.noDiscoveryRoundLimit = limit;
     }
+    const concurrency = parseRunConcurrencyInput(concurrencyText);
+    if (Number.isNaN(concurrency)) {
+      return {
+        error: `Enter a whole number from 0 to ${MAX_CONCURRENT_PROOF_ATTEMPTS} for concurrent proof attempts `
+          + '(0 = no limit), or leave it blank to use your saved setting.',
+      };
+    }
+    options.maxParallelCandidates = concurrency;
     return { options };
   };
 
@@ -192,6 +226,9 @@ export default function ProofCheckModeModal({
     useDifferentValidator ? `Validator: ${validatorConfig.modelId || 'not chosen'}` : '',
     mode === 'loop_with_pruning' && emptyRoundText.trim() !== String(DEFAULT_EMPTY_ROUND_LIMIT)
       ? `Empty-round limit: ${emptyRoundText.trim() === '0' ? 'unlimited' : emptyRoundText.trim() || 'not set'}`
+      : '',
+    concurrencyText.trim()
+      ? `Concurrent proof attempts: ${concurrencyText.trim() === '0' ? 'no limit' : concurrencyText.trim()}`
       : '',
   ].filter(Boolean).join(' · ');
 
@@ -349,6 +386,12 @@ export default function ProofCheckModeModal({
                   setEmptyRoundText(text);
                   // A stop limit only means something for a loop run.
                   setMode('loop_with_pruning');
+                  clearLocalError();
+                }}
+                concurrencyText={concurrencyText}
+                savedConcurrency={savedConcurrency}
+                onConcurrencyTextChange={(text) => {
+                  setConcurrencyText(text);
                   clearLocalError();
                 }}
                 disabled={busy}

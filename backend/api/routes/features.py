@@ -54,6 +54,7 @@ class FeaturesResponse(BaseModel):
     openai_compatible_available: bool
     autonomous_director_available: bool
     chat_log_capture_available: bool
+    save_restart_available: bool
     subscription_providers: List[SubscriptionProviderCapability]
     syntheticlib_product_state: Literal[
         "coming_soon",
@@ -92,6 +93,7 @@ async def get_features() -> Dict[str, Any]:
             "pdf_download_available": not is_generic,
             "autonomous_director_available": not is_generic,
             "chat_log_capture_available": not is_generic,
+            "save_restart_available": not is_generic,
             **{provider.capability_flag: not is_generic for provider in CLOUD_PROVIDERS},
             "subscription_providers": [
                 {

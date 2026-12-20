@@ -105,7 +105,7 @@ export default function HighlightedModelsSidebar() {
                 </div>
                 <div className="ranking-badge ranking-badge--silver">🥈 SILVER</div>
               </div>
-              <div className="model-item-badge">Low cost knowledge, generous token API allotment w/ subscription</div>
+              <div className="model-item-badge">Low-cost knowledge, generous token API allotment with subscription</div>
             </div>
 
             <div className="model-item model-item--ranked model-item--bronze model-item--os">
@@ -115,7 +115,7 @@ export default function HighlightedModelsSidebar() {
                 <div className="model-item-name">Goedel-Prover-V3 27B</div>
                 <div className="ranking-badge ranking-badge--bronze">🥉 BRONZE</div>
               </div>
-              <div className="model-item-badge">Powerful Low Parameter Proof Solving model, Open Source</div>
+              <div className="model-item-badge">Powerful low-parameter proof-solving model, open source</div>
             </div>
           </div>
 
@@ -162,7 +162,7 @@ export default function HighlightedModelsSidebar() {
           </div>
 
           <div className="model-item">
-            <div className="model-item-name">Cohere's Command A</div>
+            <div className="model-item-name">Cohere's Command A+</div>
             <div className="model-item-badge">Highly knowledgeable</div>
           </div>
 
@@ -173,7 +173,7 @@ export default function HighlightedModelsSidebar() {
           </div>
 
           <div className="model-item">
-            <div className="model-item-name">Google's Gemini Pro</div>
+            <div className="model-item-name">Google's Gemini</div>
             <div className="model-item-badge">Highly knowledgeable</div>
           </div>
 
@@ -225,8 +225,8 @@ export default function HighlightedModelsSidebar() {
 
           <div className="model-item model-item--os">
             <OsTag />
-            <div className="model-item-name">NVIDIA's Nemotron Super</div>
-            <div className="model-item-badge">Balanced knowledge and speed</div>
+            <div className="model-item-name">NVIDIA's Nemotron Ultra</div>
+            <div className="model-item-badge">Highly knowledgeable</div>
           </div>
 
           <div className="model-item model-item--oa">
@@ -266,12 +266,6 @@ export default function HighlightedModelsSidebar() {
             <OsTag />
             <div className="model-item-name">Z.AI's GLM</div>
             <div className="model-item-badge">Highly knowledgeable</div>
-          </div>
-
-          <div className="model-item model-item--os">
-            <OsTag />
-            <div className="model-item-name">Z.AI's GLM Turbo</div>
-            <div className="model-item-badge">Fast validator</div>
           </div>
         </div>
       </div>

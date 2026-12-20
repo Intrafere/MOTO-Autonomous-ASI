@@ -18,7 +18,7 @@ from backend.shared.chat_log_export import (
 )
 from backend.shared.chat_log_recorder import chat_log_recorder
 from backend.shared.config import system_config
-from backend.shared.runtime_settings import save_chat_log_runtime_settings
+from backend.shared.runtime_settings import RuntimeSettingsError, save_chat_log_runtime_settings
 
 router = APIRouter(prefix="/api/chat-logs", tags=["Chat logs"])
 
@@ -95,8 +95,14 @@ async def get_settings(response: Response) -> ChatLogSettings:
 @router.post("/settings", response_model=ChatLogSettings)
 async def update_settings(request: ChatLogSettingsUpdate) -> ChatLogSettings:
     _require_desktop()
+    previous = bool(system_config.chat_log_capture_enabled)
     system_config.chat_log_capture_enabled = bool(request.capture_enabled)
-    await asyncio.to_thread(save_chat_log_runtime_settings)
+    try:
+        await asyncio.to_thread(save_chat_log_runtime_settings)
+    except RuntimeSettingsError:
+        # A choice that was not saved would quietly revert at the next start.
+        system_config.chat_log_capture_enabled = previous
+        raise HTTPException(status_code=500, detail="Could not save the Save chat logs setting. Try again.")
     return ChatLogSettings(capture_enabled=bool(system_config.chat_log_capture_enabled))
 
 

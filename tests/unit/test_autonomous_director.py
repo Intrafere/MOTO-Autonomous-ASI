@@ -505,6 +505,92 @@ async def test_resume_on_restart_can_be_changed_while_directing(harness) -> None
     await fresh.director.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_a_save_and_restart_continues_the_run_even_without_the_restart_option(harness) -> None:
+    harness.director.note_episode_started(_user_request())
+    assert harness.director.status_payload()["resume_on_restart"] is False
+    harness.director.note_backend_shutdown()
+
+    fresh = _Harness(AutonomousDirector())
+    task = fresh.director.resume_at_boot(force=True)
+    assert task is not None
+    await task
+    assert fresh.sleeps[0] == director_module.SAVE_RESTART_DELAY_SECONDS
+    assert len(fresh.starts) == 1
+    waiting = [data for event, data in fresh.events if event == "director_waiting"]
+    assert waiting and waiting[0]["reason"] == "save_restart"
+    await fresh.director.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_save_and_restart_keeps_a_hold_for_the_users_repair(harness) -> None:
+    harness.director.note_episode_started(_user_request())
+    harness.director._set_status(
+        director_module.STATUS_REPAIR_WAIT, waiting_until=None, waiting_reason="cut_off_proofs"
+    )
+    harness.director.note_backend_shutdown()
+
+    fresh = _Harness(AutonomousDirector())
+    assert fresh.director.save_restart_holds_for_repair() is True
+    assert fresh.director.resume_at_boot(force=True) is None
+    await asyncio.sleep(0)
+    assert fresh.starts == [] and fresh.sleeps == []
+    assert fresh.director.owns_run
+    assert fresh.director.status == director_module.STATUS_REPAIR_WAIT
+    await fresh.director.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "repair"),
+    [(director_module.STATUS_WAITING, False), (director_module.STATUS_REPAIR_WAIT, True)],
+)
+async def test_a_save_and_restart_keeps_the_time_left_of_a_scheduled_wait(harness, status, repair) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    harness.director.note_episode_started(_user_request())
+    until = (datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat()
+    harness.director._set_status(status, waiting_until=until, waiting_reason="provider_repair")
+    harness.director.note_backend_shutdown()
+
+    fresh = _Harness(AutonomousDirector())
+    assert fresh.director.save_restart_holds_for_repair() is False
+    task = fresh.director.resume_at_boot(force=True)
+    assert task is not None
+    await task
+    assert 590 <= fresh.sleeps[0] <= 600
+    waiting = [data for event, data in fresh.events if event == "director_waiting"]
+    assert waiting[0]["reason"] == "provider_repair"
+    assert waiting[0]["repair"] is repair
+    assert len(fresh.starts) == 1
+    await fresh.director.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_save_and_restart_after_an_elapsed_wait_starts_soon(harness) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    harness.director.note_episode_started(_user_request())
+    until = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    harness.director._set_status(director_module.STATUS_WAITING, waiting_until=until, waiting_reason="episode_ended")
+    harness.director.note_backend_shutdown()
+
+    fresh = _Harness(AutonomousDirector())
+    task = fresh.director.resume_at_boot(force=True)
+    await task
+    assert fresh.sleeps[0] == director_module.SAVE_RESTART_DELAY_SECONDS
+    waiting = [data for event, data in fresh.events if event == "director_waiting"]
+    assert waiting[0]["reason"] == "episode_ended"
+    await fresh.director.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_forced_resume_does_nothing_when_no_run_is_directed(harness) -> None:
+    assert harness.director.resume_at_boot(force=True) is None
+    await asyncio.sleep(0)
+    assert harness.starts == []
+
+
 # -- lifecycle: stop races, shutdown, sleep ownership ---------------------------------
 
 

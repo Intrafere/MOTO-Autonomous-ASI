@@ -3554,7 +3554,7 @@
 }
 
 
-/* Earlier 24/7 Director episodes under the Stage tabs (read-only) */
+/* Earlier 24/7 Director episodes under the Stage tabs */
 .director-episode-history {
   margin: 24px 0 8px;
   padding-top: 16px;
@@ -3608,42 +3608,8 @@
   padding: 8px 12px 12px;
 }
 
-.director-episode-item {
-  margin-top: 8px;
-}
-
-.director-episode-readonly {
-  font-size: 0.75rem;
-  opacity: 0.7;
-}
-
-.director-episode-statement {
-  margin-top: 6px;
-  font-family: monospace;
-  font-size: 0.85rem;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.director-episode-detail {
-  padding: 8px 12px 12px;
-}
-
-.director-episode-lean {
-  max-height: 480px;
-  overflow: auto;
-  padding: 8px;
-  font-size: 0.8rem;
-  white-space: pre;
-}
-
 .director-episode-note {
   font-size: 0.85rem;
   opacity: 0.8;
   margin: 4px 0;
-}
-
-.director-episode-note.error {
-  color: #f87171;
-  opacity: 1;
 }

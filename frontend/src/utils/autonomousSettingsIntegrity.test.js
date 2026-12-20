@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import {
   AUTONOMOUS_SETTINGS_STORAGE_KEY, getStoredAutonomousSettings, persistAutonomousSettings,
   settingsToAutonomousConfig, validateAutonomousConfig, mergeAutonomousConfig,
+  getAutonomousConfigIssues, AUTONOMOUS_SETTINGS_INVALID,
   applyAutonomousProfileSelection, applyLmStudioStartupDefaults,
 } from './autonomousProfiles';
 
@@ -51,6 +52,24 @@ describe('Autonomous settings integrity', () => {
     config.high_param_model = '';
     expect(() => validateAutonomousConfig(config)).toThrow('Rigor & Proofs Submitter: select a provider and model');
     expect(() => validateAutonomousConfig(config)).not.toThrow(/high_param/);
+  });
+
+  it('reports each refused role so Settings can mark it', () => {
+    const config = settingsToAutonomousConfig(getStoredAutonomousSettings());
+    config.high_param_model = '';
+    config.submitter_configs = [{ ...config.submitter_configs[0], modelId: '' }, ...config.submitter_configs.slice(1)];
+    config.writer_max_tokens = undefined;
+    const { roleIssues } = getAutonomousConfigIssues(config);
+    expect(roleIssues).toEqual(expect.arrayContaining([
+      { role: 'submitter_1', field: 'model' },
+      { role: 'high_param', field: 'model' },
+      { role: 'writer', field: 'limits' },
+    ]));
+    let thrown;
+    try { validateAutonomousConfig(config); } catch (error) { thrown = error; }
+    expect(thrown.code).toBe(AUTONOMOUS_SETTINGS_INVALID);
+    expect(thrown.roleIssues).toEqual(roleIssues);
+    expect(getAutonomousConfigIssues(settingsToAutonomousConfig(getStoredAutonomousSettings())).errors).toEqual([]);
   });
 
   it('rejects invalid user profiles before replacing saved selections', async () => {

@@ -650,8 +650,11 @@ def noted_context_parts() -> tuple[ContextPart, ...]:
     return _NOTED_PARTS.get()
 
 
+_SOURCE_TYPE_CONTEXT_KINDS: dict[str, ContextKind] = {"paper": "papers", "proof_set": "proofs"}
+
+
 def kind_for_source_type(source_type: str) -> ContextKind:
-    return "papers" if str(source_type or "").strip().lower() == "paper" else "brainstorms"
+    return _SOURCE_TYPE_CONTEXT_KINDS.get(str(source_type or "").strip().lower(), "brainstorms")
 
 
 def assistant_memory_part(text: str) -> Optional[ContextPart]:

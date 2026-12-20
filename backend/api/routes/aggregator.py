@@ -8,6 +8,10 @@ import logging
 from pathlib import Path
 import aiofiles
 
+from backend.api.provider_failure_reset import (
+    defer_provider_failure_reset,
+    reset_provider_failures_for_user_action,
+)
 from backend.shared.cli_control import remember_start_request
 from backend.shared.models import AggregatorStartRequest, SystemStatus, ModelInfo, ModelConfig
 from backend.shared.lm_studio_client import lm_studio_client
@@ -197,6 +201,8 @@ async def _require_openrouter_host_provider_available(
 
 def _get_start_conflict() -> Optional[str]:
     """Return a user-facing conflict message if another workflow is active."""
+    if workflow_start_guard.start_block_reason:
+        return workflow_start_guard.start_block_reason
     if workflow_start_guard.active_owner:
         if workflow_start_guard.active_owner == AGGREGATOR_WORKFLOW_OWNER:
             return "Aggregator is already running"
@@ -569,6 +575,7 @@ async def start_aggregator(request: AggregatorStartRequest):
                 ),
                 solution_path_manager=manual_solution_path,
             )
+            await reset_provider_failures_for_user_action("aggregator_start")
             # Start coordinator
             token_tracker.reset()
             token_tracker.start_timer()
@@ -610,6 +617,7 @@ async def start_aggregator(request: AggregatorStartRequest):
 async def stop_aggregator():
     """Stop the aggregator system."""
     async with workflow_start_guard.reserve():
+        defer_provider_failure_reset("aggregator_stop")
         try:
             await coordinator.stop()
             if getattr(coordinator, "solution_path_manager", None) is not None:
@@ -704,6 +712,7 @@ async def clear_all_submissions():
             blocker = await _manual_proof_clear_blocker()
             if blocker:
                 raise HTTPException(status_code=409, detail=blocker)
+            defer_provider_failure_reset("aggregator_clear")
             if coordinator.is_running:
                 await coordinator.stop()
             _release_aggregator_workflow_lease()

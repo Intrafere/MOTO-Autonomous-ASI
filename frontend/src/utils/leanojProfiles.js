@@ -1,4 +1,5 @@
 import { loadModelCache, getModelApiId } from './modelCache';
+import { migrateStoredRecommendedModels } from './recommendedModelMigration';
 import {
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
@@ -28,13 +29,16 @@ export const LEANOJ_ROLE_KEYS = [
 const GEMINI_FLASH_LATEST_MODEL = '~google/gemini-flash-latest';
 const GEMINI_FLASH_LATEST_CONTEXT_WINDOW = 1048576;
 const GEMINI_FLASH_LATEST_MAX_OUTPUT_TOKENS = 65536;
-const MINIMAX_M3_MODEL = 'minimax/minimax-m3';
-const MINIMAX_M3_CONTEXT_WINDOW = 1048576;
-const MINIMAX_M3_MAX_OUTPUT_TOKENS = 131072;
-const GPT_55_MODEL = 'openai/gpt-5.5';
-const GPT_55_CONTEXT_WINDOW = 400000;
-const GPT_55_MAX_OUTPUT_TOKENS = 65536;
+const MINIMAX_M4_MODEL = 'minimax/minimax-m4';
+const MINIMAX_M4_CONTEXT_WINDOW = 1000000;
+const MINIMAX_M4_MAX_OUTPUT_TOKENS = 131072;
+const GPT_SOL_LATEST_MODEL = '~openai/gpt-sol-latest';
+const GPT_SOL_LATEST_CONTEXT_WINDOW = 400000;
+const GPT_SOL_LATEST_MAX_OUTPUT_TOKENS = 65536;
 const CLAUDE_OPUS_LATEST_MODEL = '~anthropic/claude-opus-latest';
+const CLAUDE_OPUS_LATEST_CONTEXT_WINDOW = 1000000;
+const GEMINI_PRO_LATEST_MODEL = '~google/gemini-pro-latest';
+const DEEPSEEK_PRO_LATEST_MODEL = '~deepseek/deepseek-pro-latest';
 
 const DEFAULT_ROLE_CONFIG = {
   provider: 'lm_studio',
@@ -71,16 +75,16 @@ const geminiFlashLatestRole = () => role(
   GEMINI_FLASH_LATEST_MAX_OUTPUT_TOKENS
 );
 
-const minimaxM3Role = () => role(
-  MINIMAX_M3_MODEL,
-  MINIMAX_M3_CONTEXT_WINDOW,
-  MINIMAX_M3_MAX_OUTPUT_TOKENS
+const minimaxM4Role = () => role(
+  MINIMAX_M4_MODEL,
+  MINIMAX_M4_CONTEXT_WINDOW,
+  MINIMAX_M4_MAX_OUTPUT_TOKENS
 );
 
-const gpt55Role = () => role(
-  GPT_55_MODEL,
-  GPT_55_CONTEXT_WINDOW,
-  GPT_55_MAX_OUTPUT_TOKENS
+const gptSolLatestRole = () => role(
+  GPT_SOL_LATEST_MODEL,
+  GPT_SOL_LATEST_CONTEXT_WINDOW,
+  GPT_SOL_LATEST_MAX_OUTPUT_TOKENS
 );
 
 export const LEANOJ_RECOMMENDED_PROFILES = {
@@ -88,32 +92,32 @@ export const LEANOJ_RECOMMENDED_PROFILES = {
     name: 'Balanced Proof Solver',
     numSubmitters: 3,
     submitters: [
-      minimaxM3Role(),
-      role('deepseek/deepseek-v4-pro', 1048576, 65500),
-      role('google/gemini-3.1-pro-preview', 1048576, 65500),
+      minimaxM4Role(),
+      role(DEEPSEEK_PRO_LATEST_MODEL, 1048576, 65500),
+      role(GEMINI_PRO_LATEST_MODEL, 1048576, 65500),
     ],
     roles: {
-      topic_generator: minimaxM3Role(),
+      topic_generator: minimaxM4Role(),
       topic_validator: geminiFlashLatestRole(),
       brainstorm_validator: geminiFlashLatestRole(),
       assistant: geminiFlashLatestRole(),
-      final_solver: role('google/gemini-3.1-pro-preview', 1048576, 65500),
+      final_solver: role(GEMINI_PRO_LATEST_MODEL, 1048576, 65500),
     },
   },
   [LEANOJ_LAB_GRADE_PROFILE_KEY]: {
     name: 'Lab Grade Solver',
     numSubmitters: 3,
     submitters: [
-      gpt55Role(),
-      role('deepseek/deepseek-v4-pro', 1048576, 65500),
-      role(CLAUDE_OPUS_LATEST_MODEL, 1048576, 65500),
+      gptSolLatestRole(),
+      role(DEEPSEEK_PRO_LATEST_MODEL, 1048576, 65500),
+      role(CLAUDE_OPUS_LATEST_MODEL, CLAUDE_OPUS_LATEST_CONTEXT_WINDOW, 65500),
     ],
     roles: {
-      topic_generator: gpt55Role(),
+      topic_generator: gptSolLatestRole(),
       topic_validator: geminiFlashLatestRole(),
       brainstorm_validator: geminiFlashLatestRole(),
       assistant: geminiFlashLatestRole(),
-      final_solver: role(CLAUDE_OPUS_LATEST_MODEL, 1048576, 65500),
+      final_solver: role(CLAUDE_OPUS_LATEST_MODEL, CLAUDE_OPUS_LATEST_CONTEXT_WINDOW, 65500),
     },
   },
 };
@@ -214,6 +218,7 @@ export function normalizeLeanOJSettings(settings = {}) {
 }
 
 export function getStoredLeanOJSettings() {
+  migrateStoredRecommendedModels();
   try {
     const raw = localStorage.getItem(LEANOJ_SETTINGS_STORAGE_KEY);
     if (!raw) return normalizeLeanOJSettings();

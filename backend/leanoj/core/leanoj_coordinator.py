@@ -3024,18 +3024,6 @@ class LeanOJCoordinator:
         if not lean_result.success:
             return lean_result
 
-        device_error = self._validate_no_new_declaration_devices(
-            request.lean_template,
-            lean_code,
-            target=f"partial {target}",
-        )
-        if device_error:
-            return Lean4Result(
-                success=False,
-                error_output=device_error,
-                goal_states=lean_result.goal_states,
-                raw_stderr=lean_result.raw_stderr,
-            )
         if target == "final":
             template_error = self._validate_final_solution_integrity(
                 request.lean_template,
@@ -4212,6 +4200,14 @@ class LeanOJCoordinator:
         final_solver_metadata: dict[str, Any],
         control_generation: int,
     ) -> tuple[Lean4Result, str]:
+        # Proof devices visible in the source are rejected before Lean runs.
+        device_error = self._validate_no_new_declaration_devices(
+            request.lean_template,
+            lean_code,
+            target="master proof edit",
+        )
+        if device_error:
+            return Lean4Result(success=False, error_output=device_error), ""
         if needs_more_time:
             lean_result = await get_lean4_client().check_proof(
                 lean_code,
@@ -5064,9 +5060,10 @@ class LeanOJCoordinator:
         )
         if integrity.valid:
             return ""
+        if integrity.category != "forbidden_declaration_device":
+            return f"PROOF SOLVER FORBIDDEN PROOF DEVICE in the {target}: {integrity.reason}"
         return (
-            "PROOF SOLVER FORBIDDEN PROOF DEVICE: Lean accepted the submitted code, but the "
-            f"{target} introduced new axiom/constant/opaque declarations not present in the original template: "
+            f"PROOF SOLVER FORBIDDEN PROOF DEVICE: the {target} introduced new axiom/constant/opaque declarations not present in the original template: "
             f"{', '.join(integrity.introduced_devices[:8])}. Do not solve Proof Solver problems by adding fake assumptions; "
             "preserve the template and fill the proof using constructive Lean/Mathlib proof terms or tactics."
         )

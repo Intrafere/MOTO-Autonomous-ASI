@@ -161,6 +161,7 @@ INVARIANT_ACTIVATION_EVIDENCE: dict[str, frozenset[str]] = {
             "leanoj.parent_control_generation_fences_children",
             "model_output.contract_failure_not_semantic",
             "model_output.normalizations_visible_and_guarded",
+            "proof_novelty.collapsed_hypotheses_stored_not_novel",
         )
     },
 }
@@ -524,6 +525,7 @@ ACTION_SPECS: tuple[ActionSpec, ...] = (
             "group_novelty",
             "leanoj_parent_control",
             "model_output_contract",
+            "hypothesis_novelty",
         ),
         lambda model: not model.law_observations,
         produces=("current_product_laws",),

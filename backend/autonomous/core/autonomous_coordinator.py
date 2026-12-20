@@ -361,6 +361,8 @@ class AutonomousCoordinator:
         self.direct_answer_finish_callback: Optional[Callable[[str], Any]] = None
         self._direct_answer_enabled = False
         self._direct_answer_writing = False
+        # Why the direct answer now being prepared or written was asked for (empty otherwise).
+        self._direct_answer_reason = ""
         self._direct_answer_baseline_topics: set = set()
         self._direct_answer_sequence = 0
         self._api_log_callback: Optional[Callable[..., Any]] = None
@@ -3917,6 +3919,11 @@ class AutonomousCoordinator:
     def direct_answer_writing(self) -> bool:
         return self._direct_answer_writing
 
+    @property
+    def direct_answer_reason(self) -> str:
+        """The reason of the direct answer being prepared or written, else empty."""
+        return self._direct_answer_reason
+
     async def _completed_brainstorm_ids(self) -> set:
         return {
             item.topic_id
@@ -3993,6 +4000,13 @@ class AutonomousCoordinator:
 
     async def _write_direct_answer(self, reason: str) -> Dict[str, Any]:
         """Ask Main Submitter 1 once to answer the user's question, then save the answer."""
+        self._direct_answer_reason = reason
+        try:
+            return await self._write_direct_answer_now(reason)
+        finally:
+            self._direct_answer_reason = ""
+
+    async def _write_direct_answer_now(self, reason: str) -> Dict[str, Any]:
         from backend.autonomous.memory.direct_answer_memory import direct_answer_memory
         from backend.autonomous.prompts.direct_answer_prompts import (
             build_direct_answer_messages,
@@ -4134,13 +4148,17 @@ class AutonomousCoordinator:
     async def _finish_exploration_with_direct_answer(self) -> None:
         """End a run whose exploration finished on its own: answer, then retire the session."""
         await self._write_direct_answer(DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE)
+        await self._retire_answered_session()
+        self._mark_direct_answer_stop(DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE)
+
+    async def _retire_answered_session(self) -> None:
+        """A finished exploration was answered: the session is complete, not resumable."""
         try:
             await research_metadata.clear_workflow_state()
             if session_manager.is_session_active:
                 await session_manager.update_metadata({"status": "complete"})
         except Exception:
             logger.exception("Could not mark the answered session as complete")
-        self._mark_direct_answer_stop(DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE)
 
     def start_direct_answer_in_background(self, reason: str) -> bool:
         """After a Stop, write the direct answer as the run's tracked final task."""
@@ -4164,6 +4182,9 @@ class AutonomousCoordinator:
             while not self._stop_event.is_set():
                 try:
                     await self._write_direct_answer(reason)
+                    if reason == DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE:
+                        # A Save & Restart interrupted the answer to a finished exploration.
+                        await self._retire_answered_session()
                     self._mark_direct_answer_stop(reason)
                     break
                 except RetryableProviderError as error:

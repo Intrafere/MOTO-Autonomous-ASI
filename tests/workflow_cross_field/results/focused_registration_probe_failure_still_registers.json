@@ -1,0 +1,43 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "record_stored",
+    "probe_unavailable"
+  ],
+  "faked_dependencies": [
+    "proof database",
+    "novelty model replies",
+    "Lean vacuity probe",
+    "WebSocket broadcaster"
+  ],
+  "fields": [
+    "hypothesis_novelty",
+    "proof_scope_isolation",
+    "prompt_context"
+  ],
+  "invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "observed_transition": "a failing vacuity probe is recorded as unavailable and registration still succeeds",
+  "real_components": [
+    "backend/autonomous/core/proof_registration.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_registration_probe_failure_still_registers",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:3ff04ecfe96bce386ee6c06ff0f7ee1795b3652f345786c2369c738913d52bb0",
+  "test_file": "tests/integration/test_proof_hypothesis_registration.py",
+  "test_selectors": [
+    "tests/integration/test_proof_hypothesis_registration.py::test_probe_exception_is_unavailable_and_registration_succeeds"
+  ]
+}

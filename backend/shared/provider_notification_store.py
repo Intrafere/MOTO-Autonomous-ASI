@@ -302,6 +302,25 @@ def record_provider_notification(event_type: str, payload: Dict[str, Any]) -> di
     return notification
 
 
+def clear_usage_limit_notifications() -> int:
+    """Drop stored usage-limit notifications once their cooldowns were cleared.
+
+    A user's Start, Stop or Clear forgets every provider cooldown, so a page
+    reload must not bring those usage-limit popups back. Returns rows removed.
+    """
+    with _store_lock:
+        payload = _read_payload()
+        notifications = [
+            item for item in payload.get("notifications") or [] if isinstance(item, dict)
+        ]
+        kept = [item for item in notifications if item.get("reason") != "usage_limit_reached"]
+        removed = len(notifications) - len(kept)
+        if removed:
+            payload["notifications"] = kept
+            _write_payload(payload)
+        return removed
+
+
 def list_provider_notifications() -> List[dict[str, Any]]:
     """Return recent provider/OAuth notifications, newest last.
 

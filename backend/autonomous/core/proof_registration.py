@@ -8,11 +8,15 @@ the central proof database.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 
-from backend.autonomous.core.proof_novelty import assess_proof_novelty
+from backend.autonomous.core.proof_novelty import (
+    COLLAPSED_HYPOTHESIS_STATUSES,
+    assess_proof_novelty,
+)
 from backend.autonomous.memory.proof_database import is_prompt_injection_novel_tier
 from backend.shared.models import (
     ProofArtifactPurpose,
@@ -23,6 +27,7 @@ from backend.shared.models import (
     MasterProofSummary,
     ProofKind,
     PortableProofDependency,
+    ProofCandidate,
     ProofRecord,
 )
 from backend.shared.proof_identity import (
@@ -64,6 +69,10 @@ async def _verified_group_candidates_for_run(
         for proof in proofs
         if str(getattr(proof, "run_id", "") or "") == run_id
         and str(getattr(proof, "proof_id", "") or "").strip()
+        # A proof whose hypotheses contradict each other or only cover a
+        # solved case proves nothing new, so no group claim may rest on it.
+        and str(getattr(proof, "hypothesis_status", "") or "")
+        not in COLLAPSED_HYPOTHESIS_STATUSES
     ]
     candidates.sort(key=lambda proof: (str(proof.created_at), proof.proof_id))
     ids = frozenset(proof.proof_id for proof in candidates)
@@ -193,6 +202,9 @@ async def _broadcast_registered_proof(
         "novelty_scope": record.novelty_scope,
         "novelty_group_claim": record.novelty_group_claim,
         "novelty_group_proof_ids": list(record.novelty_group_proof_ids),
+        "hypothesis_status": record.hypothesis_status,
+        "hypothesis_status_reason": record.hypothesis_status_reason,
+        "hypothesis_probe": record.hypothesis_probe,
         "retry_origin_source_id": retry_origin_source_id,
     }
     if proof_label:
@@ -224,6 +236,9 @@ async def _broadcast_duplicate_proof(
         "novelty_scope": record.novelty_scope,
         "novelty_group_claim": record.novelty_group_claim,
         "novelty_group_proof_ids": list(record.novelty_group_proof_ids),
+        "hypothesis_status": record.hypothesis_status,
+        "hypothesis_status_reason": record.hypothesis_status_reason,
+        "hypothesis_probe": record.hypothesis_probe,
         "duplicate": True,
     }
     if proof_label:
@@ -245,6 +260,112 @@ def ensure_compile_receipt_binds_source(
     from backend.shared.lean_source_evidence import source_sha256
     if compile_receipt.checked_source_sha256 != source_sha256(lean_code):
         raise ValueError("Compile receipt does not bind the Lean source being registered")
+
+
+# Open targets asking to prove that a verified theorem's hypotheses fail.
+HYPOTHESIS_FOLLOWUP_TARGET_PREFIX = "hypothesis_check_"
+
+_DECLARED_THEOREM = re.compile(
+    r"(?m)^[ \t]*(?:@\[[^\]]*\][ \t]*)?(?:(?:private|protected|nonrec)[ \t]+)*"
+    r"(?:theorem|lemma)[ \t]+([^\s:({\[]+)"
+)
+
+
+def _same_lean_name(a: str, b: str) -> bool:
+    return a == b or a.endswith(f".{b}") or b.endswith(f".{a}")
+
+
+def _probed_theorem_name(lean_code: str, theorem_name: str) -> str:
+    """The Lean name of the main theorem, whose hypotheses are checked.
+
+    The main theorem is the file's last theorem (a master proof's main theorem
+    is always last). The registered name may be a display label, a source ID, or
+    a helper picked by a regex or a model, so it never chooses another
+    declaration: when it names a different theorem of the file, which one is
+    main is unclear and nothing is checked ("").
+    """
+    from backend.shared.lean_proof_integrity import (
+        extract_primary_lean_theorem,
+        strip_lean_comments_and_strings,
+    )
+
+    main = extract_primary_lean_theorem(lean_code)[0]
+    if not main:
+        return ""
+    name = str(theorem_name or "").strip()
+    if not name or _same_lean_name(name, main):
+        return main
+    declared = _DECLARED_THEOREM.findall(strip_lean_comments_and_strings(lean_code))
+    if any(_same_lean_name(name, other) for other in declared):
+        return ""
+    return main
+
+
+async def _probe_hypotheses(lean_code: str, theorem_name: str) -> str:
+    """Run the Lean hypothesis check; any problem means "unavailable", never an error."""
+    if not theorem_name:
+        return "unavailable"
+    from backend.shared.config import system_config
+    from backend.shared.lean4_client import get_lean4_client
+
+    if not system_config.lean4_enabled:
+        return "unavailable"
+    probe_fn = getattr(get_lean4_client(), "probe_hypothesis_vacuity", None)
+    if probe_fn is None:
+        return "unavailable"
+    try:
+        probe = await probe_fn(
+            lean_code, theorem_name, timeout=system_config.lean4_proof_timeout
+        )
+    except Exception as exc:  # The check is optional evidence; the proof is kept.
+        logger.warning("Lean hypothesis check failed (%s); continuing without it.", type(exc).__name__)
+        return "unavailable"
+    status = str(getattr(probe, "status", "") or "")
+    return status if status in {"contradictory", "not_shown", "not_applicable"} else "unavailable"
+
+
+async def _record_hypothesis_followup_target(
+    proof_database,
+    record: ProofRecord,
+) -> None:
+    """Offer "prove the hypotheses fail" as an open target for later rounds.
+
+    Used when the novelty review, not Lean, judged the hypotheses contradictory
+    or confined to a solved case: proving that in Lean records the obstruction.
+    Open targets are kept per brainstorm, so only brainstorm sources get one.
+    """
+    if record.source_type != "brainstorm" or not hasattr(proof_database, "record_failed_candidate"):
+        return
+    if record.hypothesis_probe in {"contradictory", "not_applicable"}:
+        # Already proved by Lean, or an impossibility result needing no follow-up.
+        return
+    name = f"`{record.theorem_name}`" if record.theorem_name else "this theorem"
+    finding = (
+        "contradict each other"
+        if record.hypothesis_status == "contradictory"
+        else "only cover an already-solved case"
+    )
+    # Open-target hints show only the start of the statement and summary, so
+    # the theorem comes right after a short label and the reason leads the summary.
+    candidate = ProofCandidate(
+        theorem_id=f"{HYPOTHESIS_FOLLOWUP_TARGET_PREFIX}{record.proof_id}",
+        statement=f"Prove the hypotheses of {name} {finding}: {record.theorem_statement}",
+        formal_sketch=record.hypothesis_status_reason,
+        novelty_rationale=(
+            "An obstruction: proving in Lean 4 that this verified theorem's hypotheses "
+            f"{finding} shows the route cannot work where the problem is open."
+        ),
+    )
+    try:
+        await proof_database.record_failed_candidate(
+            record.source_id,
+            candidate,
+            record.hypothesis_status_reason or f"The novelty review judged its hypotheses to {finding}.",
+        )
+    except Exception as exc:  # A follow-up target is optional; registration already succeeded.
+        logger.warning(
+            "Could not record the hypothesis follow-up target (%s).", type(exc).__name__
+        )
 
 
 async def register_verified_lean_proof(
@@ -292,6 +413,9 @@ async def register_verified_lean_proof(
     """
     ensure_compile_receipt_binds_source(lean_code, compile_receipt)
 
+    hypothesis_status = ""
+    hypothesis_status_reason = ""
+    hypothesis_probe = ""
     if novelty_classification is None:
         active_session_id = getattr(
             getattr(proof_database, "_session_manager", None),
@@ -322,6 +446,8 @@ async def register_verified_lean_proof(
                     "verified_group_candidates_available": bool(allowed_group_ids),
                 },
             )
+        probed_theorem_name = _probed_theorem_name(lean_code, theorem_name)
+        hypothesis_probe = await _probe_hypotheses(lean_code, probed_theorem_name)
         novelty_assessment = await assess_proof_novelty(
             user_prompt=user_prompt,
             theorem_statement=theorem_statement,
@@ -334,6 +460,8 @@ async def register_verified_lean_proof(
             allowed_group_proof_ids=allowed_group_ids,
             task_id=task_id,
             role_id=role_id,
+            hypothesis_probe=hypothesis_probe,
+            probed_theorem_name=probed_theorem_name,
         )
         if hasattr(novelty_assessment, "novelty_tier"):
             novelty_tier = novelty_assessment.novelty_tier
@@ -346,6 +474,9 @@ async def register_verified_lean_proof(
                 "assessment_origin",
                 "validator_assessed",
             )
+            hypothesis_status = getattr(novelty_assessment, "hypothesis_status", "")
+            hypothesis_status_reason = getattr(novelty_assessment, "hypothesis_status_reason", "")
+            hypothesis_probe = getattr(novelty_assessment, "hypothesis_probe", hypothesis_probe)
         else:
             novelty_tier, novelty_reasoning = novelty_assessment
             novelty_scope = "standalone"
@@ -417,6 +548,9 @@ async def register_verified_lean_proof(
         novelty_group_proof_ids=novelty_group_proof_ids,
         independent_novelty_tier=independent_novelty_tier,
         independent_novelty_reasoning=independent_novelty_reasoning,
+        hypothesis_status=hypothesis_status,
+        hypothesis_status_reason=hypothesis_status_reason,
+        hypothesis_probe=hypothesis_probe,
         exact_duplicate_proof_id=existing.proof_id if is_cross_run_duplicate else "",
         exact_duplicate_run_id=existing_run_id if is_cross_run_duplicate else "",
         artifact_purpose=resolved_artifact_purpose,
@@ -473,4 +607,6 @@ async def register_verified_lean_proof(
         proof_label=proof_label,
         retry_origin_source_id=retry_origin_source_id,
     )
+    if stored.hypothesis_status in COLLAPSED_HYPOTHESIS_STATUSES:
+        await _record_hypothesis_followup_target(proof_database, stored)
     return RegisteredProof(record=stored, duplicate=False)

@@ -12,7 +12,7 @@ stays identical.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from backend.autonomous.agents.proof_identification_agent import model_output_syntax_error
@@ -53,6 +53,13 @@ VALID_NOVELTY_TIERS = frozenset(
 
 VALID_NOVELTY_SCOPES = frozenset({"standalone", "group"})
 
+VALID_HYPOTHESIS_STATUSES = frozenset(
+    {"unconditional", "shown_live", "unverified", "reduces_to_solved", "contradictory"}
+)
+# Statuses under which the conclusion adds nothing where the problem is open.
+COLLAPSED_HYPOTHESIS_STATUSES = frozenset({"reduces_to_solved", "contradictory"})
+_HYPOTHESIS_REASON_LIMIT = 2000
+
 
 @dataclass(frozen=True)
 class ProofNoveltyAssessment:
@@ -62,6 +69,9 @@ class ProofNoveltyAssessment:
     group_claim: str = ""
     group_proof_ids: tuple[str, ...] = ()
     assessment_origin: str = "validator_assessed"
+    hypothesis_status: str = ""
+    hypothesis_status_reason: str = ""
+    hypothesis_probe: str = ""
 
     def __iter__(self):
         """Preserve historical two-value unpacking for callers and tests."""
@@ -77,6 +87,73 @@ def _extract_novelty_content(response: dict[str, Any], label: str) -> str:
     if not content:
         raise ValueError(f"Novelty validator {label} returned empty content.")
     return content
+
+
+def _parse_hypothesis_extension(data: dict[str, Any]) -> tuple[str, str]:
+    """Read the optional hypothesis status; a bad value never fails the reply.
+
+    A collapse claim (solved case or contradiction) without a stated reason is
+    not trusted and becomes "unverified".
+    """
+    raw_status = str(data.get("hypothesis_status") or "").strip().lower()
+    reason = " ".join(str(data.get("hypothesis_status_reason") or "").split())
+    reason = reason[:_HYPOTHESIS_REASON_LIMIT]
+    if raw_status not in VALID_HYPOTHESIS_STATUSES:
+        return "unclassified", ""
+    if raw_status in COLLAPSED_HYPOTHESIS_STATUSES and not reason:
+        return "unverified", ""
+    return raw_status, reason
+
+
+def apply_hypothesis_status(
+    assessment: ProofNoveltyAssessment,
+    *,
+    hypothesis_probe: str = "",
+    probed_theorem_name: str = "",
+) -> ProofNoveltyAssessment:
+    """Make the tier agree with the hypothesis status and the Lean check.
+
+    A Lean-proved contradiction always wins. A collapsed status rates the proof
+    ``not_novel`` with standalone scope; the proof itself is always kept.
+    """
+    status = assessment.hypothesis_status
+    reason = assessment.hypothesis_status_reason
+    if hypothesis_probe == "contradictory":
+        name = f"`{probed_theorem_name}`" if probed_theorem_name else "the main theorem"
+        lean_reason = f"Lean 4 proved that the hypotheses of {name} contradict each other."
+        status = "contradictory"
+        reason = lean_reason if not reason or reason == lean_reason else f"{lean_reason} {reason}"
+    elif hypothesis_probe == "not_applicable" and status in COLLAPSED_HYPOTHESIS_STATUSES:
+        # Lean found no hypothesis to test, or a conclusion that is false on its
+        # own: an impossibility result, whose refuted premises are its subject.
+        status = "unverified"
+        reason = ""
+    changes: dict[str, Any] = {
+        "hypothesis_status": status,
+        "hypothesis_status_reason": reason,
+        "hypothesis_probe": hypothesis_probe,
+    }
+    if status in COLLAPSED_HYPOTHESIS_STATUSES:
+        if assessment.novelty_tier != "not_novel" or assessment.novelty_scope != "standalone":
+            label = (
+                "contradict each other"
+                if status == "contradictory"
+                else "hold only in an already-solved case"
+            )
+            note = (
+                f"Rated not_novel because the theorem's hypotheses {label}"
+                f"{': ' + reason if reason else '.'}"
+            )
+            changes["reasoning"] = (
+                f"{assessment.reasoning} {note}".strip() if assessment.reasoning else note
+            )
+        changes.update(
+            novelty_tier="not_novel",
+            novelty_scope="standalone",
+            group_claim="",
+            group_proof_ids=(),
+        )
+    return replace(assessment, **changes)
 
 
 def _parse_novelty_payload(
@@ -198,12 +275,15 @@ def _parse_novelty_payload(
                 repairs_applied=applied,
             )
 
+    hypothesis_status, hypothesis_status_reason = _parse_hypothesis_extension(data)
     return ProofNoveltyAssessment(
         novelty_tier=raw_tier,
         reasoning=reasoning,
         novelty_scope=novelty_scope,
         group_claim=group_claim,
         group_proof_ids=group_proof_ids,
+        hypothesis_status=hypothesis_status,
+        hypothesis_status_reason=hypothesis_status_reason,
     )
 
 
@@ -255,7 +335,11 @@ async def _retry_novelty_payload(
         '  "reasoning": "brief explanation tied to the selected scope",\n'
         '  "novelty_scope": "standalone | group",\n'
         '  "group_claim": "exact combined contribution, or empty for standalone",\n'
-        '  "group_proof_ids": ["verified supporting proof IDs, or empty for standalone"]\n'
+        '  "group_proof_ids": ["verified supporting proof IDs, or empty for standalone"],\n'
+        '  "hypothesis_status": "unconditional | shown_live | unverified | '
+        'reduces_to_solved | contradictory",\n'
+        '  "hypothesis_status_reason": "concrete reason for reduces_to_solved or '
+        'contradictory, otherwise brief or empty"\n'
         "}\n\n"
         "Respond with ONLY the JSON object, no markdown and no explanation."
     )
@@ -331,6 +415,8 @@ async def assess_proof_novelty_details(
     verified_group_candidates: str = "",
     allowed_group_proof_ids: frozenset[str] = frozenset(),
     role_id: str = "autonomous_proof_novelty",
+    hypothesis_probe: str = "",
+    probed_theorem_name: str = "",
 ) -> ProofNoveltyAssessment:
     """Classify a Lean-4-verified theorem into one of the shared novelty tiers.
 
@@ -348,6 +434,11 @@ async def assess_proof_novelty_details(
         role_id: Role identifier forwarded to the API client manager. Defaults
             to the autonomous role; the compiler rigor caller passes a
             compiler-specific role for correct logging.
+        hypothesis_probe: Result of the automatic Lean check that tries to prove
+            the main theorem's hypotheses contradictory ("" when not run). It is
+            shown to the validator, and a Lean-proved contradiction always rates
+            the proof ``not_novel``.
+        probed_theorem_name: Lean name of the theorem that check examined.
 
     Returns:
         A scoped novelty assessment. Its tier is one of "not_novel",
@@ -361,6 +452,8 @@ async def assess_proof_novelty_details(
         lean_code=lean_code,
         existing_novel_proofs=existing_novel_proofs,
         verified_group_candidates=verified_group_candidates,
+        hypothesis_probe=hypothesis_probe,
+        probed_theorem_name=probed_theorem_name,
     )
 
     max_input_tokens = rag_config.get_available_input_tokens(validator_context, validator_max_tokens)
@@ -374,6 +467,8 @@ async def assess_proof_novelty_details(
             lean_code=lean_code,
             existing_novel_proofs=existing_novel_proofs,
             verified_group_candidates=verified_group_candidates,
+            hypothesis_probe=hypothesis_probe,
+            probed_theorem_name=probed_theorem_name,
         )
     if count_tokens(prompt) > max_input_tokens and verified_group_candidates:
         logger.warning(
@@ -388,6 +483,8 @@ async def assess_proof_novelty_details(
             lean_code=lean_code,
             existing_novel_proofs=existing_novel_proofs,
             verified_group_candidates="",
+            hypothesis_probe=hypothesis_probe,
+            probed_theorem_name=probed_theorem_name,
         )
     if count_tokens(prompt) > max_input_tokens:
         raise ValueError(
@@ -407,7 +504,7 @@ async def assess_proof_novelty_details(
     content = ""
     try:
         content = _extract_novelty_content(response, "initial")
-        return await _parse_and_report_novelty(
+        assessment = await _parse_and_report_novelty(
             content,
             role_id=role_id,
             task_id=task_id,
@@ -416,7 +513,7 @@ async def assess_proof_novelty_details(
         )
     except Exception as exc:
         try:
-            return await _retry_novelty_payload(
+            assessment = await _retry_novelty_payload(
                 prompt=prompt,
                 task_id=task_id,
                 role_id=role_id,
@@ -439,11 +536,16 @@ async def assess_proof_novelty_details(
                 "Novelty validator JSON retry failed; falling back to not_novel: %s",
                 retry_exc,
             )
-            return ProofNoveltyAssessment(
+            assessment = ProofNoveltyAssessment(
                 novelty_tier="not_novel",
                 reasoning=_conservative_fallback_reasoning(retry_exc),
                 assessment_origin="conservative_fallback",
             )
+    return apply_hypothesis_status(
+        assessment,
+        hypothesis_probe=hypothesis_probe,
+        probed_theorem_name=probed_theorem_name,
+    )
 
 
 async def assess_proof_novelty(**kwargs) -> ProofNoveltyAssessment:

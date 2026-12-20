@@ -149,6 +149,7 @@ class ProofRoundDriver:
         release_source: ReleaseSource,
         initial_round_memory: Iterable[str] = (),
         initial_round_index: int = 1,
+        round_memory_observer: Optional[Callable[[tuple[str, ...]], None]] = None,
     ) -> None:
         if initial_round_index < 1:
             raise ValueError("initial_round_index must be positive")
@@ -162,6 +163,8 @@ class ProofRoundDriver:
         self.release_source = release_source
         self.initial_round_memory = normalize_round_memory(initial_round_memory)
         self.initial_round_index = initial_round_index
+        # Told the round memory after each change (Save & Restart keeps it).
+        self.round_memory_observer = round_memory_observer
 
     async def run(self) -> str:
         """Execute rounds and map per-round outcomes to the parent status."""
@@ -214,6 +217,8 @@ class ProofRoundDriver:
                 if entry:
                     round_memory.append(entry)
                     del round_memory[:-ROUND_MEMORY_MAX_ENTRIES]
+                    if self.round_memory_observer is not None:
+                        self.round_memory_observer(tuple(round_memory))
                 if (
                     getattr(proof_result, "total_candidates", 0) == 0
                     and not self.policy.continues_after_empty_round

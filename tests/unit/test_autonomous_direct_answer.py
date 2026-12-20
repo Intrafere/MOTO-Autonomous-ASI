@@ -249,6 +249,65 @@ async def test_answer_phase_reports_a_failed_answer_instead_of_stopping_silently
 
 
 @pytest.mark.asyncio
+async def test_the_reason_is_reported_only_while_the_answer_is_prepared_or_written(exploring, monkeypatch):
+    coordinator, _, _ = exploring
+    seen: list[str] = []
+    real_write = coordinator._write_direct_answer_now
+
+    async def _write_now(reason):
+        seen.append(coordinator.direct_answer_reason)
+        return await real_write(reason)
+
+    monkeypatch.setattr(coordinator, "_write_direct_answer_now", _write_now)
+    assert coordinator.direct_answer_reason == ""
+    await coordinator._write_direct_answer("time_limit:1h")
+    assert seen == ["time_limit:1h"]
+    assert coordinator.direct_answer_reason == ""
+
+    async def _fail(_reason):
+        seen.append(coordinator.direct_answer_reason)
+        raise RuntimeError("no answer")
+
+    monkeypatch.setattr(coordinator, "_write_direct_answer_now", _fail)
+    with pytest.raises(RuntimeError):
+        await coordinator._write_direct_answer("finish_requested")
+    assert seen[-1] == "finish_requested"
+    assert coordinator.direct_answer_reason == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "retired"), [("exploration_complete", True), ("finish_requested", False)])
+async def test_answer_phase_retires_only_a_finished_exploration(exploring, monkeypatch, reason, retired):
+    coordinator, _, _ = exploring
+    coordinator._broadcast_stopped_once = AsyncMock()
+    retire = AsyncMock()
+    monkeypatch.setattr(coordinator, "_retire_answered_session", retire)
+
+    coordinator.start_direct_answer_in_background(reason)
+    await coordinator._main_task
+
+    assert retire.await_count == (1 if retired else 0)
+    assert coordinator._terminal_event.reason == DIRECT_ANSWER_COMPLETE_STOP_REASON
+    assert coordinator._terminal_event.recoverable is (not retired)
+
+
+@pytest.mark.asyncio
+async def test_retiring_an_answered_session_marks_it_complete(exploring, monkeypatch):
+    coordinator, _, _ = exploring
+    clear = AsyncMock()
+    update = AsyncMock()
+    monkeypatch.setattr(coordinator_module.research_metadata, "clear_workflow_state", clear)
+    monkeypatch.setattr(
+        coordinator_module,
+        "session_manager",
+        SimpleNamespace(is_session_active=True, update_metadata=update, session_id="S1"),
+    )
+    await coordinator._retire_answered_session()
+    clear.assert_awaited_once()
+    update.assert_awaited_once_with({"status": "complete"})
+
+
+@pytest.mark.asyncio
 async def test_finishing_on_request_is_not_reported_as_a_time_limit(exploring):
     coordinator, _, _ = exploring
     coordinator._broadcast_stopped_once = AsyncMock()

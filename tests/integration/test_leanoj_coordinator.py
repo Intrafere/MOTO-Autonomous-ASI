@@ -1685,6 +1685,40 @@ class LeanOJCoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 leanoj_module.get_lean4_client = old_get_lean4_client  # type: ignore[assignment]
                 system_config.data_dir = old_data_dir
 
+    async def test_master_proof_edit_shortcut_is_rejected_before_lean(self) -> None:
+        request = _request()
+        old_data_dir = system_config.data_dir
+
+        class FakeLean:
+            async def check_proof(self, *_args, **_kwargs):
+                raise AssertionError("Lean must not run for a source-level shortcut")
+
+        old_get_lean4_client = leanoj_module.get_lean4_client
+        with tempfile.TemporaryDirectory() as tmpdir:
+            try:
+                system_config.data_dir = tmpdir
+                coordinator = await self._initialized_coordinator()
+                leanoj_module.get_lean4_client = lambda: FakeLean()  # type: ignore[assignment]
+
+                for needs_more_time in (True, False):
+                    result, feedback = await coordinator._check_master_proof_edit_before_persist(  # type: ignore[attr-defined]
+                        request,
+                        lean_code=f"{request.lean_template}\n\nexample : 2 + 2 = 4 := by native_decide",
+                        needs_more_time=needs_more_time,
+                        attempt_number=1,
+                        reasoning="shortcut",
+                        final_solver_metadata={},
+                        control_generation=0,
+                    )
+
+                    self.assertFalse(result.success)
+                    self.assertEqual(feedback, "")
+                    self.assertIn("PROOF SOLVER FORBIDDEN PROOF DEVICE", result.error_output)
+                    self.assertIn("native_decide", result.error_output)
+            finally:
+                leanoj_module.get_lean4_client = old_get_lean4_client  # type: ignore[assignment]
+                system_config.data_dir = old_data_dir
+
     async def test_unrelated_final_placeholder_scaffold_is_not_saved(self) -> None:
         request = _request()
         old_data_dir = system_config.data_dir

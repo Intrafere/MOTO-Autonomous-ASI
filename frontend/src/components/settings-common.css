@@ -204,6 +204,45 @@
   border-width: 2px;
 }
 
+/* A role Start refused (missing model or bad limits) glows red until fixed. */
+.submitter-config-section.role-config-card--invalid {
+  border-color: rgba(255, 77, 77, 0.85);
+  box-shadow: 0 0 0 1px rgba(255, 77, 77, 0.55), 0 0 14px rgba(255, 77, 77, 0.45);
+  animation: settings-invalid-pulse 2s ease-in-out infinite;
+}
+
+.settings-row select.settings-field--invalid,
+.settings-row input.settings-field--invalid {
+  border-color: #ff4d4d;
+  box-shadow: 0 0 0 1px #ff4d4d, 0 0 10px rgba(255, 77, 77, 0.6);
+}
+
+.settings-issues-banner {
+  border: 1px solid rgba(255, 77, 77, 0.8);
+  background: rgba(255, 77, 77, 0.12);
+  color: #ffb3b3;
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1.5rem;
+  box-shadow: 0 0 12px rgba(255, 77, 77, 0.35);
+}
+
+.settings-issues-banner ul {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+
+@keyframes settings-invalid-pulse {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(255, 77, 77, 0.55), 0 0 8px rgba(255, 77, 77, 0.35); }
+  50% { box-shadow: 0 0 0 1px rgba(255, 77, 77, 0.75), 0 0 18px rgba(255, 77, 77, 0.6); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .submitter-config-section.role-config-card--invalid {
+    animation: none;
+  }
+}
+
 /* Card header */
 .card-header-row {
   display: flex;

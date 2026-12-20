@@ -25,6 +25,8 @@ class WorkflowStartGuard:
         self._active_lease: WorkflowLease | None = None
         self._generation = 0
         self._commit_observers: list[Callable[[str], None]] = []
+        # Set while Save & Restart closes the backend: new starts are refused.
+        self.start_block_reason: str = ""
 
     def add_commit_observer(self, observer: Callable[[str], None]) -> None:
         """Call ``observer(owner)`` after each committed workflow start."""

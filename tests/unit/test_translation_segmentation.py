@@ -403,6 +403,7 @@ def test_fields_profile_protects_only_fenced_code():
         ),
         "novelty_reasoning": "Theorem (main) is new because no reference states it.",
         "novelty_group_claim": "",
+        "hypothesis_status_reason": "",
     }
     parts = [(name, fields[name]) for name in PROOF_TRANSLATION_FIELDS]
     plan = _assert_identity(PROFILE_FIELDS, parts)

@@ -104,8 +104,9 @@ and stops on its own only when an independent verification and an adversarial
 check agree the whole goal is solved (`moto director solution`). It may never
 stop on an open-ended goal and spends provider usage the whole time.
 `moto director status`, `review`, `stop-after-episode`, `keep-going`, and `stop`
-control it. A MOTO restart leaves the run stopped until the next Start unless it
-was started with `--resume-on-restart`.
+control it. `moto restart --yes` (Save & Restart) always continues the Director
+run. Any other MOTO restart leaves it stopped until the next Start unless it was
+started with `--resume-on-restart`.
 ## Starting workflows
 
 `moto <mode> start` reuses the settings from the last start of that workflow.
@@ -171,7 +172,8 @@ automatically if the stream drops; events sent while disconnected are missed.
 `moto proofs check aggregator` (or `compiler`, `brainstorm TOPIC_ID`,
 `paper PAPER_ID`) looks for new Lean proofs in that source; add `--loop` to keep
 going until 10 rounds in a row find nothing (`--empty-rounds N` changes that
-number; 0 keeps it going until you stop it). Then `moto proofs runs`,
+number; 0 keeps it going until you stop it). `--concurrent N` sets how many
+proof attempts run at once for that check only (0 = no limit). Then `moto proofs runs`,
 `moto proofs run ID [--activity]`, `moto proofs stop ID`.
 
 ## Fixing problems
@@ -205,7 +207,16 @@ as PDFs. Example: `moto api GET /api/auto-research/paper-history`.
   workflow by itself, and it relaunches MOTO even after `moto shutdown`. Run it
   only when the user wants 24/7 operation. `moto supervise --print-service`
   prints a Task Scheduler or systemd definition that runs it at logon or boot.
-- `moto update check`; `moto update apply --yes` installs an update (restart
-  MOTO afterwards with `moto shutdown` and `moto launch`).
+- `moto restart --yes --json` (Save & Restart) saves progress, restarts only
+  MOTO's backend, and resumes what was running: the workflow (including think and
+  Director runs) and every manual proof check, which keeps its round count. It
+  waits until MOTO is back (`--timeout`, default 600 s; `--no-wait` returns at
+  once) and exits 1 if anything did not resume. `moto restart --dry-run --json`
+  only shows what would resume. Model calls in progress are sent again, and a
+  call that was cut off may still be billed. Use it instead of `shutdown` plus
+  `launch` whenever work is running.
+- `moto update check`; `moto update apply --yes` installs an update (then
+  `moto restart --yes`, or `moto shutdown` and `moto launch` when the app's
+  packages changed).
 - `moto <mode> clear --yes` permanently erases that workflow's progress. Only do
   this when the user asked for it.

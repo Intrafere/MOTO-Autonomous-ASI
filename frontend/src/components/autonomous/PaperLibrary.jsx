@@ -1,5 +1,9 @@
 /**
  * PaperLibrary - Displays grid of completed papers.
+ *
+ * Without sessionId it shows the active Autonomous session. With sessionId
+ * (an earlier 24/7 Director episode) it shows that session through a
+ * session-bound api (makeSessionScopedAutonomousApi), with the same controls.
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import './AutonomousResearch.css';
@@ -25,7 +29,7 @@ import { getRuntimeDataPath } from '../../utils/runtimeConfig';
 import { viewedPdfMetadata } from '../../utils/translatedDownloads';
 import { websocket } from '../../services/websocket';
 
-const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities }) => {
+const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities, sessionId = '' }) => {
   const [expandedId, setExpandedId] = useState(null);
   const [expandedContent, setExpandedContent] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -46,7 +50,13 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
   const getCurrentSession = api?.getCurrentSession;
   const getPrunedPaperHistory = api?.getPrunedPaperHistory;
   const getPrunedHistoryPaper = api?.getPrunedHistoryPaper;
-  
+  const prunePapersBatch = api?.prunePapersBatch || autonomousAPI.prunePapersBatch;
+  const generatePaperCritique = api?.generatePaperCritique || autonomousAPI.generatePaperCritique;
+  const getPaperCritiques = api?.getPaperCritiques || autonomousAPI.getPaperCritiques;
+  // Proof checks on an earlier session name it in the source ("{session}:{paper}").
+  const proofSourceId = (paperId) => (sessionId ? `${sessionId}:${paperId}` : paperId);
+  const downloadPrefix = sessionId ? `${sessionId}_` : '';
+
   // Critique modal state
   const [critiqueModalOpen, setCritiqueModalOpen] = useState(false);
   const [critiquePaper, setCritiquePaper] = useState(null);
@@ -68,9 +78,11 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
     }
 
     try {
-      const sessionInfo = getCurrentSession
-        ? await getCurrentSession()
-        : { is_active: false, session_id: null };
+      const sessionInfo = sessionId
+        ? { is_active: true, session_id: sessionId }
+        : getCurrentSession
+          ? await getCurrentSession()
+          : { is_active: false, session_id: null };
       const activeSessionId = sessionInfo?.is_active && sessionInfo?.session_id
         ? sessionInfo.session_id
         : 'legacy';
@@ -85,7 +97,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
       setCurrentSessionId(null);
       setCurrentPrunedPapers([]);
     }
-  }, [getCurrentSession, getPrunedPaperHistory]);
+  }, [getCurrentSession, getPrunedPaperHistory, sessionId]);
 
   useEffect(() => {
     loadCurrentPrunedPapers();
@@ -94,7 +106,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
   const visiblePapers = useMemo(() => {
     const activePapers = (papers || []).map((paper) => ({
       ...paper,
-      session_id: paper.session_id || currentSessionId,
+      session_id: sessionId || paper.session_id || currentSessionId,
       is_pruned: false,
     }));
     const activeIds = new Set(activePapers.map((paper) => paper.paper_id));
@@ -107,7 +119,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
       const bTime = new Date(b.created_at || b.pruned_at || 0).getTime();
       return bTime - aTime;
     });
-  }, [papers, currentPrunedPapers, currentSessionId]);
+  }, [papers, currentPrunedPapers, currentSessionId, sessionId]);
 
   const eligibleTargets = useMemo(() => (
     visiblePapers
@@ -141,7 +153,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
     setBatchPruning(true);
     setBatchPruneMessage('');
     try {
-      const result = await autonomousAPI.prunePapersBatch(targets);
+      const result = await prunePapersBatch(targets);
       setSelectedPaperKeys(new Set());
       setBatchPruneMessage(`Pruned ${result.pruned_count ?? targets.length} selected ${targets.length === 1 ? 'paper' : 'papers'}.`);
       const refreshResults = await Promise.allSettled([onRefresh(), loadCurrentPrunedPapers()]);
@@ -170,11 +182,16 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
 
   useEffect(() => {
     const unsubscribeNovelProof = websocket.on('novel_proof_discovered', async (data) => {
-      if (
-        !expandedId ||
-        data.source_type !== 'paper' ||
-        data.source_id !== expandedId
-      ) {
+      if (!expandedId || data.source_type !== 'paper') {
+        return;
+      }
+      // An earlier session's paper matches only its own "{session}:{paper}"
+      // source, never the active session's paper with the same id.
+      const matchesExpanded = sessionId
+        ? data.source_id === proofSourceId(expandedId)
+          || (data.session_id === sessionId && data.source_id === expandedId)
+        : data.source_id === expandedId;
+      if (!matchesExpanded) {
         return;
       }
 
@@ -191,7 +208,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
     });
 
     return () => unsubscribeNovelProof();
-  }, [expandedId, getAutonomousPaper]);
+  }, [expandedId, getAutonomousPaper, sessionId]);
 
   const handleCardClick = async (paper) => {
     const paperId = paper.paper_id;
@@ -272,7 +289,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
     
     const download = downloadFor(
       expandedContent.content || '',
-      sanitizeFilename(`${paper.is_pruned ? 'pruned_' : ''}${paper.paper_id}_${paper.title}`),
+      sanitizeFilename(`${paper.is_pruned ? 'pruned_' : ''}${downloadPrefix}${paper.paper_id}_${paper.title}`),
     );
     downloadRawText(download.content, download.filename, expandedContent.outline || '');
   };
@@ -291,7 +308,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
       setProofCheckStarting(true);
       await queueManualProofCheck({
         sourceType: 'paper',
-        sourceId: paper.paper_id,
+        sourceId: proofSourceId(paper.paper_id),
         scope: 'autonomous',
         runMode,
         ...runOptions,
@@ -320,7 +337,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
 
     const download = downloadFor(
       expandedContent.content || '',
-      sanitizeFilename(`${paper.is_pruned ? 'pruned_' : ''}${paper.paper_id}_${paper.title}`),
+      sanitizeFilename(`${paper.is_pruned ? 'pruned_' : ''}${downloadPrefix}${paper.paper_id}_${paper.title}`),
     );
     const metadata = viewedPdfMetadata({
       title: expandedContent.title || paper.title,
@@ -372,6 +389,8 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
     setCritiqueModalOpen(true);
   };
 
+  // The parent counts the active session's pruned papers; an earlier session counts its own.
+  const prunedTotal = sessionId ? currentPrunedPapers.length : archivedCount;
   const activePaperCount = visiblePapers.filter((paper) => !paper.is_pruned).length;
   const prunedPaperCount = visiblePapers.filter((paper) => paper.is_pruned).length;
 
@@ -388,9 +407,9 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
           (WARNING: these may get auto pruned - back up anything you like)
         </div>
         <div className="paper-library-pruned-counter">
-          Pruned Papers: {archivedCount}
+          Pruned Papers: {prunedTotal}
         </div>
-        {archivedCount > 0 && api.deleteAllPrunedPapers && (
+        {prunedTotal > 0 && api.deleteAllPrunedPapers && (
           <div className="paper-library-pruned-actions">
             {deleteAllPrunedConfirm ? (
               <div className="delete-confirm-inline">
@@ -464,9 +483,9 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
         (WARNING: Any given paper may be pruned/deleted if the AI deems it to hurt the collective database quality — back up any paper you certainly want to save.)
       </div>
       <div className="paper-library-pruned-counter">
-        Pruned Papers: {archivedCount}
+        Pruned Papers: {prunedTotal}
       </div>
-      {archivedCount > 0 && api.deleteAllPrunedPapers && (
+      {prunedTotal > 0 && api.deleteAllPrunedPapers && (
         <div className="paper-library-pruned-actions">
           {deleteAllPrunedConfirm ? (
             <div className="delete-confirm-inline">
@@ -511,7 +530,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
         <ProofCheckModeModal
           sourceTitle={proofCheckTarget.title || proofCheckTarget.paper_id}
           sourceType="paper"
-          sourceId={proofCheckTarget.paper_id}
+          sourceId={proofSourceId(proofCheckTarget.paper_id)}
           busy={proofCheckStarting}
           error={proofActionMessage.startsWith('Failed') ? proofActionMessage : ''}
           onClose={() => setProofCheckTarget(null)}
@@ -602,7 +621,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
               <>
                 <div className="paper-actions">
                   {!paper.is_pruned && (() => {
-                    const proofCheckState = getSourceState('paper', paper.paper_id, 'autonomous');
+                    const proofCheckState = getSourceState('paper', proofSourceId(paper.paper_id), 'autonomous');
                     const proofCheckLabel = proofCheckState?.status === 'queued'
                       ? 'Queueing Proof Check...'
                       : proofCheckState?.status === 'running'
@@ -703,7 +722,7 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
                     <div className="paper-section">
                       <h4>Paper Content</h4>
                       <PaperProofViewer
-                        documentId={`paper:${paper.session_id || expandedContent.session_id || ''}:${paper.paper_id}`}
+                        documentId={`paper:${sessionId || paper.session_id || expandedContent.session_id || ''}:${paper.paper_id}`}
                         translationTitle={paper.title || ''}
                         // Placeholders (load failure, no content) are never sent for translation.
                         translationEnabled={Boolean(expandedContent.content) && !expandedContent.loadFailed}
@@ -735,10 +754,10 @@ const PaperLibrary = ({ papers, onRefresh, api, archivedCount = 0, capabilities 
         paperId={critiquePaper?.paper_id}
         paperTitle={critiquePaper?.title}
         onGenerateCritique={(customPrompt, validatorConfig) => 
-          autonomousAPI.generatePaperCritique(critiquePaper?.paper_id, customPrompt, validatorConfig)
+          generatePaperCritique(critiquePaper?.paper_id, customPrompt, validatorConfig)
         }
         onGetCritiques={() => 
-          autonomousAPI.getPaperCritiques(critiquePaper?.paper_id)
+          getPaperCritiques(critiquePaper?.paper_id)
         }
       />
     </div>

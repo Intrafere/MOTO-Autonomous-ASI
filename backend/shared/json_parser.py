@@ -19,6 +19,68 @@ from backend.shared.response_extraction import ReasoningFieldText
 logger = logging.getLogger(__name__)
 
 
+# A non-empty string closed with two quotes before a comma, brace, or bracket
+# (``"text."",``). The second quote opens a string that never closes, so the
+# quote count makes a finished reply look cut off. Empty strings (``"key": ""``,
+# ``[""``) and escaped quotes (``\\""``) are excluded.
+_DOUBLED_CLOSING_QUOTE = re.compile(r'(?<![:\[,\s\\])""(?=\s*[,}\]])')
+
+INCOMPLETE_JSON_QUOTE_ERROR = (
+    "JSON response is malformed: the reply ends with a closing brace or bracket, "
+    "but a string value is closed with two quotes (\"\") instead of one, so the "
+    "rest of the reply is read as an unclosed string. Close every string with exactly "
+    "one quote and escape any quote inside a string as \\\"."
+)
+
+
+def _looks_like_doubled_closing_quote(content: str) -> bool:
+    """True when an incomplete-looking reply finished writing but doubled a closing quote.
+
+    Output cut off at its token limit stops mid-text; a reply that ends with a
+    closing brace or bracket and contains a doubled closing quote was written to
+    the end, and only its quoting is wrong.
+    """
+    stripped = content.rstrip()
+    if not stripped.endswith(("}", "]")):
+        return False
+    return _DOUBLED_CLOSING_QUOTE.search(content) is not None
+
+
+def _raise_incomplete_json(
+    content: str,
+    *,
+    open_braces: int,
+    open_brackets: int,
+    in_string: bool,
+    detail: str = "",
+) -> None:
+    """Log and raise the error for JSON whose structure did not close.
+
+    A finished reply with a doubled closing quote gets its own message, so the
+    retry asks for correct quoting rather than shorter output.
+    """
+    counts = (
+        f"open_braces={open_braces}, open_brackets={open_brackets}, in_string={in_string}. "
+        f"Response length: {len(content)} chars."
+    )
+    if _looks_like_doubled_closing_quote(content):
+        logger.error(f"JSON QUOTE ERROR DETECTED: doubled closing quote. {counts} {detail}".rstrip())
+        raise ValueError(
+            f"{INCOMPLETE_JSON_QUOTE_ERROR} Response length: {len(content)} chars. "
+            "Raw content preview is withheld from retry prompts; use logs for diagnostics."
+        )
+    logger.error(
+        f"JSON TRUNCATION DETECTED: Incomplete JSON structure. {counts} "
+        f"Model hit max_tokens during generation. {detail}".rstrip()
+    )
+    raise ValueError(
+        f"JSON response truncated at max_tokens: incomplete structure with "
+        f"{open_braces} unclosed braces, {open_brackets} unclosed brackets, "
+        f"in_string={in_string}. Response length: {len(content)} chars. "
+        f"Model needs to generate more concise output that fits within token limits."
+    )
+
+
 RETRY_CONTEXT_EMPTY_PLACEHOLDER = "[previous output contained no reusable visible answer text]"
 
 
@@ -633,7 +695,8 @@ def sanitize_json_response(
     IMPORTANT: This function NO LONGER repairs truncated JSON. If the response
     is incomplete (unclosed braces/brackets/strings or trailing newline spam),
     it raises ValueError. Agents handle this by retrying with feedback asking
-    for more concise output.
+    for more concise output, or, when a finished reply only doubled a closing
+    quote, for correct quoting.
     
     Args:
         raw_content: Raw string from LLM
@@ -817,16 +880,12 @@ def sanitize_json_response(
                     if last_complete > json_start:
                         last_complete_context = f"Last completed property at char {last_complete}: ...{repr(content[max(0,last_complete-50):last_complete+50])}..."
                     
-                    logger.error(
-                        f"JSON TRUNCATION DETECTED: Model hit max_tokens during generation. "
-                        f"Response has {brace_count} unclosed braces, in_string={in_string}. "
-                        f"Response length: {len(content)} chars. {last_complete_context}"
-                    )
-                    raise ValueError(
-                        f"JSON response truncated at max_tokens: {brace_count} unclosed braces, "
-                        f"in_string={in_string}, response length {len(content)} chars. "
-                        f"Model needs to generate more concise output that fits within token limits. "
-                        "Raw content preview is withheld from retry prompts; use logs for diagnostics."
+                    _raise_incomplete_json(
+                        content,
+                        open_braces=brace_count,
+                        open_brackets=0,
+                        in_string=in_string,
+                        detail=last_complete_context,
                     )
             
             elif start_char == '[':
@@ -865,15 +924,11 @@ def sanitize_json_response(
                     logger.debug(f"Extracted first JSON array (truncated from {original_length} to {end_pos} chars)")
                 elif end_pos == -1 and bracket_count > 0:
                     # JSON array was never closed - model hit max_tokens
-                    logger.error(
-                        f"JSON TRUNCATION DETECTED: Model hit max_tokens during generation. "
-                        f"Response has {bracket_count} unclosed brackets, in_string={in_string}. "
-                        f"Response length: {len(content)} chars."
-                    )
-                    raise ValueError(
-                        f"JSON response truncated at max_tokens: {bracket_count} unclosed brackets, "
-                        f"in_string={in_string}, response length {len(content)} chars. "
-                        f"Model needs to generate more concise output that fits within token limits."
+                    _raise_incomplete_json(
+                        content,
+                        open_braces=0,
+                        open_brackets=bracket_count,
+                        in_string=in_string,
                     )
         
         except Exception as e:
@@ -956,16 +1011,11 @@ def sanitize_json_response(
     
     # If JSON structure is incomplete, raise error
     if open_braces != 0 or open_brackets != 0 or in_string:
-        logger.error(
-            f"JSON TRUNCATION DETECTED: Incomplete JSON structure. "
-            f"open_braces={open_braces}, open_brackets={open_brackets}, in_string={in_string}. "
-            f"Response length: {len(content)} chars. Model hit max_tokens during generation."
-        )
-        raise ValueError(
-            f"JSON response truncated at max_tokens: incomplete structure with "
-            f"{open_braces} unclosed braces, {open_brackets} unclosed brackets, "
-            f"in_string={in_string}. Response length: {len(content)} chars. "
-            f"Model needs to generate more concise output that fits within token limits."
+        _raise_incomplete_json(
+            content,
+            open_braces=open_braces,
+            open_brackets=open_brackets,
+            in_string=in_string,
         )
     
     # STEP 5a: Pre-escape DANGEROUS LaTeX commands that start with valid JSON escape characters

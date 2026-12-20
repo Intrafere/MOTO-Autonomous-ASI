@@ -14,6 +14,14 @@
   padding: 1rem;
 }
 
+.proof-library .proof-library-group-actions {
+  display: flex;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 1rem;
+}
+
 /* ProofLibrary.css - Proof-specific overrides for the FinalAnswerLibrary layout */
 
 .proof-library .library-header h2 {

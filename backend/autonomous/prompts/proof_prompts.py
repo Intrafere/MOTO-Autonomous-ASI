@@ -256,7 +256,7 @@ def format_failure_hints_for_injection(
 
     lines = [
         "=== OPEN PROOF TARGETS LEAN 4 COULD NOT YET CLOSE ===",
-        "[These are recent proof targets Lean 4 could not close within their attempt budget. Retry the same target only with stronger assumptions, a clearer theorem statement, or a corrected formalization strategy that gives it a reasonable chance of success; otherwise contribute a genuinely novel intermediate result that resolves the blocker and can realistically be proved. Do NOT downshift to routine helpers, standard facts, or easy local facts.]",
+        "[These are recent proof targets Lean 4 could not close within their attempt budget. Retry the same target only with a clearer theorem statement, a corrected formalization strategy, or an added assumption that can still hold in the open case, when that gives it a reasonable chance of success. Never add assumptions that contradict each other or restrict the target to a case that is already solved: Lean 4 accepts such a theorem, but it proves nothing new. Otherwise contribute a genuinely novel intermediate result that resolves the blocker and can realistically be proved. Do NOT downshift to routine helpers, standard facts, or easy local facts.]",
         "",
     ]
     for index, hint in enumerate(hints, start=1):
@@ -265,6 +265,9 @@ def format_failure_hints_for_injection(
         expected_novelty_tier = ""
         novelty_rationale = ""
         suggested_targets: list[str] = []
+        theorem_id = str(
+            hint.get("theorem_id", "") if isinstance(hint, dict) else getattr(hint, "theorem_id", "")
+        )
         if isinstance(hint, dict):
             theorem_statement = str(hint.get("theorem_statement", "")).strip()
             error_summary = str(hint.get("error_summary", "")).strip()
@@ -296,7 +299,8 @@ def format_failure_hints_for_injection(
                 "non-novel easier lemma."
             )
         lines.append(
-            f"OPEN TARGET {index}: {_truncate_text(theorem_statement or '[unnamed theorem]', 180)}"
+            f"OPEN TARGET {index}: "
+            f"{_truncate_text(theorem_statement or '[unnamed theorem]', 400 if theorem_id.startswith('hypothesis_check_') else 180)}"
         )
         target_id = open_proof_target_id(hint) if include_target_ids else ""
         if target_id:
@@ -305,7 +309,12 @@ def format_failure_hints_for_injection(
             [
                 f"Expected novelty tier: {expected_novelty_tier or '[unknown]'}",
                 f"Novelty rationale: {_truncate_text(novelty_rationale or '[not recorded]', 200)}",
-                f"Lean 4 failure summary: {_truncate_text(error_summary or '[no summary available]', 200)}",
+                (
+                    "Not a Lean failure. Why its hypotheses fail: "
+                    f"{_truncate_text(error_summary or '[no reason recorded]', 300)}"
+                    if theorem_id.startswith("hypothesis_check_")
+                    else f"Lean 4 failure summary: {_truncate_text(error_summary or '[no summary available]', 200)}"
+                ),
                 f"Lean blocker clues: {', '.join(suggested_targets[:6]) if suggested_targets else '[none identified]'}",
             ]
         )
@@ -401,7 +410,7 @@ _MASTER_ONLY_BUDGET_BULLET = """- LEAN 4 ATTEMPT BUDGET: every selected target i
 
 _MASTER_ONLY_DIRECT_BULLET = """- Direct solutions take priority whenever every step of a credible route to them is plausibly provable, directly or through further expansion. When no such route to a direct target is visible, select its strongest genuinely novel piece that has one instead: a decisive step, reduction, obstruction, or indirect result that moves toward the full solution."""
 
-_MASTER_PROOF_VALIDATION_PARAGRAPH = """An entry whose proposal_kind is "master_proof" is one large theorem that will be proved through a scaffold of many supporting steps. Review it holistically: judge the novelty of the master theorem as a whole, exactly once. Its supporting steps are not proposed theorems and need no novelty of their own; never reject a master proof because steps along its route would be standard, routine, or known results.
+_MASTER_PROOF_VALIDATION_PARAGRAPH = """An entry whose proposal_kind is "master_proof" is one large theorem that will be proved through a scaffold of many supporting steps. Review it holistically: judge the novelty of the master theorem as a whole, exactly once. Its supporting steps are not proposed theorems and need no novelty of their own; never reject a master proof because steps along its route would be standard, routine, or known results. The master theorem's own hypotheses are not supporting steps: apply the conditional-entry check above to the master theorem as stated.
 
 """
 
@@ -438,6 +447,7 @@ PROOF_IDENTIFICATION_THEOREM_SCHEMA = ObjectSchema(
         KeySpec("prompt_relevance_rationale", repairable=True),
         KeySpec("novelty_rationale", repairable=True),
         KeySpec("why_not_standard_known_result", repairable=True),
+        KeySpec("hypothesis_liveness_rationale", required=False, repairable=True),
         KeySpec("retry_open_target_id", required=False),
         KeySpec("proposal_kind", required=False),
     ),
@@ -464,6 +474,8 @@ PROOF_NOVELTY_RESPONSE_SCHEMA = ObjectSchema(
         KeySpec("novelty_scope", required=False),
         KeySpec("group_claim", required=False, repairable=True),
         KeySpec("group_proof_ids", required=False, value_type="list"),
+        KeySpec("hypothesis_status", required=False),
+        KeySpec("hypothesis_status_reason", required=False, repairable=True),
     ),
 )
 
@@ -516,6 +528,7 @@ def build_proof_identification_prompt(
       "prompt_relevance_rationale": "why proving this would directly solve, solve toward, or plausibly help solve the user prompt",
       "novelty_rationale": "why this is new knowledge rather than a known-knowledge base entry",
       "why_not_standard_known_result": "why this is not merely a textbook/Mathlib/routine helper result",
+      "hypothesis_liveness_rationale": "for a conditional theorem, why its hypotheses can hold in the open case and do not reduce to an already-solved case; empty for an unconditional theorem",
       "retry_open_target_id": ""__PROPOSAL_KIND__
     }
   ]
@@ -558,6 +571,7 @@ Rules:
 - Return every novel prompt-relevant theorem worth attempting, including incremental or indirect steps. A theorem is worth attempting only when it has a reasonable chance of being fully proved within the Lean 4 attempt budget.
 - For each candidate, set expected_novelty_tier to one of: major_mathematical_discovery, mathematical_discovery, novel_variant, novel_formulation.
 - For each candidate, include prompt_relevance_rationale, novelty_rationale, and why_not_standard_known_result. The prompt_relevance_rationale must explicitly say whether the candidate directly solves the USER RESEARCH PROMPT or how it builds toward solving it. If you cannot explain that, or cannot explain why it is not merely standard known mathematics, reject it.
+- CONDITIONAL CANDIDATES: a theorem of the form "if hypothesis H holds, then the result follows" is valuable only if H can hold in the case that is still open. Lean 4 accepts an implication whose hypotheses contradict each other, or hold only in an already-solved case, but such a theorem proves nothing new. A theorem is conditional when it adds a hypothesis the user's problem does not grant; hypotheses that only set up the problem's own objects and standing assumptions do not make it conditional. A theorem whose conclusion is False or a negation (an impossibility, obstruction, or counterexample result) is not conditional: the premises it refutes are its subject. For every conditional candidate, set hypothesis_liveness_rationale to why its hypotheses can hold in the open case and why they do not reduce to an already-solved case. Never propose a conditional candidate whose hypotheses contradict each other or restrict it to a solved case. When the same result has a reasonable chance of being fully proved within the Lean 4 attempt budget without the added hypothesis, propose the unconditional version instead: a conditional theorem whose hypotheses are not shown to hold is never rated as if they held, so it can rate below the same result proved outright. For an unconditional candidate, set hypothesis_liveness_rationale to an empty string.
 - Welcome bold or speculative claims only when they are prompt-relevant -- if the source proposes something ambitious that has a reasonable chance of being fully proved within the budget with the right formalization, extract it. The downstream formalization agent will not narrow a selected statement, so state each candidate at the strength you expect Lean 4 to accept. When only part of an ambitious claim is realistically provable, extract that genuinely novel part as its own candidate.
 - Use theorem IDs that are stable strings such as "thm_1", "thm_2", etc.
 - If a candidate retries an OPEN PROOF TARGET -- the same target with a materially different formalization -- set retry_open_target_id to that target's Target ID. Otherwise set it to an empty string. A genuinely novel piece of an open target is a new candidate, not a retry.
@@ -604,6 +618,8 @@ def build_proof_candidate_list_validation_prompt(
     return f"""You are the independent Validator for a proposed list of Lean 4 proof targets.
 
 Review novelty without using private MOTO proof history or treating program-local firsts as novel. Assess every proposed theorem independently against public, standard, textbook, and Mathlib knowledge. A theorem is approvable when its mathematical content is plausibly new or novel and it may eventually lead, directly or indirectly, to a solution of the user's objective. Novel intermediate or stepping-stone results qualify; do not reject a novel theorem merely because it does not solve the objective by itself. Reject standard results, routine helpers, minor reformulations, local formalizations, proof-engineering glue, and results with no plausible path toward the user's objective.
+
+Also check every conditional entry: one whose statement adds a hypothesis the user's problem does not grant, beyond setting up the problem's own objects and standing assumptions. A theorem whose conclusion is False or a negation (an impossibility, obstruction, or counterexample result) is not conditional: the premises it refutes are its subject. Lean 4 accepts an implication whose hypotheses contradict each other, or hold only in an already-solved case, but such a theorem adds nothing. Use "reject_not_novel" for a conditional entry when its hypotheses visibly contradict each other or the problem's setting, when they visibly reduce it to a case that is already solved, or when its hypothesis_liveness_rationale gives no credible reason they can hold in the open case; say which of these applies in its reasoning. Judge a conditional entry whose hypotheses can plausibly hold in the open case on its other merits: conditional results are valuable and must not be rejected for being conditional.
 
 {master_proof_review_block}Return exactly one result for every theorem_id below, in the same order, with no duplicate, missing, or extra IDs. Use decision "approve_novel" or "reject_not_novel". Give a specific novelty reason for each result. The feedback must concisely explain what a regenerated complete list should fix; if all entries are approved, state why the list is suitable for proof attempts. Do not decide the aggregate list outcome in prose; deterministic code owns that decision.
 
@@ -998,15 +1014,40 @@ A prior generation reached the provider output limit. Return only the minimal fa
 """
 
 
+def _format_hypothesis_probe_note(hypothesis_probe: str, theorem_name: str) -> str:
+    """Describe the automatic Lean hypothesis check to the novelty validator."""
+    name = f"`{theorem_name}`" if theorem_name else "the main theorem"
+    if hypothesis_probe == "contradictory":
+        return (
+            f"Lean 4 proved that the hypotheses of {name} contradict each other. "
+            'Set hypothesis_status to "contradictory".'
+        )
+    if hypothesis_probe == "not_shown":
+        return (
+            f"An automatic Lean 4 check could not show that the hypotheses of {name} contradict "
+            "each other. The check only tries a few automatic tactics, so it does not show that "
+            "the hypotheses can hold."
+        )
+    if hypothesis_probe == "not_applicable":
+        return (
+            f"The automatic Lean 4 check found no hypotheses to test in {name}, or its "
+            "conclusion is itself False (an impossibility result)."
+        )
+    return "No automatic Lean 4 hypothesis check was run."
+
+
 def build_proof_novelty_prompt(
     user_prompt: str,
     theorem_statement: str,
     lean_code: str,
     existing_novel_proofs: str,
     verified_group_candidates: str = "",
+    hypothesis_probe: str = "",
+    probed_theorem_name: str = "",
 ) -> str:
     """Ask the validator to classify a Lean-verified theorem into one of five novelty tiers."""
     user_prompt, _verified_proof_context_block = _prepare_user_prompt_context(user_prompt)
+    probe_note = _format_hypothesis_probe_note(hypothesis_probe, probed_theorem_name)
     return f"""The supplied LEAN 4 CODE has already been accepted by Lean 4 without errors. The declarations it contains are formally verified and mathematically valid.
 
 Your ONLY task: inspect those verified Lean 4 declarations and assign a novelty tier to the mathematical result they actually establish, based on the criteria below.
@@ -1054,12 +1095,29 @@ Rules:
 - A theorem does not inherit the significance of an open problem merely because it is a useful lemma, branch, reduction, obstruction, formalization, or failed-route result within a project aimed at that problem.
 - For "group", derive the combined claim solely from the current verified Lean declarations and the specifically cited verified candidates. List every supporting proof ID needed for that claim in group_proof_ids and state the exact combined theorem-level contribution in group_claim. Every listed ID must come from VERIFIED GROUP CANDIDATES. Do not list loosely related proofs.
 - Use "standalone" with an empty group_proof_ids list and empty group_claim when the supplied candidates are insufficient to establish a stronger combined result.
-- Choose the single best-fitting tier. When a proof could fit multiple tiers, choose the highest applicable one.
+- Choose the single best-fitting tier. When a proof falls between two tiers, choose the lower one unless you can name the specific new content that meets the higher tier's definition.
 - Consider the research prompt context. A textbook-standard result does NOT qualify as "novel_formulation" merely because this program has not stored or mechanized it before; the exact formulation/formalization must be absent from standard references and Mathlib and be citable beyond this run.
 - Do not assign a high novelty tier to a theorem that is mathematically interesting but irrelevant to the USER RESEARCH PROMPT.
 - Do not reward building a general verified background library. Novelty must be prompt-directed, not merely formalized known knowledge.
-- Err toward recognizing higher tiers for results that required multi-step reasoning, non-trivial formalization work, or original proof strategy.
+- Rate what is mathematically new, not how much work it took. Proof length, many steps, or Lean formalization effort alone never raise a tier above "novel_formulation". A non-routine formulation or Lean mechanization that meets the "novel_formulation" definition still earns it, even when the underlying result is known.
+- Before assigning "mathematical_discovery" or higher, name the closest known theorem in reasoning, say what the Lean result proves beyond it, and say why a specialist could not get it by routinely combining standard results. If you cannot, assign a lower tier.
 - In reasoning, identify the concrete result established by the Lean code for standalone scope, or the exact verified combined contribution for group scope, and explain why that actual result warrants the selected tier.
+
+HYPOTHESIS STATUS (choose exactly one, separately from the tier):
+Lean 4 accepts an implication whose hypotheses contradict each other, or hold only in an already-solved case, so a verified "if H then the result" theorem can add nothing. Judge whether the main theorem's hypotheses can hold where the user's problem is still open.
+- "unconditional": the theorem adds no hypothesis the user's problem does not grant. Hypotheses that only set up the problem's own objects and standing assumptions do not count. A theorem whose conclusion is False or a negation (an impossibility, obstruction, or counterexample result) is not conditional: the premises it refutes are its subject.
+- "shown_live": the theorem is conditional, and the Lean code, the verified group candidates, a standard published result, or a concrete example you give shows its hypotheses hold in at least one case that is still open. Check an example against every hypothesis, including structure fields, and state it in hypothesis_status_reason.
+- "unverified": the theorem is conditional, and its hypotheses may hold in the open case, but nothing supplied shows that they do.
+- "reduces_to_solved": the hypotheses can hold only in a case that is already solved, for example because they force a size, range, or special case whose answer is known. Name that solved result or case in hypothesis_status_reason.
+- "contradictory": the hypotheses cannot all hold, so the theorem is vacuous. Give the concrete reason in hypothesis_status_reason.
+Rating rules for the hypothesis status:
+- For "reduces_to_solved" or "contradictory", set novelty_tier to "not_novel" with standalone scope: the conclusion adds nothing new where the problem is open. The proof is still kept; only its rating changes.
+- For "unverified", rate the conclusion's content as usual, but never as if its hypotheses were known to hold, and say in reasoning that they are unverified.
+- Check whether any hypothesis, or any field of a structure the theorem takes, supplies the hard step: the conclusion itself, its contrapositive, or the key bound or closure property. If one does, name it in reasoning and rate only what the proof adds beyond it. If only routine steps remain, use "not_novel".
+- Use "reduces_to_solved" or "contradictory" only with a concrete reason in hypothesis_status_reason; when unsure, use "unverified". Conditional results whose hypotheses can hold are valuable and must not be downgraded for being conditional.
+
+LEAN HYPOTHESIS CHECK:
+{probe_note}
 
 USER RESEARCH PROMPT:
 {user_prompt}
@@ -1073,7 +1131,7 @@ LEAN 4 CODE:
 VERIFIED GROUP CANDIDATES FROM THIS RUN:
 {verified_group_candidates or "[None. The result must be ranked standalone.]"}
 
-{_json_only_footer('{"novelty_tier": "mathematical_discovery", "reasoning": "brief explanation tied to the selected scope", "novelty_scope": "standalone", "group_claim": "", "group_proof_ids": []}')}
+{_json_only_footer('{"novelty_tier": "<one of the five tiers>", "reasoning": "brief explanation tied to the selected scope", "novelty_scope": "standalone", "group_claim": "", "group_proof_ids": [], "hypothesis_status": "unconditional", "hypothesis_status_reason": ""}')}
 """
 
 
@@ -1098,6 +1156,12 @@ If the code proves only a weakened, narrower, routine, trivial, or unrelated res
 accurate natural-language description of what Lean verified. If the code is a
 routine identity, `True`, or unrelated lemma, still describe the actual theorem
 so the novelty classifier can rank it as trivial/not_novel.
+
+A hypothesis in the Lean theorem that the intended candidate does not state,
+and that its own setting and standing assumptions do not already imply,
+narrows the claim: set `matches_intended` to false, set
+`relationship_to_candidate` to `weakened`, and name each added hypothesis in
+`downshift_reason`.
 
 USER RESEARCH PROMPT:
 {user_prompt}

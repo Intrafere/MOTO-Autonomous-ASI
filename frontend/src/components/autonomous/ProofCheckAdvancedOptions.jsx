@@ -1,10 +1,13 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import HelpTooltip from '../HelpTooltip';
+import UsageLevelBadge from '../UsageLevelBadge';
 import CloudProviderModelErrors from '../CloudProviderModelErrors';
 import { RoleModelEditor } from '../RoleModelEditor';
 import useRoleModelChoices, { sameModelRoute, shouldAutoFillRole } from '../../hooks/useRoleModelChoices';
+import { MAX_CONCURRENT_PROOF_ATTEMPTS } from '../../utils/proofRuntimeSettings';
 import {
   DEFAULT_EMPTY_ROUND_LIMIT,
+  parseRunConcurrencyInput,
   PROOF_RUN_MODEL_TITLE,
   PROOF_RUN_VALIDATOR_TITLE,
 } from '../../utils/proofRunOverrides';
@@ -16,17 +19,23 @@ const VALIDATOR_LOG_CONTEXT = 'proof check validator model';
 export const DIFFERENT_MODEL_HELP = 'Runs this proof check with the model you choose here instead of your '
   + 'Rigor & Proofs model. It writes the proof candidates and the Lean proofs, and proposes any pruning, for '
   + 'every round of this run only; your saved settings do not change. The Assistant and any backup proof models keep '
-  + 'their usual settings, and so does the Validator unless you change it below. The card starts from your current proof model.';
+  + 'their usual settings, and so does the Validator unless you change it below. The card starts from your current proof model with Supercharge off.';
 
 export const DIFFERENT_VALIDATOR_HELP = 'Runs this proof check with the Validator model you choose here instead of '
   + 'your usual Validator. It reviews each candidate list before Lean runs, checks verified proofs for integrity '
   + 'and novelty, reviews master proof scaffold changes, and approves or rejects any pruning, for every round of '
-  + 'this run only; your saved settings do not change. The card starts from your current Validator model.';
+  + 'this run only; your saved settings do not change. The card starts from your current Validator model with Supercharge off.';
 
 export const EMPTY_ROUND_LIMIT_HELP = 'A continuous run ends on its own after this many rounds in a row find no '
   + `new proof candidates (default ${DEFAULT_EMPTY_ROUND_LIMIT}). Any round that finds a candidate starts the `
   + 'count again. Enter 0 for no limit: the loop then keeps searching until you press Stop. '
   + 'It only applies to Run Rounds on Loop With Pruning, so changing it selects that mode.';
+
+export const RUN_CONCURRENCY_HELP = 'How many proof candidates this run attempts at once, in every round, '
+  + 'instead of your saved Concurrent Proof Attempts setting. Leave it blank to use the saved setting; '
+  + 'enter 0 for no limit (every approved candidate starts together). Master proof steps use the same limit. '
+  + 'More at once finishes rounds sooner but uses more model calls and memory at the same time. '
+  + 'Your saved setting does not change.';
 
 // Model card for this run's proof model: same RoleModelEditor and model lists as the
 // settings panels; choosing an OpenRouter or cloud model fills its limits from metadata.
@@ -118,6 +127,9 @@ export default function ProofCheckAdvancedOptions({
   onValidatorLimitsLoadingChange,
   emptyRoundText,
   onEmptyRoundTextChange,
+  concurrencyText = '',
+  savedConcurrency = null,
+  onConcurrencyTextChange,
   disabled = false,
 }) {
   const fieldId = useId();
@@ -131,6 +143,13 @@ export default function ProofCheckAdvancedOptions({
   }, [useDifferentValidator]);
   const loopMode = mode === 'loop_with_pruning';
   const emptyRoundHintId = `${fieldId}-empty-rounds-hint`;
+  const concurrencyHintId = `${fieldId}-concurrency-hint`;
+  const concurrencyUsageId = `${fieldId}-concurrency-usage`;
+  const runConcurrency = parseRunConcurrencyInput(concurrencyText);
+  const effectiveConcurrency = runConcurrency === null ? savedConcurrency : runConcurrency;
+  const savedLabel = savedConcurrency === null
+    ? 'your saved setting'
+    : `your saved setting (${savedConcurrency === 0 ? 'no limit' : savedConcurrency})`;
 
   return (
     <div className="proof-check-mode-modal__advanced-body">
@@ -229,6 +248,42 @@ export default function ProofCheckAdvancedOptions({
         {loopMode
           ? '0 = unlimited: the loop runs until you press Stop.'
           : 'Applies to Run Rounds on Loop With Pruning; changing it selects that mode.'}
+      </small>
+
+      <div className="proof-check-mode-modal__advanced-row">
+        <label htmlFor={`${fieldId}-concurrency`}>Concurrent proof attempts for this run</label>
+        <HelpTooltip
+          label="About concurrent proof attempts for this run"
+          anchorClassName="help-tooltip-anchor--inline"
+          useFixedPosition
+        >
+          {RUN_CONCURRENCY_HELP}
+        </HelpTooltip>
+        {Number.isInteger(effectiveConcurrency) && (
+          <UsageLevelBadge
+            id={concurrencyUsageId}
+            featureId="proofs.concurrent_attempts"
+            context={{ count: effectiveConcurrency }}
+          />
+        )}
+        <input
+          id={`${fieldId}-concurrency`}
+          className="proof-check-mode-modal__empty-rounds"
+          type="number"
+          min={0}
+          max={MAX_CONCURRENT_PROOF_ATTEMPTS}
+          step={1}
+          inputMode="numeric"
+          value={concurrencyText}
+          placeholder={savedConcurrency === null ? 'Saved' : String(savedConcurrency)}
+          disabled={disabled}
+          aria-describedby={`${concurrencyHintId}${Number.isInteger(effectiveConcurrency) ? ` ${concurrencyUsageId}` : ''}`}
+          title={RUN_CONCURRENCY_HELP}
+          onChange={(event) => onConcurrencyTextChange?.(event.target.value)}
+        />
+      </div>
+      <small id={concurrencyHintId} className="proof-check-mode-modal__advanced-hint">
+        {`Blank uses ${savedLabel}. 0 = no limit.`}
       </small>
     </div>
   );

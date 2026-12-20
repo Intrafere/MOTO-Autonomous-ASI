@@ -1090,7 +1090,7 @@ class ProviderErrorRouteIdentityTests(IsolatedAsyncioTestCase):
         reset_at = int(self.manager.get_provider_cooldown(provider)["cooldown_until"])
 
         async def expire_cooldown(_seconds: float, _should_stop=None) -> bool:
-            self.manager._oauth_provider_cooldowns[provider]["cooldown_until"] = int(time.time()) - 1
+            self.manager._provider_cooldowns[provider]["cooldown_until"] = int(time.time()) - 1
             return True
 
         self.sleep.side_effect = expire_cooldown
@@ -1244,7 +1244,7 @@ class ProviderErrorRouteIdentityTests(IsolatedAsyncioTestCase):
         self._use_workflow_owner("manual_compiler")
         self._configure_role("compiler_writer", provider="xai_grok_oauth", model="grok-test")
         reset_at = int(time.time()) + 300
-        self.manager._oauth_provider_cooldowns["xai_grok_oauth"] = {
+        self.manager._provider_cooldowns["xai_grok_oauth"] = {
             "provider": "xai_grok_oauth",
             "cooldown_until": reset_at,
             "resets_at": reset_at,
@@ -1261,7 +1261,7 @@ class ProviderErrorRouteIdentityTests(IsolatedAsyncioTestCase):
         )
 
         async def expire_cooldown(_seconds: float, _should_stop=None) -> bool:
-            self.manager._oauth_provider_cooldowns["xai_grok_oauth"]["cooldown_until"] = (
+            self.manager._provider_cooldowns["xai_grok_oauth"]["cooldown_until"] = (
                 int(time.time()) - 1
             )
             return True

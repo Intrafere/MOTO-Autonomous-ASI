@@ -1,5 +1,6 @@
 import { loadModelCache, getModelApiId } from './modelCache';
 import { CLOUD_ACCESS_PROVIDERS } from './oauthProviders';
+import { migrateStoredRecommendedModels } from './recommendedModelMigration';
 import { normalizeRoleTemperature } from './roleTemperature';
 import { normalizeRoleMaxCallSeconds } from './roleMaxCallTime';
 import {
@@ -57,7 +58,14 @@ export const RECOMMENDED_PROFILE_KEYS = [
   RECOMMENDED_LAB_FAST_PROFILE_KEY,
   RECOMMENDED_LAB_MAX_PROFILE_KEY,
 ];
+// OpenRouter "~...-latest" aliases always route to the newest model in their family,
+// so these profiles never go stale. Models with no alias name their newest version.
 const CLAUDE_OPUS_LATEST_MODEL = '~anthropic/claude-opus-latest';
+const GEMINI_PRO_LATEST_MODEL = '~google/gemini-pro-latest';
+const DEEPSEEK_PRO_LATEST_MODEL = '~deepseek/deepseek-pro-latest';
+const GPT_SOL_LATEST_MODEL = '~openai/gpt-sol-latest';
+const GPT_SOL_PRO_MODEL = 'openai/gpt-6.2-sol-pro';
+const GROK_LATEST_MODEL = '~x-ai/grok-latest';
 const LEGACY_WRITER_SNAKE_PREFIX = ['high', 'context'].join('_');
 const LEGACY_WRITER_PROFILE_KEY = ['high', 'Context'].join('');
 
@@ -139,12 +147,12 @@ const GEMINI_FLASH_LATEST_PROFILE_CONFIG = {
   maxOutputTokens: 65536,
 };
 
-const MINIMAX_M3_PROFILE_CONFIG = {
-  modelId: 'minimax/minimax-m3',
+const MINIMAX_M4_PROFILE_CONFIG = {
+  modelId: 'minimax/minimax-m4',
   provider: 'openrouter',
   openrouterProvider: null,
   lmStudioFallbackId: null,
-  contextWindow: 1048576,
+  contextWindow: 1000000,
   maxOutputTokens: 131072,
 };
 
@@ -266,7 +274,7 @@ export const RECOMMENDED_PROFILES = {
     numSubmitters: 3,
     submitters: [
       {
-        modelId: 'google/gemini-3.1-pro-preview',
+        modelId: GEMINI_PRO_LATEST_MODEL,
         provider: 'openrouter',
         openrouterProvider: null,
         lmStudioFallbackId: null,
@@ -274,10 +282,10 @@ export const RECOMMENDED_PROFILES = {
         maxOutputTokens: 65500,
       },
       {
-        ...MINIMAX_M3_PROFILE_CONFIG,
+        ...MINIMAX_M4_PROFILE_CONFIG,
       },
       {
-        modelId: 'deepseek/deepseek-v4-pro',
+        modelId: DEEPSEEK_PRO_LATEST_MODEL,
         provider: 'openrouter',
         openrouterProvider: null,
         lmStudioFallbackId: null,
@@ -286,10 +294,10 @@ export const RECOMMENDED_PROFILES = {
       },
     ],
     validator: {
-      ...MINIMAX_M3_PROFILE_CONFIG,
+      ...MINIMAX_M4_PROFILE_CONFIG,
     },
     writer: {
-      modelId: 'google/gemini-3.1-pro-preview',
+      modelId: GEMINI_PRO_LATEST_MODEL,
       provider: 'openrouter',
       openrouterProvider: null,
       lmStudioFallbackId: null,
@@ -297,7 +305,7 @@ export const RECOMMENDED_PROFILES = {
       maxOutputTokens: 65500,
     },
     highParam: {
-      modelId: 'google/gemini-3.1-pro-preview',
+      modelId: GEMINI_PRO_LATEST_MODEL,
       provider: 'openrouter',
       openrouterProvider: null,
       lmStudioFallbackId: null,
@@ -310,7 +318,7 @@ export const RECOMMENDED_PROFILES = {
     numSubmitters: 3,
     submitters: [
       {
-        modelId: 'openai/gpt-5.5',
+        modelId: GPT_SOL_LATEST_MODEL,
         provider: 'openrouter',
         openrouterProvider: null,
         lmStudioFallbackId: null,
@@ -318,10 +326,10 @@ export const RECOMMENDED_PROFILES = {
         maxOutputTokens: 128000,
       },
       {
-        ...MINIMAX_M3_PROFILE_CONFIG,
+        ...MINIMAX_M4_PROFILE_CONFIG,
       },
       {
-        modelId: 'deepseek/deepseek-v4-pro',
+        modelId: DEEPSEEK_PRO_LATEST_MODEL,
         provider: 'openrouter',
         openrouterProvider: null,
         lmStudioFallbackId: null,
@@ -333,7 +341,7 @@ export const RECOMMENDED_PROFILES = {
       ...GEMINI_FLASH_LATEST_PROFILE_CONFIG,
     },
     writer: {
-      modelId: 'openai/gpt-5.5',
+      modelId: GPT_SOL_LATEST_MODEL,
       provider: 'openrouter',
       openrouterProvider: null,
       lmStudioFallbackId: null,
@@ -362,7 +370,7 @@ export const RECOMMENDED_PROFILES = {
         maxOutputTokens: 128000,
       },
       {
-        modelId: 'openai/gpt-5.5-pro',
+        modelId: GPT_SOL_PRO_MODEL,
         provider: 'openrouter',
         openrouterProvider: null,
         lmStudioFallbackId: null,
@@ -370,19 +378,19 @@ export const RECOMMENDED_PROFILES = {
         maxOutputTokens: 128000,
       },
       {
-        modelId: 'x-ai/grok-4.20-multi-agent',
+        modelId: GROK_LATEST_MODEL,
         provider: 'openrouter',
         openrouterProvider: null,
         lmStudioFallbackId: null,
-        contextWindow: 2000000,
+        contextWindow: 500000,
         maxOutputTokens: 65500,
       },
       {
-        ...MINIMAX_M3_PROFILE_CONFIG,
+        ...MINIMAX_M4_PROFILE_CONFIG,
       },
     ],
     validator: {
-      modelId: 'openai/gpt-5.5-pro',
+      modelId: GPT_SOL_PRO_MODEL,
       provider: 'openrouter',
       openrouterProvider: null,
       lmStudioFallbackId: null,
@@ -891,6 +899,7 @@ function normalizeStoredSettings(settings = {}) {
 }
 
 export function getStoredAutonomousSettings() {
+  migrateStoredRecommendedModels();
   try {
     const raw = localStorage.getItem(AUTONOMOUS_SETTINGS_STORAGE_KEY);
     if (!raw) {
@@ -962,16 +971,24 @@ export function mergeAutonomousConfig(current, update) {
   return { ...current, ...update };
 }
 
-export function validateAutonomousConfig(config, { assistantEnabled = true } = {}) {
+export const AUTONOMOUS_SETTINGS_INVALID = 'autonomous_settings_invalid';
+
+// Every problem that blocks an Autonomous Start, with the settings role it
+// belongs to (`submitter_1`.., `validator`, `writer`, `high_param`, `assistant`)
+// and the field to fix (`model` or `limits`), so Settings can mark that role.
+export function getAutonomousConfigIssues(config, { assistantEnabled = true } = {}) {
   const providers = new Set(['openrouter', 'lm_studio', ...CLOUD_ACCESS_PROVIDERS.map((provider) => provider.id)]);
   const errors = [];
-  const checkRole = (label, provider, model, context, output) => {
+  const roleIssues = [];
+  const checkRole = (role, label, provider, model, context, output) => {
     if (!providers.has(provider) || typeof model !== 'string' || !model.trim()) {
       errors.push(`${label}: select a provider and model`);
+      roleIssues.push({ role, field: 'model' });
     }
     if (![context, output].every(value => Number.isInteger(Number(value)) && Number(value) > 0)
         || Number(output) >= Number(context)) {
       errors.push(`${label}: set positive context/output limits with output smaller than context`);
+      roleIssues.push({ role, field: 'limits' });
     }
   };
   const submitters = Array.isArray(config.submitter_configs) ? config.submitter_configs : [];
@@ -985,7 +1002,8 @@ export function validateAutonomousConfig(config, { assistantEnabled = true } = {
     errors.push('Submitter IDs must be the ordered sequence 1 through the configured role count');
   }
   submitters.forEach((role, index) => checkRole(
-    `Submitter ${index + 1}`, role?.provider, role?.modelId, role?.contextWindow, role?.maxOutputTokens,
+    `submitter_${index + 1}`, `Submitter ${index + 1}`,
+    role?.provider, role?.modelId, role?.contextWindow, role?.maxOutputTokens,
   ));
   const roleLabels = {
     validator: 'Validator',
@@ -994,10 +1012,19 @@ export function validateAutonomousConfig(config, { assistantEnabled = true } = {
     assistant: 'Assistant',
   };
   const roles = ['validator', 'writer', 'high_param', ...(assistantEnabled ? ['assistant'] : [])];
-  roles.forEach(role => checkRole(roleLabels[role], config[`${role}_provider`], config[`${role}_model`],
+  roles.forEach(role => checkRole(role, roleLabels[role], config[`${role}_provider`], config[`${role}_model`],
     config[`${role}_context_window`], config[`${role}_max_tokens`]));
+  return { errors, roleIssues };
+}
+
+export function validateAutonomousConfig(config, options = {}) {
+  const { errors, roleIssues } = getAutonomousConfigIssues(config, options);
   if (errors.length) {
-    throw new Error(`Invalid Autonomous settings. Correct your roles or explicitly load a profile in Settings. ${errors.join('; ')}. Built-in defaults were not substituted.`);
+    const error = new Error(`Invalid Autonomous settings. Correct your roles or explicitly load a profile in Settings. ${errors.join('; ')}. Built-in defaults were not substituted.`);
+    error.code = AUTONOMOUS_SETTINGS_INVALID;
+    error.issues = errors;
+    error.roleIssues = roleIssues;
+    throw error;
   }
 }
 

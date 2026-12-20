@@ -175,7 +175,8 @@ def library(runtime_root, monkeypatch):
     )
     _write_json(
         Path(system_config.auto_sessions_base_dir) / SESSION / "proofs" / "proofs_index.json",
-        {"proofs": [_proof_entry("proof_y", novelty_reasoning="Why it is new.", novelty_group_claim="  ")]},
+        {"proofs": [_proof_entry("proof_y", novelty_reasoning="Why it is new.", novelty_group_claim="  ",
+                                 run_id="old-run", lean_code="theorem y : True := trivial")]},
     )
     # Archived manual proof runs.
     _write_json(
@@ -218,6 +219,7 @@ async def test_every_older_output_matches_its_viewer_recipe(library):
         "proof:library:legacy:proof_x": "history_proof_library",
         f"proof:library:{SESSION}:proof_y": "history_proof_library",
         "proof:autonomous:lean-old:proof_l": "autonomous_store_other_proofs",
+        "proof:autonomous:old-run:proof_y": "history_session_proofs",
         "proof:manual:manual-1:proof_old": "manual_store_other_proofs",
         "proof:manual:manual-1:proof_agg": "manual_store_other_proofs",
         "proof:manual:manual-1:proof_cmp": "manual_store_other_proofs",
@@ -309,6 +311,7 @@ async def test_modes_filter_the_sources_and_manual_records(library):
         "history_final_answers",
         "history_proof_library",
         "autonomous_store_other_proofs",
+        "history_session_proofs",
     }
     aggregator = await _documents({"aggregator"})
     # Aggregator proofs and unattributed manual proofs, which the manual workspace shows.
@@ -486,3 +489,131 @@ async def test_aggregator_results_report_whether_they_read_the_manual_database(r
     result = await aggregator_routes.get_results()
     assert result["manual_database"] is False
     assert set(result) == {"results", "manual_database"}
+
+
+def _write_brainstorm(session_id: str, topic_id: str, text: str) -> None:
+    folder = Path(system_config.auto_sessions_base_dir) / session_id / "brainstorms"
+    _write_json(
+        folder / f"brainstorm_{topic_id}_metadata.json",
+        {"topic_id": topic_id, "topic_prompt": f"Prompt {topic_id}", "status": "in_progress",
+         "created_at": "2026-10-01T10:00:00", "last_activity": "2026-10-01T11:00:00"},
+    )
+    (folder / f"brainstorm_{topic_id}.txt").write_text(text, encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_earlier_sessions_brainstorms_are_keyed_by_session(runtime_root, monkeypatch):
+    from backend.api.routes import autonomous as autonomous_routes
+
+    async def fake_state() -> CurrentRunState:
+        return _state()
+
+    monkeypatch.setattr(history, "current_run_state", fake_state)
+    _write_brainstorm(SESSION, "topic_001", "Old ideas.\n\nPROOFS appended too.")
+    _write_brainstorm(SESSION, "topic_002", "   \n")
+    _write_brainstorm(CURRENT, "topic_001", "Current ideas.")
+
+    documents = await _documents({"autonomous"})
+    brainstorms = {key: spec for key, spec in documents.items() if key.startswith("brainstorm:")}
+    # The current run's brainstorms are current-run discovery's ("brainstorm:current:..."); blank ones are dropped.
+    assert set(brainstorms) == {f"brainstorm:{SESSION}:topic_001"}
+    spec = brainstorms[f"brainstorm:{SESSION}:topic_001"]
+    assert (spec.kind, spec.profile, spec.title, spec.source) == (
+        "brainstorm", "document", "Prompt topic_001", "history_brainstorms",
+    )
+    # The text the brainstorm reader shows for that session.
+    view = await autonomous_routes.get_brainstorm("topic_001", session_id=SESSION)
+    assert spec.parts == (("content", view["content"]),)
+
+
+def _store_snapshot(folder: Path) -> Dict[str, bytes]:
+    return {str(path.relative_to(folder)): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+@pytest.mark.asyncio
+async def test_earlier_sessions_proofs_use_the_mathematical_proofs_tab_keys(runtime_root, monkeypatch):
+    from starlette.responses import Response
+
+    from backend.api.routes import proofs as proof_routes
+
+    async def fake_state() -> CurrentRunState:
+        return _state()
+
+    monkeypatch.setattr(history, "current_run_state", fake_state)
+    sessions = Path(system_config.auto_sessions_base_dir)
+    lean = {"lean_code": "theorem t : True := trivial"}
+    # An earlier session whose record files are authoritative over its stale index.
+    _write_json(
+        sessions / SESSION / "proofs" / "proofs_index.json",
+        {"proofs": [_proof_entry("proof_001", run_id="old-run", theorem_statement="Stale index text.", **lean)]},
+    )
+    _write_json(
+        sessions / SESSION / "proofs" / "proof_001.json",
+        _proof_entry("proof_001", run_id="old-run", theorem_statement="Earlier statement.",
+                     novelty_reasoning="Why it is new.", **lean),
+    )
+    _write_json(
+        sessions / SESSION / "proofs" / "proof_002.json",
+        _proof_entry("proof_002", theorem_statement="A record with no run.", **lean),
+    )
+    _write_json(sessions / SESSION / "proofs" / "proof_set_revision.json", {"revision": 3})
+    # An earlier session with only an index, and the active session's store.
+    other = "other_session_2026-09-01_10-00_aaaa0000"
+    _write_json(
+        sessions / other / "proofs" / "proofs_index.json",
+        {"proofs": [_proof_entry("proof_001", run_id="other-run", theorem_statement="Index only.", **lean),
+                    _proof_entry("proof_009", theorem_statement="Missing its Lean code.")]},
+    )
+    _write_json(
+        sessions / CURRENT / "proofs" / "proofs_index.json",
+        {"proofs": [_proof_entry("proof_001", run_id="current-run", theorem_statement="Current.", **lean)]},
+    )
+    before = _store_snapshot(sessions)
+
+    documents = await _documents({"autonomous"})
+    proofs = {key: spec for key, spec in documents.items() if spec.source == "history_session_proofs"}
+    assert set(proofs) == {
+        "proof:autonomous:old-run:proof_001",
+        # A legacy record without a run ID gets the run ID the proof list reports.
+        "proof:autonomous:legacy:brainstorm:brainstorm_t1:proof_002",
+        "proof:autonomous:other-run:proof_001",
+    }
+    # Reading never changes a store or mints a run ID.
+    assert _store_snapshot(sessions) == before
+
+    # The keys and parts equal what the earlier session's Mathematical Proofs tab requests.
+    listed = await proof_routes.list_proofs(Response(), scope="autonomous", session_id=SESSION)
+    for proof in listed["proofs"]:
+        key = f"proof:autonomous:{proof.get('run_id') or ''}:{proof['proof_id']}"
+        spec = proofs[key]
+        expected = tuple(
+            sorted((field, proof[field]) for field in PROOF_TRANSLATION_FIELDS if str(proof.get(field) or "").strip())
+        )
+        assert (spec.kind, spec.profile) == ("proof", "fields")
+        assert spec.parts == expected
+    assert proofs["proof:autonomous:old-run:proof_001"].parts == (
+        ("novelty_reasoning", "Why it is new."),
+        ("theorem_statement", "Earlier statement."),
+    )
+
+    # Without an active session every session's store is an earlier one.
+    async def no_session() -> CurrentRunState:
+        return _state(autonomous_session="")
+
+    monkeypatch.setattr(history, "current_run_state", no_session)
+    documents = await _documents({"autonomous"})
+    assert "proof:autonomous:current-run:proof_001" in documents
+
+
+def test_an_unreadable_session_index_hides_only_that_sessions_proofs(tmp_path):
+    from backend.shared.translation import history
+
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "proofs_index.json").write_text('{"proofs": [', encoding="utf-8")
+    readable = tmp_path / "readable"
+    readable.mkdir()
+    (readable / "proofs_index.json").write_text('{"proofs": [{"proof_id": "proof_001"}]}', encoding="utf-8")
+
+    assert history._session_proof_payloads_sync(broken) == []
+    assert history._session_proof_payloads_sync(readable) == [{"proof_id": "proof_001"}]

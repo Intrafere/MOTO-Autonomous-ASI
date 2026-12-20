@@ -152,7 +152,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
         self.assertEqual(payload["provider_label"], "OpenAI Codex")
 
     def test_expired_provider_cooldown_is_cleared(self) -> None:
-        self.manager._oauth_provider_cooldowns["openai_codex_oauth"] = {
+        self.manager._provider_cooldowns["openai_codex_oauth"] = {
             "provider": "openai_codex_oauth",
             "cooldown_until": int(time.time()) - 5,
             "resets_at": int(time.time()) - 5,
@@ -173,7 +173,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
         )
         self.manager._role_fallback_state["agg_sub1"] = "lm_studio"
         self.manager._oauth_cooldown_fallback_roles.add("agg_sub1")
-        self.manager._oauth_provider_cooldowns["openai_codex_oauth"] = {
+        self.manager._provider_cooldowns["openai_codex_oauth"] = {
             "provider": "openai_codex_oauth",
             "cooldown_until": int(time.time()) - 5,
             "resets_at": int(time.time()) - 5,
@@ -234,7 +234,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
         self.assertIn(role_id, self.manager._oauth_cooldown_fallback_roles)
         self.assertTrue(self.manager.is_provider_cooling_down("sakana_fugu"))
 
-        self.manager._oauth_provider_cooldowns["sakana_fugu"]["cooldown_until"] = int(time.time()) - 1
+        self.manager._provider_cooldowns["sakana_fugu"]["cooldown_until"] = int(time.time()) - 1
         with (
             mock.patch.object(
                 get_api_key_subscription_client("sakana_fugu"),
@@ -272,7 +272,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
                 max_output_tokens=8192,
             ),
         )
-        self.manager._oauth_provider_cooldowns["sakana_fugu"] = {
+        self.manager._provider_cooldowns["sakana_fugu"] = {
             "provider": "sakana_fugu",
             "provider_label": "Sakana Fugu",
             "cooldown_until": int(time.time()) + 120,
@@ -292,7 +292,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
 
     async def test_cooldown_wait_does_not_claim_resume_before_provider_success(self) -> None:
         reset_at = int(time.time()) - 1
-        self.manager._oauth_provider_cooldowns["sakana_fugu"] = {
+        self.manager._provider_cooldowns["sakana_fugu"] = {
             "provider": "sakana_fugu",
             "provider_label": "Sakana Fugu",
             "cooldown_until": reset_at,
@@ -352,6 +352,9 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
                 max_output_tokens=8192,
             ),
         )
+        # Hand the cut-off back once no lower effort is left; by default the call
+        # would keep resending it with the answer-sooner note until an answer arrives.
+        self.manager.OUTPUT_CUT_OFF_NOTE_RETRIES = 0
         truncation_error = OpenAICodexRequestError(
             "OpenAI Codex completion failed: "
             '{"type":"response.incomplete","response":{"status":"incomplete",'
@@ -376,6 +379,9 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
                     role_id=role_id,
                     model="gpt-5.5",
                     messages=[{"role": "user", "content": "prove"}],
+                    # Note-only resends are unlimited by design; this mock truncates
+                    # every send, so allow none and check the hand-back path.
+                    _moto_output_cut_off_note_retries=0,
                 )
 
         self.assertTrue(is_retryable_model_output_error(ctx.exception))
@@ -383,7 +389,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
         unrecoverable_broadcast.assert_not_awaited()
 
     async def test_wait_for_oauth_provider_cooldown_sleeps_until_expired(self) -> None:
-        self.manager._oauth_provider_cooldowns["openai_codex_oauth"] = {
+        self.manager._provider_cooldowns["openai_codex_oauth"] = {
             "provider": "openai_codex_oauth",
             "cooldown_until": int(time.time()) + 300,
             "resets_at": int(time.time()) + 300,
@@ -398,7 +404,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
             resets_in_seconds=1,
         )
         async def expire_after_sleep(_seconds: int, _should_stop=None) -> None:
-            self.manager._oauth_provider_cooldowns["openai_codex_oauth"]["cooldown_until"] = int(time.time()) - 1
+            self.manager._provider_cooldowns["openai_codex_oauth"]["cooldown_until"] = int(time.time()) - 1
 
         with mock.patch.object(
             self.manager,
@@ -410,7 +416,7 @@ class APIClientManagerOAuthCooldownTests(IsolatedAsyncioTestCase):
 
     async def test_provider_cooldown_wait_returns_immediately_after_stop(self) -> None:
         reset_at = int(time.time()) + 3600
-        self.manager._oauth_provider_cooldowns["openai_codex_oauth"] = {
+        self.manager._provider_cooldowns["openai_codex_oauth"] = {
             "provider": "openai_codex_oauth",
             "cooldown_until": reset_at,
             "resets_at": reset_at,
@@ -1125,7 +1131,7 @@ class AssistantOAuthCooldownReuseTests(IsolatedAsyncioTestCase):
                 max_output_tokens=8192,
             ),
         )
-        api_client_manager._oauth_provider_cooldowns["openai_codex_oauth"] = {
+        api_client_manager._provider_cooldowns["openai_codex_oauth"] = {
             "provider": "openai_codex_oauth",
             "cooldown_until": int(time.time()) + 120,
             "resets_at": int(time.time()) + 120,
@@ -1134,7 +1140,7 @@ class AssistantOAuthCooldownReuseTests(IsolatedAsyncioTestCase):
         try:
             self.assertTrue(_assistant_oauth_provider_is_cooling_down("aggregator_assistant"))
         finally:
-            api_client_manager._oauth_provider_cooldowns.pop("openai_codex_oauth", None)
+            api_client_manager._provider_cooldowns.pop("openai_codex_oauth", None)
 
     def test_assistant_sakana_cooling_down_reflects_manager_state(self) -> None:
         from backend.shared.api_client_manager import api_client_manager
@@ -1148,7 +1154,7 @@ class AssistantOAuthCooldownReuseTests(IsolatedAsyncioTestCase):
                 max_output_tokens=8192,
             ),
         )
-        api_client_manager._oauth_provider_cooldowns["sakana_fugu"] = {
+        api_client_manager._provider_cooldowns["sakana_fugu"] = {
             "provider": "sakana_fugu",
             "cooldown_until": int(time.time()) + 120,
             "resets_at": int(time.time()) + 120,
@@ -1157,4 +1163,4 @@ class AssistantOAuthCooldownReuseTests(IsolatedAsyncioTestCase):
             self.assertTrue(_assistant_provider_is_cooling_down("aggregator_assistant"))
             self.assertTrue(_assistant_oauth_provider_is_cooling_down("aggregator_assistant"))
         finally:
-            api_client_manager._oauth_provider_cooldowns.pop("sakana_fugu", None)
+            api_client_manager._provider_cooldowns.pop("sakana_fugu", None)

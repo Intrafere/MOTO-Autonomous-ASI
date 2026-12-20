@@ -60,6 +60,20 @@ function withProofScope(path, scope) {
   return `${path}${separator}scope=${encodeURIComponent(scope)}`;
 }
 
+// Address one Autonomous session's store (an earlier Director episode). No
+// session ID keeps the route on the active session, exactly as before.
+function withSessionId(path, sessionId) {
+  if (!sessionId) {
+    return path;
+  }
+  const separator = path.includes('?') ? '&' : '?';
+  return `${path}${separator}session_id=${encodeURIComponent(sessionId)}`;
+}
+
+function sessionProofPath(path, scope, sessionId) {
+  return withSessionId(withProofScope(path, scope), sessionId);
+}
+
 /**
  * Extract the most useful human-readable message from a non-ok fetch Response.
  *
@@ -670,14 +684,6 @@ export const autonomousAPI = {
     );
   },
 
-  async getDirectorEpisodeBrainstorm(sessionId, topicId) {
-    return requestJson(
-      `${API_BASE}/auto-research/director/episodes/${encodeURIComponent(sessionId)}/brainstorm/${encodeURIComponent(topicId)}`,
-      { cache: 'no-store' },
-      'Failed to get the earlier episode brainstorm',
-    );
-  },
-
   async setDirectorOptions(body) {
     return requestJson(`${API_BASE}/auto-research/director/options`, {
       method: 'POST',
@@ -709,8 +715,8 @@ export const autonomousAPI = {
   },
 
   // Get specific brainstorm
-  async getBrainstorm(topicId) {
-    const response = await fetch(`${API_BASE}/auto-research/brainstorm/${topicId}`);
+  async getBrainstorm(topicId, sessionId = null) {
+    const response = await fetch(`${API_BASE}${withSessionId(`/auto-research/brainstorm/${topicId}`, sessionId)}`);
     if (!response.ok) throw new Error(`Failed to get brainstorm ${topicId}`);
     return response.json();
   },
@@ -724,6 +730,13 @@ export const autonomousAPI = {
   async getAutonomousPaper(paperId) {
     const response = await fetch(`${API_BASE}/auto-research/paper/${paperId}`);
     if (!response.ok) throw new Error(`Failed to get paper ${paperId}`);
+    return response.json();
+  },
+
+  // Get all Stage 1 history brainstorms across legacy + sessions
+  async getBrainstormHistory() {
+    const response = await fetch(`${API_BASE}/auto-research/brainstorm-history`);
+    if (!response.ok) throw new Error('Failed to get Stage 1 brainstorm history');
     return response.json();
   },
 
@@ -765,15 +778,15 @@ export const autonomousAPI = {
   },
 
   // Get all verified proofs
-  async getProofs(scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope('/proofs', scope)}`);
+  async getProofs(scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath('/proofs', scope, sessionId)}`);
     if (!response.ok) throw new Error('Failed to get proofs');
     return response.json();
   },
 
   // Get only novel verified proofs
-  async getNovelProofs(scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope('/proofs/novel', scope)}`);
+  async getNovelProofs(scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath('/proofs/novel', scope, sessionId)}`);
     if (!response.ok) throw new Error('Failed to get novel proofs');
     return response.json();
   },
@@ -828,6 +841,7 @@ export const autonomousAPI = {
     proofModelOverride = null,
     validatorModelOverride = null,
     noDiscoveryRoundLimit = null,
+    maxParallelCandidates = null,
   }) {
     if (!PROOF_RUN_MODES.has(runMode)) {
       throw new MotoApiError(`Unsupported proof run mode: ${runMode}`, {
@@ -851,6 +865,10 @@ export const autonomousAPI = {
     // Continuous runs only; 0 means no limit, null keeps the backend default.
     if (runMode === 'loop_with_pruning' && Number.isInteger(noDiscoveryRoundLimit) && noDiscoveryRoundLimit >= 0) {
       body.no_discovery_round_limit = noDiscoveryRoundLimit;
+    }
+    // Concurrent Proof Attempts for this run only; 0 means no limit, null keeps the saved setting.
+    if (Number.isInteger(maxParallelCandidates) && maxParallelCandidates >= 0) {
+      body.max_parallel_candidates = maxParallelCandidates;
     }
     const data = await requestProofRunJson('/proofs/check', {
       method: 'POST',
@@ -936,8 +954,9 @@ export const autonomousAPI = {
     reason,
     theoremHash = '',
     leanHash = '',
+    sessionId = null,
   }) {
-    const path = withProofScope(`/proofs/${encodeURIComponent(proofId)}/live-context`, scope);
+    const path = sessionProofPath(`/proofs/${encodeURIComponent(proofId)}/live-context`, scope, sessionId);
     return requestProofRunJson(path, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -957,8 +976,9 @@ export const autonomousAPI = {
     scope = 'autonomous',
     proofSetRevision,
     items = [],
+    sessionId = null,
   }) {
-    return requestProofRunJson(withProofScope('/proofs/live-context/bulk', scope), {
+    return requestProofRunJson(sessionProofPath('/proofs/live-context/bulk', scope, sessionId), {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -977,15 +997,15 @@ export const autonomousAPI = {
   },
 
   // Get one proof with full Lean code
-  async getProof(proofId, scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope(`/proofs/${encodeURIComponent(proofId)}`, scope)}`);
+  async getProof(proofId, scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath(`/proofs/${encodeURIComponent(proofId)}`, scope, sessionId)}`);
     if (!response.ok) throw new Error(`Failed to get proof ${proofId}`);
     return response.json();
   },
 
   // Get dependency edges for one proof
-  async getProofDependencies(proofId, scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope(`/proofs/${encodeURIComponent(proofId)}/dependencies`, scope)}`);
+  async getProofDependencies(proofId, scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath(`/proofs/${encodeURIComponent(proofId)}/dependencies`, scope, sessionId)}`);
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new Error(errorData?.detail?.message || errorData?.detail || `Failed to get proof dependencies for ${proofId}`);
@@ -994,8 +1014,8 @@ export const autonomousAPI = {
   },
 
   // Get the full proof dependency graph in one payload
-  async getProofGraph(scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope('/proofs/graph', scope)}`);
+  async getProofGraph(scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath('/proofs/graph', scope, sessionId)}`);
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
       throw new Error(errorData?.detail?.message || errorData?.detail || 'Failed to get proof graph');
@@ -1003,32 +1023,32 @@ export const autonomousAPI = {
     return response.json();
   },
 
-  async getProofCertificate(proofId, scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope(`/proofs/${encodeURIComponent(proofId)}/certificate`, scope)}`);
+  async getProofCertificate(proofId, scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath(`/proofs/${encodeURIComponent(proofId)}/certificate`, scope, sessionId)}`);
     if (!response.ok) {
       await throwFromResponse(response, `Failed to get proof certificate for ${proofId}`);
     }
     return response.json();
   },
 
-  async getProofLeanSource(proofId, scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope(`/proofs/${encodeURIComponent(proofId)}/certificate.lean`, scope)}`);
+  async getProofLeanSource(proofId, scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath(`/proofs/${encodeURIComponent(proofId)}/certificate.lean`, scope, sessionId)}`);
     if (!response.ok) {
       await throwFromResponse(response, `Failed to get Lean source for ${proofId}`);
     }
     return response.text();
   },
 
-  async getProofNoveltyGroup(proofId, scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope(`/proofs/${encodeURIComponent(proofId)}/novelty-group`, scope)}`);
+  async getProofNoveltyGroup(proofId, scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath(`/proofs/${encodeURIComponent(proofId)}/novelty-group`, scope, sessionId)}`);
     if (!response.ok) {
       await throwFromResponse(response, `Failed to get novelty group for ${proofId}`);
     }
     return response.json();
   },
 
-  async getMasterProofBundle(proofId, scope = 'autonomous') {
-    const response = await fetch(`${API_BASE}${withProofScope(`/proofs/${encodeURIComponent(proofId)}/master-proof`, scope)}`);
+  async getMasterProofBundle(proofId, scope = 'autonomous', sessionId = null) {
+    const response = await fetch(`${API_BASE}${sessionProofPath(`/proofs/${encodeURIComponent(proofId)}/master-proof`, scope, sessionId)}`);
     if (!response.ok) {
       await throwFromResponse(response, `Failed to get the master proof for ${proofId}`);
     }
@@ -1128,8 +1148,8 @@ export const autonomousAPI = {
   },
 
   // Delete brainstorm
-  async deleteBrainstorm(topicId) {
-    const response = await fetch(`${API_BASE}/auto-research/brainstorm/${topicId}?confirm=true`, {
+  async deleteBrainstorm(topicId, sessionId = null) {
+    const response = await fetch(`${API_BASE}${withSessionId(`/auto-research/brainstorm/${topicId}?confirm=true`, sessionId)}`, {
       method: 'DELETE',
     });
     if (!response.ok) {
@@ -1780,6 +1800,21 @@ export const spendAPI = {
 
   async resetSpend() {
     return requestJson(`${API_BASE}/spend/reset`, { method: 'POST' }, 'Failed to reset spend');
+  },
+};
+
+// Desktop-only Save & Restart: save progress, restart the backend, resume what was running.
+export const systemAPI = {
+  async getRestartStatus() {
+    return requestJson(`${API_BASE}/system/restart`, { cache: 'no-store' }, 'Failed to load the restart status');
+  },
+
+  async requestRestart() {
+    return requestJson(`${API_BASE}/system/restart`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    }, 'Failed to restart MOTO');
   },
 };
 

@@ -1,4 +1,4 @@
-"""Per-run proof-check options: different proof/Validator models and the empty-round limit."""
+"""Per-run proof-check options: different proof/Validator models, the empty-round limit, and concurrency."""
 
 import asyncio
 
@@ -184,6 +184,58 @@ def test_negative_limit_is_rejected_by_the_request_model():
         _request(no_discovery_round_limit=-1)
 
 
+@pytest.mark.parametrize("value", [-1, 1001])
+def test_out_of_range_concurrency_is_rejected_by_the_request_model(value):
+    with pytest.raises(ValidationError):
+        _request(max_parallel_candidates=value)
+
+
+def test_concurrency_defaults_to_the_saved_setting():
+    assert _request().max_parallel_candidates is None
+
+
+@pytest.mark.parametrize(
+    ("override", "saved", "expected"),
+    [(None, 6, 6), (None, 0, 0), (2, 6, 2), (0, 6, 0), (12, 3, 12)],
+)
+def test_run_concurrency_override_wins_over_the_saved_setting(monkeypatch, override, saved, expected):
+    from backend.autonomous.core import proof_verification_stage as stage_module
+
+    monkeypatch.setattr(stage_module.system_config, "proof_max_parallel_candidates", saved)
+    assert stage_module.effective_max_parallel_candidates(override) == expected
+
+
+@pytest.mark.asyncio
+async def test_run_manual_forwards_the_run_concurrency(monkeypatch):
+    from backend.autonomous.core.proof_verification_stage import ProofVerificationStage
+
+    captured = {}
+
+    async def _run(self, **kwargs):
+        captured.update(kwargs)
+        return "result"
+
+    monkeypatch.setattr(ProofVerificationStage, "run", _run)
+    stage = ProofVerificationStage.__new__(ProofVerificationStage)
+    result = await stage.run_manual(
+        content="text",
+        source_type="paper",
+        source_id="paper-1",
+        user_prompt="prompt",
+        submitter_model="m",
+        submitter_context=1000,
+        submitter_max_tokens=100,
+        validator_model="v",
+        validator_context=1000,
+        validator_max_tokens=100,
+        broadcast_fn=None,
+        novel_proofs_db=None,
+        max_parallel_candidates=3,
+    )
+    assert result == "result"
+    assert captured["max_parallel_candidates"] == 3
+
+
 async def _queue(manager: ProofRunManager, monkeypatch, run_mode: str, **kwargs):
     async def _reserve(*_args, **_kwargs):
         return None
@@ -283,14 +335,14 @@ async def test_check_route_runs_the_chosen_model_and_forwards_the_limit(monkeypa
     async def _snapshot_for(_request):
         return _snapshot()
 
-    async def _source_for(_request):
+    async def _source_for(_request, **_kwargs):
         return _Source()
 
     async def _queue(**kwargs):
         captured.update(kwargs)
         return "queued"
 
-    async def _worker(request, control, snapshot):
+    async def _worker(request, control, snapshot, **_kwargs):
         captured["worker_snapshot"] = snapshot
 
     class _Lean:

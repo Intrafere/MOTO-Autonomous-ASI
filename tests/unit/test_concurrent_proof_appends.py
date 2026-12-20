@@ -45,4 +45,4 @@ class HistoryProofDatabaseSharingTests(IsolatedAsyncioTestCase):
         second = proofs_routes._history_proof_database_for_session(session_id)
         self.assertIsNotNone(first)
         self.assertIs(first, second)
-        self.assertTrue(first.stores_in(proofs_dir))
+        self.assertEqual(first._base_dir, proofs_dir)

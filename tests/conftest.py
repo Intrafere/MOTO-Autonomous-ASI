@@ -234,6 +234,18 @@ def _isolate_installation_identity_store(monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _reset_save_and_restart_block():
+    """A Save & Restart test that blocks new starts never leaks that block into later tests."""
+    yield
+    guard_module = _import_runtime_module("backend.shared.workflow_start_guard")
+    if guard_module is not None:
+        guard_module.workflow_start_guard.start_block_reason = ""
+    restart_module = _import_runtime_module("backend.api.save_and_restart")
+    if restart_module is not None:
+        restart_module.save_and_restart._pending_restart_id = None
+
+
 def _test_timeout_seconds() -> int:
     raw = os.environ.get("MOTO_TEST_TIMEOUT_SECONDS", "").strip()
     try:

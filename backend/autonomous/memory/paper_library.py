@@ -28,6 +28,61 @@ from backend.autonomous.memory.session_write_authority import autonomous_session
 logger = logging.getLogger(__name__)
 
 
+def _derive_history_prompt_from_session_id(session_id: str) -> str:
+    """Recover a readable prompt from the session folder slug when metadata is blank."""
+    if session_id == "legacy":
+        return "Legacy research session"
+
+    prompt_slug = re.sub(r"_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}$", "", session_id or "")
+    prompt = prompt_slug.replace("_", " ").strip()
+    if not prompt:
+        return "Unknown research question"
+
+    return prompt[0].upper() + prompt[1:]
+
+
+def _resolve_history_prompt(session_id: str, *candidates: Any) -> str:
+    """Choose the best history prompt and fall back to a readable session slug."""
+    for candidate in candidates:
+        prompt = candidate.strip() if isinstance(candidate, str) else ""
+        if prompt and prompt != "Unknown research question":
+            return prompt
+
+    return _derive_history_prompt_from_session_id(session_id)
+
+
+async def history_user_prompt(session_id: str) -> str:
+    """The user prompt of a legacy (``"legacy"``) or session-based research run, for history views."""
+    if session_id == "legacy":
+        metadata_path = Path(system_config.auto_research_metadata_file)
+    else:
+        try:
+            safe_session_id = validate_single_path_component(session_id, "session ID")
+            session_dir = resolve_path_within_root(Path(system_config.auto_sessions_base_dir), safe_session_id)
+        except ValueError:
+            return _derive_history_prompt_from_session_id(session_id)
+        metadata_path = session_dir / "session_metadata.json"
+
+    if not metadata_path.exists():
+        return _derive_history_prompt_from_session_id(session_id)
+
+    try:
+        async with aiofiles.open(metadata_path, 'r', encoding='utf-8') as f:
+            metadata = json.loads(await f.read())
+        return _resolve_history_prompt(
+            session_id,
+            metadata.get("user_prompt"),
+            metadata.get("user_research_prompt"),
+        )
+    except Exception as e:
+        logger.warning(
+            "Failed to read history prompt for session %s: %s",
+            redact_log_text(session_id, 120),
+            redact_log_text(e, 240),
+        )
+        return _derive_history_prompt_from_session_id(session_id)
+
+
 class PaperLibrary:
     """
     Manages completed papers in Tier 2.
@@ -184,34 +239,6 @@ class PaperLibrary:
         scoped_library._pruned_dir = base_dir / "pruned"
         return scoped_library
 
-    @staticmethod
-    def _normalize_history_prompt(prompt: Any) -> str:
-        """Normalize prompt values loaded from mixed metadata schemas."""
-        return prompt.strip() if isinstance(prompt, str) else ""
-
-    @classmethod
-    def _derive_history_prompt_from_session_id(cls, session_id: str) -> str:
-        """Recover a readable prompt from the session folder slug when metadata is blank."""
-        if session_id == "legacy":
-            return "Legacy research session"
-
-        prompt_slug = re.sub(r"_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}$", "", session_id or "")
-        prompt = prompt_slug.replace("_", " ").strip()
-        if not prompt:
-            return "Unknown research question"
-
-        return prompt[0].upper() + prompt[1:]
-
-    @classmethod
-    def _resolve_history_prompt(cls, session_id: str, *candidates: Any) -> str:
-        """Choose the best history prompt and fall back to a readable session slug."""
-        for candidate in candidates:
-            prompt = cls._normalize_history_prompt(candidate)
-            if prompt and prompt != "Unknown research question":
-                return prompt
-
-        return cls._derive_history_prompt_from_session_id(session_id)
-
     def get_history_papers_dir(self, session_id: str) -> Optional[Path]:
         """Resolve the papers directory for a history session."""
         if session_id == "legacy":
@@ -231,36 +258,6 @@ class PaperLibrary:
 
         papers_dir = session_dir / "papers"
         return papers_dir if papers_dir.exists() else None
-
-    async def _get_history_user_prompt(self, session_id: str) -> str:
-        """Read the user prompt associated with a legacy or session-based paper history entry."""
-        if session_id == "legacy":
-            metadata_path = Path(system_config.auto_research_metadata_file)
-        else:
-            papers_dir = self.get_history_papers_dir(session_id)
-            if not papers_dir:
-                return self._derive_history_prompt_from_session_id(session_id)
-
-            metadata_path = papers_dir.parent / "session_metadata.json"
-
-        if not metadata_path.exists():
-            return self._derive_history_prompt_from_session_id(session_id)
-
-        try:
-            async with aiofiles.open(metadata_path, 'r', encoding='utf-8') as f:
-                metadata = json.loads(await f.read())
-            return self._resolve_history_prompt(
-                session_id,
-                metadata.get("user_prompt"),
-                metadata.get("user_research_prompt"),
-            )
-        except Exception as e:
-            logger.warning(
-                "Failed to read history prompt for session %s: %s",
-                redact_log_text(session_id, 120),
-                redact_log_text(e, 240),
-            )
-            return self._derive_history_prompt_from_session_id(session_id)
 
     @staticmethod
     def _calculate_critique_average(critique: Any) -> Optional[float]:
@@ -581,7 +578,7 @@ class PaperLibrary:
             "status": metadata.status,
             "created_at": metadata.created_at.isoformat() if metadata.created_at else None,
             "model_usage": metadata.model_usage,
-            "user_prompt": await self._get_history_user_prompt(session_id),
+            "user_prompt": await history_user_prompt(session_id),
             "critique_avg": self._calculate_critique_average(latest_critique),
         }
         if pruned:

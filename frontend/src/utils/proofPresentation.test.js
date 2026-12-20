@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import {
   buildProofLiveContextMutation,
+  classifyProofHypothesisStatus,
   classifyProofLiveContext,
   classifyProofNovelty,
   formatProofProvenance,
@@ -136,6 +137,7 @@ describe('proof translation parts', () => {
       'formal_sketch',
       'novelty_reasoning',
       'novelty_group_claim',
+      'hypothesis_status_reason',
     ]);
     expect(getProofTranslationParts(proof)).toEqual({
       theorem_statement: 'For every natural number $n$, $n + 0 = n$.',
@@ -148,4 +150,28 @@ describe('proof translation parts', () => {
       theorem_statement: 'For every natural number $n$, $n + 0 = n$.',
     });
   });
+
+  test.each([
+    ['shown_live', 'none', 'Conditional: hypotheses shown to hold', 'live'],
+    ['unverified', 'not_shown', 'Conditional: hypotheses not shown to hold', 'unverified'],
+    ['reduces_to_solved', 'not_shown', 'Hypotheses reduce to a solved case', 'collapsed'],
+    ['contradictory', 'not_shown', 'Hypotheses contradict each other', 'collapsed'],
+    ['contradictory', 'contradictory', 'Hypotheses contradict each other (proved by Lean)', 'collapsed'],
+  ])('labels hypothesis status %s (probe %s)', (status, probe, label, tone) => {
+    const result = classifyProofHypothesisStatus({
+      hypothesis_status: status,
+      hypothesis_probe: probe,
+      hypothesis_status_reason: '  The case n = 0 is already solved.  ',
+    });
+    expect(result).toMatchObject({ status, label, tone });
+    expect(result.provedByLean).toBe(status === 'contradictory' && probe === 'contradictory');
+    expect(result.reason).toBe('The case n = 0 is already solved.');
+  });
+
+  test.each([undefined, '', 'unconditional', 'unclassified', 'something_else'])(
+    'shows no hypothesis label for status %s',
+    (status) => {
+      expect(classifyProofHypothesisStatus({ hypothesis_status: status })).toBeNull();
+    },
+  );
 });

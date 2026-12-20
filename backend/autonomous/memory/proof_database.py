@@ -13,10 +13,11 @@ import re
 import shutil
 import tempfile
 import uuid
+import weakref
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any, List, Mapping, Optional, Union
+from typing import Dict, Any, List, Mapping, Optional, Tuple, Union
 
 import aiofiles
 
@@ -86,6 +87,14 @@ PROMPT_INJECTION_NOVEL_TIERS = frozenset(
         "major_mathematical_discovery",
     }
 )
+# Tier labels of verified proofs in model context; other tiers read Novel or Known.
+_CONTEXT_TIER_LABELS = {
+    "major_mathematical_discovery": "Major Mathematical Discovery",
+    "mathematical_discovery": "Mathematical Discovery",
+    "novel_variant": "Novel Reformulation",
+    "novel_formulation": "Novel Formalization",
+    DUPLICATE_NOVEL_TIER: "Duplicate Novel",
+}
 
 _WORKSPACE_BLOCKED_HINT = "Not yet checked by Lean (the Lean workspace was unavailable)."
 
@@ -193,6 +202,49 @@ def proof_matches_library_category(proof_data: Dict[str, Any], category: str) ->
     )
 
 
+# Several ProofDatabase objects may point at one proof folder: the session-following
+# singleton and the session-pinned stores of proof checks. They share one lock per
+# folder (per event loop), and a process-wide write counter per folder tells each
+# object when another one changed the index, so none writes from a stale copy.
+_STORE_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, asyncio.Lock]]" = (
+    weakref.WeakKeyDictionary()
+)
+_STORE_INDEX_VERSIONS: Dict[str, int] = {}
+
+
+def _proof_store_key(directory: Path) -> str:
+    return os.path.normcase(str(Path(directory).resolve(strict=False)))
+
+
+def _proof_store_lock(key: str) -> asyncio.Lock:
+    locks = _STORE_LOCKS.setdefault(asyncio.get_running_loop(), {})
+    lock = locks.get(key)
+    if lock is None:
+        lock = locks[key] = asyncio.Lock()
+    return lock
+
+
+class _ProofStoreLock:
+    """Hold the folder's shared lock and drop an index copy another object made stale."""
+
+    def __init__(self, database: "ProofDatabase") -> None:
+        self._database = database
+        self._lock: Optional[asyncio.Lock] = None
+
+    async def __aenter__(self) -> None:
+        database = self._database
+        database._refresh_runtime_root()
+        key = _proof_store_key(database._base_dir)
+        self._lock = _proof_store_lock(key)
+        await self._lock.acquire()
+        database._drop_stale_index(key)
+
+    async def __aexit__(self, exc_type, exc, traceback) -> None:
+        if self._lock is not None:
+            self._lock.release()
+            self._lock = None
+
+
 class ProofDatabase:
     """
     Session-aware storage for Lean 4 verified proofs.
@@ -204,20 +256,84 @@ class ProofDatabase:
     """
 
     def __init__(self) -> None:
-        self._lock = asyncio.Lock()
         self._base_dir = Path(system_config.data_dir) / "proofs"
         self._root_relative_default: Optional[str] = "proofs"
         self._root_generation = system_config.runtime_root_generation
         self._session_manager = None
+        # A store fixed to one session's folder reports that session as its run.
+        self._pinned_session_id = ""
         self._index_data: Optional[Dict[str, Any]] = None
+        # (folder key, write counter) of the loaded index copy; None for a copy
+        # that was not read from or written to disk.
+        self._index_version: Optional[Tuple[str, int]] = None
+        # Reload of an index copy another object made stale, started by a sync reader.
+        self._stale_refresh_task: Optional[asyncio.Task] = None
         self._mathlib_reverse_index: Dict[str, List[str]] = {}
         self._mathlib_reverse_short_index: Dict[str, List[str]] = {}
         # Master proof state files already checked for linking: (path, mtime, size).
         self._master_link_examined: set[tuple[str, int, int]] = set()
 
+    @property
+    def _lock(self) -> _ProofStoreLock:
+        """The lock shared by every ProofDatabase object on this proof folder."""
+        return _ProofStoreLock(self)
+
+    def _current_store_key(self) -> str:
+        return _proof_store_key(self._base_dir)
+
+    def _drop_stale_index(self, key: str) -> None:
+        """Forget an index copy read from another folder or before another object's write."""
+        if self._index_data is None or self._index_version is None:
+            return
+        if self._index_version != (key, _STORE_INDEX_VERSIONS.get(key, 0)):
+            self._index_data = None
+            self._index_version = None
+
+    def _index_is_stale(self) -> bool:
+        if self._index_data is None or self._index_version is None:
+            return False
+        key = self._current_store_key()
+        return self._index_version != (key, _STORE_INDEX_VERSIONS.get(key, 0))
+
+    def _schedule_stale_index_refresh(self) -> None:
+        """Reload a copy another object made stale, under the folder lock, soon.
+
+        Sync readers run on the event loop and may run while this object is in the
+        middle of a locked change, so they never reload inline: they read the copy
+        they have and leave the reload to this task.
+        """
+        if not self._index_is_stale():
+            return
+        if self._stale_refresh_task is not None and not self._stale_refresh_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._stale_refresh_task = loop.create_task(self._refresh_stale_index())
+
+    async def _refresh_stale_index(self) -> None:
+        try:
+            async with self._lock:  # entering drops the stale copy
+                if self._index_data is None:
+                    await self._load_index()
+        except Exception as exc:
+            logger.warning("Could not reload a changed proof index: %s", type(exc).__name__)
+
+    def _note_index_loaded(self) -> None:
+        key = self._current_store_key()
+        self._index_version = (key, _STORE_INDEX_VERSIONS.get(key, 0))
+
+    def _note_index_written(self) -> None:
+        key = self._current_store_key()
+        version = _STORE_INDEX_VERSIONS.get(key, 0) + 1
+        _STORE_INDEX_VERSIONS[key] = version
+        self._index_version = (key, version)
+
     def set_session_manager(self, session_manager) -> None:
         """Switch storage to the active session directory when available."""
         self._session_manager = session_manager
+        self._pinned_session_id = ""
         if session_manager and session_manager.is_session_active:
             self._base_dir = session_manager.get_proofs_dir()
             self._root_relative_default = None
@@ -228,9 +344,15 @@ class ProofDatabase:
         self._index_data = None
         logger.info("Proof database using path: %s", self._base_dir)
 
-    def set_base_dir(self, base_dir: Path) -> None:
-        """Use a fixed proof-storage directory independent of autonomous sessions."""
+    def set_base_dir(self, base_dir: Path, *, session_id: str = "") -> None:
+        """Use a fixed proof-storage directory independent of autonomous sessions.
+
+        ``session_id`` pins the store to one Autonomous session's folder: it then
+        reports that session as its run, as the session-following store did while
+        the session was active, even after another session becomes active.
+        """
         self._session_manager = None
+        self._pinned_session_id = str(session_id or "").strip()
         self._base_dir = Path(base_dir)
         data_root = Path(system_config.data_dir).resolve(strict=False)
         resolved = self._base_dir.resolve(strict=False)
@@ -316,6 +438,8 @@ class ProofDatabase:
         self._refresh_runtime_root()
         if self._session_manager is not None and self._session_manager.is_session_active:
             return "autonomous"
+        if self._pinned_session_id:
+            return "autonomous"
         try:
             relative = self._base_dir.resolve(strict=False).relative_to(
                 Path(system_config.data_dir).resolve(strict=False)
@@ -335,7 +459,7 @@ class ProofDatabase:
         session_manager = self._session_manager
         if session_manager is not None and session_manager.is_session_active:
             return str(getattr(session_manager, "session_id", "") or "").strip()
-        return ""
+        return self._pinned_session_id
 
     async def _qualify_new_record(
         self,
@@ -553,6 +677,8 @@ class ProofDatabase:
             session_id = str(getattr(session_manager, "session_id", "") or "").strip()
             if session_id:
                 return session_id
+        if self._pinned_session_id:
+            return self._pinned_session_id
         return await self.get_or_create_active_run_id()
 
     def _rebuild_reverse_indexes(self) -> None:
@@ -752,25 +878,16 @@ class ProofDatabase:
     async def initialize(self) -> None:
         """Ensure storage exists and load the index."""
         # Several proof checks may share this store; reloading the index must
-        # not interleave with another check's write.
+        # not interleave with another check's write. Choose the folder first so
+        # the lock taken is that folder's.
+        if self._session_manager and self._session_manager.is_session_active:
+            self._base_dir = self._session_manager.get_proofs_dir()
+        else:
+            self._refresh_runtime_root()
         async with self._lock:
-            if self._session_manager and self._session_manager.is_session_active:
-                self._base_dir = self._session_manager.get_proofs_dir()
-            else:
-                self._refresh_runtime_root()
-
             self._base_dir.mkdir(parents=True, exist_ok=True)
             self._get_failed_dir().mkdir(parents=True, exist_ok=True)
             await self._load_index()
-
-    def stores_in(self, directory: Path) -> bool:
-        """Return whether this database currently reads and writes ``directory``."""
-        if self._session_manager and self._session_manager.is_session_active:
-            current = Path(self._session_manager.get_proofs_dir())
-        else:
-            self._refresh_runtime_root()
-            current = self._base_dir
-        return current.resolve(strict=False) == Path(directory).resolve(strict=False)
 
     async def _load_index(self) -> None:
         index_path = self._get_index_path()
@@ -788,6 +905,7 @@ class ProofDatabase:
         else:
             self._index_data = self._default_index()
             await self._save_index()
+        self._note_index_loaded()
 
         metadata_changed = False
         if "next_proof_id" not in self._index_data:
@@ -849,7 +967,9 @@ class ProofDatabase:
         await asyncio.to_thread(self._warm_proof_outlines_sync)
 
     def _ensure_index_loaded_sync(self) -> None:
+        self._refresh_runtime_root()
         if self._index_data is not None:
+            self._schedule_stale_index_refresh()
             return
 
         index_path = self._get_index_path()
@@ -862,6 +982,7 @@ class ProofDatabase:
                 self._index_data = self._rebuild_index_from_record_files_sync()
         else:
             self._index_data = self._default_index()
+        self._note_index_loaded()
 
         self._index_data.setdefault("next_proof_id", len(self._index_data.get("proofs", [])) + 1)
         self._index_data.setdefault("proofs", [])
@@ -876,11 +997,13 @@ class ProofDatabase:
                 self._get_index_path(),
                 json.dumps(self._index_data, indent=2),
             )
+            self._note_index_written()
         self._rebuild_reverse_indexes()
 
     async def _save_index(self) -> None:
         self._base_dir.mkdir(parents=True, exist_ok=True)
         await self._atomic_write_json(self._get_index_path(), self._index_data)
+        self._note_index_written()
 
     @staticmethod
     def _serialize_record(record: ProofRecord) -> Dict[str, Any]:
@@ -1156,6 +1279,9 @@ class ProofDatabase:
                 existing.prompt_relevance_rationale = theorem_candidate.prompt_relevance_rationale
                 existing.novelty_rationale = theorem_candidate.novelty_rationale
                 existing.why_not_standard_known_result = theorem_candidate.why_not_standard_known_result
+                existing.hypothesis_liveness_rationale = (
+                    theorem_candidate.hypothesis_liveness_rationale
+                )
                 existing.source_excerpt = theorem_candidate.source_excerpt
                 existing.error_summary = error_summary
                 if cleaned_targets:
@@ -1172,6 +1298,7 @@ class ProofDatabase:
                     prompt_relevance_rationale=theorem_candidate.prompt_relevance_rationale,
                     novelty_rationale=theorem_candidate.novelty_rationale,
                     why_not_standard_known_result=theorem_candidate.why_not_standard_known_result,
+                    hypothesis_liveness_rationale=theorem_candidate.hypothesis_liveness_rationale,
                     source_excerpt=theorem_candidate.source_excerpt,
                     error_summary=error_summary,
                     suggested_lemma_targets=cleaned_targets,
@@ -1764,6 +1891,7 @@ class ProofDatabase:
                 self._index_data["proof_set_revision"] = previous_revision
                 self._rebuild_reverse_indexes()
                 await self._atomic_write_json(self._get_index_path(), self._index_data)
+                self._note_index_written()
                 await asyncio.to_thread(
                     self._save_durable_revision_sync,
                     previous_revision,
@@ -2468,20 +2596,79 @@ class ProofDatabase:
         if not novel_proofs:
             return ""
 
+        entries, outline_rendered = self._render_context_proof_entries(
+            novel_proofs, proofs_by_id, requesting_run_id
+        )
+        if not entries:
+            return ""
         lines = [
             "=== VERIFIED NOVEL MATHEMATICAL PROOFS (Lean 4 Verified) ===",
             "[These proofs have been formally verified. They represent proven mathematical truths.",
             "Novelty tiers: Major Mathematical Discovery (highest — possible prize-level discovery), Mathematical Discovery (new result), Novel Reformulation (novel reformulation of known proof), Novel Formalization (citable formulation/formalization absent from standard references or Mathlib).]",
-            "",
         ]
-        rendered_count = 0
-        notice_index = len(lines) - 1
+        if outline_rendered:
+            lines.append(PROOF_OUTLINE_NOTICE)
+        lines.append("")
+        lines.extend(entries)
+        lines.append("=== END VERIFIED PROOFS ===")
+        return "\n".join(lines)
+
+    def get_library_proofs_for_context(self, category: str, requesting_run_id: str = "") -> str:
+        """Render one proof-library collection as source content for a proof check.
+
+        Only proofs matching the library ``category`` that are not pruned for
+        ``requesting_run_id`` are rendered, in the same outline-and-expansion form
+        as the verified proofs list. Returns "" when none remain.
+        """
+        self._ensure_index_loaded_sync()
+        proofs = self._index_data.get("proofs", []) if self._index_data else []
+        proofs_by_id = {
+            str(proof.get("proof_id") or ""): proof
+            for proof in proofs
+            if str(proof.get("proof_id") or "")
+        }
+        selected = [
+            proof
+            for proof in proofs
+            if proof_matches_library_category(proof, category)
+            and is_live_context_active(proof, requesting_run_id)
+        ]
+        entries, outline_rendered = self._render_context_proof_entries(
+            selected, proofs_by_id, requesting_run_id
+        )
+        if not entries:
+            return ""
+        if outline_rendered:
+            entries.insert(0, PROOF_OUTLINE_NOTICE)
+        return "\n".join(entries)
+
+    def _render_context_proof_entries(
+        self,
+        selected: List[Dict[str, Any]],
+        proofs_by_id: Dict[str, Dict[str, Any]],
+        requesting_run_id: str,
+    ) -> tuple[List[str], bool]:
+        """Render verified proofs for model context; returns (lines, outline offered).
+
+        A group-ranked proof is rendered atomically with its complete active
+        member set, or left out when a member is missing or pruned.
+        """
+        lines: List[str] = []
         outline_rendered = False
 
         def proof_entry(record: Dict[str, Any], heading: str, source_line: str = "") -> List[str]:
             # Each proof is shown as its outline (a master proof as its solved
             # template) and offered for expansion, or in full when short.
             nonlocal outline_rendered
+            hypothesis_status = str(record.get("hypothesis_status") or "")
+            if hypothesis_status == "unverified":
+                # A conditional result whose hypotheses were not shown to hold
+                # where the problem is open must not be built on as if they did.
+                heading = f"{heading} (CONDITIONAL: its hypotheses are not shown to hold in the open case)"
+            elif hypothesis_status in {"contradictory", "reduces_to_solved"}:
+                # Reaches this block as a member of another proof's group, or
+                # directly from a not_novel/all collection (proof_set checks).
+                heading = f"{heading} (VACUOUS: its hypotheses contradict each other or only cover a solved case)"
             lean_code, summary = self._master_template_inputs(record)
             entry, offered = render_proof_entry(
                 heading=heading,
@@ -2496,14 +2683,11 @@ class ProofDatabase:
             outline_rendered = outline_rendered or offered
             return entry
 
-        for index, proof in enumerate(novel_proofs, start=1):
-            tier = proof.get("novelty_tier", "")
-            tier_label = {
-                "major_mathematical_discovery": "Major Mathematical Discovery",
-                "mathematical_discovery": "Mathematical Discovery",
-                "novel_variant": "Novel Reformulation",
-                "novel_formulation": "Novel Formalization",
-            }.get(tier, "Novel")
+        for index, proof in enumerate(selected, start=1):
+            tier_label = _CONTEXT_TIER_LABELS.get(
+                str(proof.get("novelty_tier") or ""),
+                "Novel" if proof.get("novel") else "Known",
+            )
             if str(proof.get("novelty_scope") or "standalone") == "group":
                 member_ids = list(dict.fromkeys([
                     *list(proof.get("novelty_group_proof_ids") or []),
@@ -2526,8 +2710,6 @@ class ProofDatabase:
                 )
                 for member in members:
                     lines.extend(proof_entry(member, f"GROUP MEMBER {member.get('proof_id', '')}"))
-                lines.append("---")
-                rendered_count += 1
             else:
                 lines.extend(
                     proof_entry(
@@ -2536,14 +2718,8 @@ class ProofDatabase:
                         f"Source: {proof.get('source_type', '')} {proof.get('source_id', '')}".strip(),
                     )
                 )
-                lines.append("---")
-                rendered_count += 1
-        if rendered_count == 0:
-            return ""
-        if outline_rendered:
-            lines.insert(notice_index, PROOF_OUTLINE_NOTICE)
-        lines.append("=== END VERIFIED PROOFS ===")
-        return "\n".join(lines)
+            lines.append("---")
+        return lines, outline_rendered
 
     @staticmethod
     def strip_injected_proof_context(prompt: str) -> str:
@@ -2818,6 +2994,9 @@ class ProofDatabase:
                 "independent_novelty_reasoning": proof_data.get(
                     "independent_novelty_reasoning", ""
                 ),
+                "hypothesis_status": proof_data.get("hypothesis_status", ""),
+                "hypothesis_status_reason": proof_data.get("hypothesis_status_reason", ""),
+                "hypothesis_probe": proof_data.get("hypothesis_probe", ""),
                 "exact_duplicate_proof_id": proof_data.get(
                     "exact_duplicate_proof_id", ""
                 ),
@@ -2864,16 +3043,43 @@ class ProofDatabase:
 
         return results
 
+    @staticmethod
+    def _library_proofs_dir(session_id: str) -> Path:
+        """The proofs folder of one Autonomous library session ("legacy" is the flat store)."""
+        if session_id == "legacy":
+            return Path(system_config.data_dir) / "proofs"
+        safe_session = validate_single_path_component(session_id, "session ID")
+        return resolve_path_within_root(
+            Path(system_config.auto_sessions_base_dir), safe_session, "proofs"
+        )
+
+    @staticmethod
+    def _history_run_proofs_dir(history_root: Path, session_id: str) -> Path:
+        """The proofs folder of one archived manual proof run."""
+        safe_session = validate_single_path_component(session_id, "manual proof run ID")
+        return resolve_path_within_root(Path(history_root), safe_session, "proofs")
+
+    async def list_library_session_proofs(self, session_id: str) -> List[Dict[str, Any]]:
+        """List every library entry of one Autonomous session."""
+        proofs_dir = self._library_proofs_dir(session_id)
+        if not proofs_dir.exists():
+            return []
+        return await self._list_proofs_from_directory(proofs_dir, session_id, "all")
+
+    async def list_library_run_proofs_from_history(
+        self,
+        history_root: Path,
+        session_id: str,
+    ) -> List[Dict[str, Any]]:
+        """List every library entry of one archived manual proof run."""
+        proofs_dir = self._history_run_proofs_dir(history_root, session_id)
+        if not proofs_dir.exists():
+            return []
+        return await self._list_proofs_from_directory(proofs_dir, proofs_dir.parent.name, "all")
+
     async def get_library_proof(self, session_id: str, proof_id: str) -> Optional[Dict[str, Any]]:
         """Get a single proof from a specific session for the proof library viewer."""
-        if session_id == "legacy":
-            proofs_dir = Path(system_config.data_dir) / "proofs"
-        else:
-            safe_session = validate_single_path_component(session_id, "session ID")
-            proofs_dir = resolve_path_within_root(
-                Path(system_config.auto_sessions_base_dir), safe_session, "proofs"
-            )
-
+        proofs_dir = self._library_proofs_dir(session_id)
         if not proofs_dir.exists():
             return None
 
@@ -2886,11 +3092,12 @@ class ProofDatabase:
         proof_id: str,
     ) -> Optional[Dict[str, Any]]:
         """Get one archived manual proof by run id and proof id."""
-        safe_session = validate_single_path_component(session_id, "manual proof run ID")
-        proofs_dir = resolve_path_within_root(Path(history_root), safe_session, "proofs")
+        proofs_dir = self._history_run_proofs_dir(history_root, session_id)
         if not proofs_dir.exists():
             return None
-        return await self.get_library_proof_from_directory(proofs_dir, safe_session, proof_id)
+        return await self.get_library_proof_from_directory(
+            proofs_dir, proofs_dir.parent.name, proof_id
+        )
 
     async def get_library_proof_from_directory(
         self,
@@ -2944,9 +3151,9 @@ class ProofDatabase:
                 logger.debug("Failed to read proof detail session metadata at %s: %s", metadata_path, exc)
 
         return {
+            **proof_data,
             "library_id": f"{session_id}:{proof_id}",
             "session_id": session_id,
-            **proof_data,
             "run_id": str(proof_data.get("run_id") or session_run_id or session_id).strip(),
             "user_prompt": str(
                 proof_data.get("user_prompt")

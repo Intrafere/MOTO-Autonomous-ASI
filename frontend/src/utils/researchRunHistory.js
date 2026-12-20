@@ -20,6 +20,14 @@ function compareStage2Papers(a, b) {
   return toTimestamp(a.created_at) - toTimestamp(b.created_at);
 }
 
+function compareStage1Brainstorms(a, b) {
+  return toTimestamp(a.created_at) - toTimestamp(b.created_at);
+}
+
+function latestBrainstormActivity(brainstorm) {
+  return Math.max(toTimestamp(brainstorm.created_at), toTimestamp(brainstorm.last_activity));
+}
+
 function compareStage3Answers(a, b) {
   return toTimestamp(b.completion_date) - toTimestamp(a.completion_date);
 }
@@ -77,6 +85,7 @@ function buildFallbackRun(sessionId, seedItem = null) {
     sessionPaperCount: null,
     isLegacy: sessionId === 'legacy',
     isCurrent: false,
+    stage1Brainstorms: [],
     stage2Papers: [],
     stage3Answers: [],
   };
@@ -84,6 +93,7 @@ function buildFallbackRun(sessionId, seedItem = null) {
 
 export function buildResearchRunGroups({
   sessionsResponse = null,
+  stage1Brainstorms = [],
   stage2Papers = [],
   stage3Answers = [],
 }) {
@@ -119,6 +129,7 @@ export function buildResearchRunGroups({
           sessionPaperCount: session.paper_count ?? null,
           isLegacy: sessionId === 'legacy',
           isCurrent: sessionId === currentSessionId,
+          stage1Brainstorms: [],
           stage2Papers: [],
           stage3Answers: [],
         }
@@ -127,6 +138,17 @@ export function buildResearchRunGroups({
     groups.set(sessionId, group);
     return group;
   };
+
+  for (const brainstorm of stage1Brainstorms) {
+    const group = ensureGroup(brainstorm.session_id, brainstorm);
+    group.stage1Brainstorms.push(brainstorm);
+    if (shouldUpgradePrompt(group.userPrompt)) {
+      group.userPrompt = resolvePrompt(group.sessionId, brainstorm.user_prompt, brainstorm.user_research_prompt);
+    }
+    if (!group.createdAt) {
+      group.createdAt = brainstorm.created_at || null;
+    }
+  }
 
   for (const paper of stage2Papers) {
     const group = ensureGroup(paper.session_id, paper);
@@ -151,14 +173,18 @@ export function buildResearchRunGroups({
   }
 
   const runGroups = Array.from(groups.values()).map((group) => {
+    const sortedStage1Brainstorms = [...group.stage1Brainstorms].sort(compareStage1Brainstorms);
     const sortedStage2Papers = [...group.stage2Papers].sort(compareStage2Papers);
     const sortedStage3Answers = [...group.stage3Answers].sort(compareStage3Answers);
     const latestStage2At = sortedStage2Papers.length > 0 ? Math.max(...sortedStage2Papers.map((paper) => toTimestamp(paper.created_at))) : 0;
     const latestStage3At = sortedStage3Answers.length > 0 ? Math.max(...sortedStage3Answers.map((answer) => toTimestamp(answer.completion_date))) : 0;
-    const latestActivityAt = Math.max(toTimestamp(group.createdAt), latestStage2At, latestStage3At);
+    const latestStage1At = sortedStage1Brainstorms.length > 0 ? Math.max(...sortedStage1Brainstorms.map(latestBrainstormActivity)) : 0;
+    const latestActivityAt = Math.max(toTimestamp(group.createdAt), latestStage1At, latestStage2At, latestStage3At);
 
     return {
       ...group,
+      stage1Brainstorms: sortedStage1Brainstorms,
+      stage1BrainstormCount: sortedStage1Brainstorms.length,
       stage2Papers: sortedStage2Papers,
       stage3Answers: sortedStage3Answers,
       stage2PaperCount: sortedStage2Papers.length,

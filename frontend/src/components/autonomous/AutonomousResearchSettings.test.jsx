@@ -508,3 +508,41 @@ test('Concurrent Proof Attempts stays editable during a run and saves only that 
     smt_timeout: 300,
   });
 });
+
+test('marks the roles Start refused in red and lists why', async () => {
+  const config = {
+    ...baseConfig,
+    writer_model: '',
+    submitter_configs: [{ ...baseConfig.submitter_configs[0], modelId: '' }],
+  };
+  const settingsIssues = {
+    errors: ['Submitter 1: select a provider and model', 'Writing Submitter: select a provider and model'],
+    roleIssues: [{ role: 'submitter_1', field: 'model' }, { role: 'writer', field: 'model' }],
+  };
+  render(
+    <AutonomousResearchSettings
+      config={config}
+      onConfigChange={vi.fn()}
+      models={[]}
+      capabilities={{ lmStudioEnabled: true, genericMode: false }}
+      connectivityStatus={{ skills: { agent_conversation_memory: { enabled: true } } }}
+      isRunning={false}
+      settingsIssues={settingsIssues}
+      settingsIssueRequest={1}
+    />,
+  );
+  const banner = await screen.findByRole('alert');
+  expect(within(banner).getByText('Writing Submitter: select a provider and model')).toBeInTheDocument();
+  const invalidCards = document.querySelectorAll('.role-config-card--invalid');
+  expect(invalidCards).toHaveLength(2);
+  const invalidSelects = document.querySelectorAll('select.settings-field--invalid');
+  expect(invalidSelects).toHaveLength(2);
+  invalidSelects.forEach((select) => expect(select).toHaveAttribute('aria-invalid', 'true'));
+});
+
+test('shows no red marks without refused roles', async () => {
+  renderSettings();
+  await screen.findAllByText('Validator');
+  expect(document.querySelector('.role-config-card--invalid')).toBeNull();
+  expect(document.querySelector('.settings-issues-banner')).toBeNull();
+});

@@ -1259,6 +1259,8 @@ async def _generate_assistant_selection_payload(
         response_format=response_format,
         _moto_disable_supercharge=True,
         _moto_reasoning_effort_override="none",
+        # Assistant selection stays one model call: no answer-sooner resends.
+        _moto_output_cut_off_note_retries=0,
     )
     try:
         payload = parse_json(extract_response_text(response, context="assistant_proof_search"))

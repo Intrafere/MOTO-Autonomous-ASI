@@ -179,10 +179,16 @@ export function normalizeActivityEvent(event = {}, defaults = {}) {
   return normalized;
 }
 
+// Feed rows already carry their identity; normalizing every recent row again
+// for each new event made catching up on a large backlog take seconds.
+const storedActivityIdentity = (event) => (
+  event?.activityIdentity || normalizeActivityEvent(event).activityIdentity
+);
+
 export function hasRecentActivityDuplicate(events = [], candidate = {}, limit = 500) {
-  const identity = normalizeActivityEvent(candidate).activityIdentity;
+  const identity = storedActivityIdentity(candidate);
   return Boolean(identity) && events.slice(-limit).some(
-    (event) => normalizeActivityEvent(event).activityIdentity === identity,
+    (event) => storedActivityIdentity(event) === identity,
   );
 }
 
@@ -195,7 +201,7 @@ export function hasRecentActivityDuplicate(events = [], candidate = {}, limit = 
  * Returns ``events`` itself when nothing is new.
  */
 export function appendUniqueActivityEvents(events = [], candidates = [], limit = Infinity) {
-  const identityOf = (event) => event?.activityIdentity || normalizeActivityEvent(event).activityIdentity;
+  const identityOf = storedActivityIdentity;
   const seen = new Set(events.map(identityOf));
   const appended = [];
   candidates.forEach((candidate) => {

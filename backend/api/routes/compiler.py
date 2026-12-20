@@ -10,9 +10,14 @@ from pathlib import Path
 from datetime import datetime
 import aiofiles
 
+from backend.api.provider_failure_reset import (
+    defer_provider_failure_reset,
+    reset_provider_failures_for_user_action,
+)
 from backend.api.routes import websocket
 from backend.shared.chat_log_recorder import set_task_run_scope
 from backend.shared.cli_control import remember_start_request
+from backend.shared.lean_execution_gate import LEAN_PRIORITY_MANUAL, lean_check_priority
 from backend.shared.models import (
     DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
     CompilerStartRequest,
@@ -332,6 +337,8 @@ async def _run_saved_compiler_paper_proof_check(
 
 def _get_start_conflict() -> str | None:
     """Return a user-facing conflict message if another workflow is active."""
+    if workflow_start_guard.start_block_reason:
+        return workflow_start_guard.start_block_reason
     if workflow_start_guard.active_owner:
         if workflow_start_guard.active_owner == COMPILER_PROOF_ONLY_OWNER:
             return "Compiler proof verification is already running"
@@ -636,6 +643,7 @@ async def start_compiler(request: CompilerStartRequest):
                             "message": "Mathematical proof output requires Lean 4 proof verification to be enabled.",
                         },
                     )
+                await reset_provider_failures_for_user_action("compiler_start")
                 async with get_manual_proof_context_lock():
                     reservation_token = await ProofVerificationStage.reserve_source(
                         "brainstorm",
@@ -858,6 +866,7 @@ async def start_compiler(request: CompilerStartRequest):
                 allow_mathematical_proofs=effective_allow_mathematical_proofs
             )
 
+            await reset_provider_failures_for_user_action("compiler_start")
             # Start coordinator
             token_tracker.reset()
             token_tracker.start_timer()
@@ -938,6 +947,7 @@ async def stop_compiler():
     """Stop the compiler system."""
     global _compiler_proof_only_task
     async with workflow_start_guard.reserve():
+        defer_provider_failure_reset("compiler_stop")
         try:
             if _compiler_proof_only_task and not _compiler_proof_only_task.done():
                 _compiler_proof_only_task.cancel()
@@ -1231,17 +1241,19 @@ async def _save_paper_unlocked():
                     "has_attribution": bool(attribution_section),
                     "proof_check_scheduled": False,
                 }
-            task = asyncio.create_task(
-                _run_saved_compiler_paper_proof_check(
-                    full_content,
-                    source_title,
-                    proof_config,
-                    output_path,
-                    source_id=proof_source_id,
-                    source_reserved=True,
-                    source_reservation_token=reservation_token,
+            # A user-started check: its Lean checks queue behind workflow checks.
+            with lean_check_priority(LEAN_PRIORITY_MANUAL):
+                task = asyncio.create_task(
+                    _run_saved_compiler_paper_proof_check(
+                        full_content,
+                        source_title,
+                        proof_config,
+                        output_path,
+                        source_id=proof_source_id,
+                        source_reserved=True,
+                        source_reservation_token=reservation_token,
+                    )
                 )
-            )
             _saved_compiler_proof_tasks.add(task)
             task.add_done_callback(_log_background_task_failure)
         
@@ -1328,6 +1340,7 @@ async def clear_paper(confirm: bool = False):
             blocker = await _manual_proof_clear_blocker()
             if blocker:
                 raise HTTPException(status_code=409, detail=blocker)
+            defer_provider_failure_reset("compiler_clear")
             if compiler_coordinator.is_running:
                 await compiler_coordinator.stop()
             _release_compiler_workflow_lease()

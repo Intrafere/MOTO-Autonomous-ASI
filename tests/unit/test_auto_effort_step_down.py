@@ -11,12 +11,16 @@ from backend.shared import reasoning_effort_ladder
 from backend.shared.api_client_manager import APIClientManager
 from backend.shared.models import ModelConfig
 from backend.shared.openai_codex_client import OpenAICodexRequestError
+from backend.shared.provider_errors import ProviderContextLengthError, ProviderRouteIdentity
 from backend.shared.reasoning_effort_ladder import next_lower_effort, sent_reasoning_effort
 from backend.shared.subscription_providers.vllm import VLLM_PROFILE, VllmModelSettings
 
 ROLE = "aggregator_submitter_1"
 CLAUDE = "claude-haiku-5-5"
 OUTPUT_CAP = 128_000
+NOTE = APIClientManager.OUTPUT_CUT_OFF_RETRY_NOTE
+# Note-only resends are unlimited by default; hand-back tests set this limit per call.
+NOTE_RETRIES = 2
 
 Events = List[Tuple[str, Dict[str, Any]]]
 
@@ -181,6 +185,9 @@ async def test_auto_reply_with_no_answer_steps_down_until_an_answer_arrives():
 
     assert response["choices"][0]["message"]["content"] == "{}"
     assert [call.get("_moto_auto_effort_steps") for call in calls] == [None, {"role": "xhigh"}, {"role": "high"}]
+    # Every resend asks the model to reach its answer sooner; the first send does not.
+    assert calls[0]["messages"] == [{"role": "user", "content": "hello"}]
+    assert [call["messages"] for call in calls[1:]] == [[{"role": "user", "content": f"hello\n\n{NOTE}"}]] * 2
 
     steps = _named(events, "provider_retry_cooldown")
     assert [step["retry_attempt"] for step in steps] == [1, 2]
@@ -195,6 +202,7 @@ async def test_auto_reply_with_no_answer_steps_down_until_an_answer_arrives():
     assert "reached its output limit (128,000 tokens) while still thinking at reasoning effort max" in first["message"]
     assert "wrote no answer" in first["message"]
     assert "stepping down from max to xhigh" in first["message"]
+    assert "asking the model to reach its answer sooner" in first["message"]
     assert "stepping down from xhigh to high" in second["message"]
     assert first["event_id"] != second["event_id"]
     assert first["correlation_id"] == second["correlation_id"]
@@ -248,18 +256,27 @@ async def test_a_call_never_steps_back_above_what_a_parallel_call_already_reache
 
 
 @pytest.mark.asyncio
-async def test_auto_with_no_lower_effort_left_reports_the_error_and_returns_the_reply():
+async def test_auto_with_no_lower_effort_left_resends_with_the_note_then_returns_the_reply():
     manager, events = _manager()
     calls: List[Dict[str, Any]] = []
     every_level = {"max", "xhigh", "high", "medium", "low"}
     with patch.object(manager, "_generate_completion_once_routed", new=_route(manager, every_level, calls)):
-        response = await _call(manager)
+        response = await _call(manager, _moto_output_cut_off_note_retries=NOTE_RETRIES)
 
     assert response["choices"][0]["message"]["content"] == ""
-    assert len(calls) == 5
-    assert len(_named(events, "provider_retry_cooldown")) == 4
+    assert len(calls) == 5 + NOTE_RETRIES
+    # The note-only resends stay at the lowest level.
+    assert [call.get("_moto_auto_effort_steps") for call in calls[5:]] == [{"role": "low"}] * NOTE_RETRIES
+    steps = _named(events, "provider_retry_cooldown")
+    assert [step["retry_attempt"] for step in steps] == list(range(1, 5 + NOTE_RETRIES))
+    assert len({step["correlation_id"] for step in steps}) == 1
+    assert "Auto reasoning effort has no lower level left" in steps[4]["message"]
+    assert "asking the model to reach its answer sooner (extra try 1 of 2)" in steps[4]["message"]
+    assert "(extra try 2 of 2)" in steps[5]["message"]
     (failure,) = _named(events, "model_output_contract_failed")
     assert "while still thinking at reasoning effort low" in failure["message"]
+    # Every resend carried the note: four step-downs and two note-only resends.
+    assert "MOTO asked it 6 times to reach its answer sooner" in failure["message"]
     assert "no lower level to step down to" in failure["message"]
     assert failure["contract_stage"] == "output_limit"
     assert failure["activity_classification"] == "operational"
@@ -272,11 +289,17 @@ async def test_an_effort_the_user_chose_is_never_lowered():
     manager, events = _manager("max")
     calls: List[Dict[str, Any]] = []
     with patch.object(manager, "_generate_completion_once_routed", new=_route(manager, {"max"}, calls)):
-        response = await _call(manager)
+        response = await _call(manager, _moto_output_cut_off_note_retries=NOTE_RETRIES)
 
     assert response["choices"][0]["message"]["content"] == ""
-    assert len(calls) == 1
-    assert not _named(events, "provider_retry_cooldown")
+    assert len(calls) == 1 + NOTE_RETRIES
+    assert all(call.get("_moto_auto_effort_steps") is None for call in calls)
+    assert all(call["messages"][-1]["content"].endswith(NOTE) for call in calls[1:])
+    steps = _named(events, "provider_retry_cooldown")
+    assert len(steps) == NOTE_RETRIES
+    assert all(step["reason"] == "reasoning_output_exhausted" for step in steps)
+    assert "set to a fixed level, so MOTO did not lower it" in steps[0]["message"]
+    assert "reach its answer sooner (extra try 1 of 2)" in steps[0]["message"]
     (failure,) = _named(events, "model_output_contract_failed")
     assert "at reasoning effort max and wrote no answer" in failure["message"]
     assert "set to a fixed level, so MOTO did not lower it" in failure["message"]
@@ -287,8 +310,9 @@ async def test_a_caller_effort_override_is_never_stepped_down_or_remembered():
     manager, events = _manager()
     calls: List[Dict[str, Any]] = []
     with patch.object(manager, "_generate_completion_once_routed", new=_route(manager, {"max", "low"}, calls)):
-        await _call(manager, _moto_reasoning_effort_override="low")
-        assert len(calls) == 1
+        await _call(manager, _moto_reasoning_effort_override="low", _moto_output_cut_off_note_retries=NOTE_RETRIES)
+        assert len(calls) == 1 + NOTE_RETRIES
+        assert {call["_moto_reasoning_effort_override"] for call in calls} == {"low"}
         (failure,) = _named(events, "model_output_contract_failed")
         assert "fixed level" not in failure["message"]
         assert "Raise this role's Max Output Tokens" in failure["message"]
@@ -371,12 +395,12 @@ async def test_boost_next_reply_cut_off_at_every_level_uses_one_count():
     with patch("backend.shared.api_client_manager.boost_manager", boost), \
             patch.object(manager, "_generate_completion_once_routed",
                          new=_boost_route(manager, calls, every_level)):
-        response = await _call(manager)
+        response = await _call(manager, _moto_output_cut_off_note_retries=NOTE_RETRIES)
 
     # The cut-off reply goes back unchanged as the one boosted answer of this call.
     assert response["choices"][0]["message"]["content"] == ""
-    assert len(calls) == 4
-    assert [call["_moto_force_boost_mode"] for call in calls] == ["next_count"] * 4
+    assert len(calls) == 4 + NOTE_RETRIES
+    assert [call["_moto_force_boost_mode"] for call in calls] == ["next_count"] * (4 + NOTE_RETRIES)
     assert len(_named(events, "model_output_contract_failed")) == 1
     assert boost.boost_next_count == 2
 
@@ -467,12 +491,13 @@ async def test_codex_output_truncation_at_a_chosen_effort_still_raises():
         "OpenAI Codex stream ended with status=incomplete. Detail: {\"reason\": \"max_output_tokens\"}",
         error_code="max_output_tokens", failure_kind="output_truncated",
     )
-    completion = AsyncMock(side_effect=[truncated])
+    completion = AsyncMock(side_effect=[truncated] * (1 + NOTE_RETRIES))
     with patch("backend.shared.api_client_manager.openai_codex_client.generate_completion", new=completion):
         with pytest.raises(OpenAICodexRequestError):
-            await _call(manager)
+            await _call(manager, _moto_output_cut_off_note_retries=NOTE_RETRIES)
 
-    assert completion.await_count == 1
+    assert completion.await_count == 1 + NOTE_RETRIES
+    assert [call.kwargs["reasoning_effort"] for call in completion.await_args_list] == ["high"] * (1 + NOTE_RETRIES)
     (failure,) = _named(events, "model_output_contract_failed")
     assert "set to a fixed level" in failure["message"]
 
@@ -494,15 +519,191 @@ async def test_only_a_reply_cut_off_with_no_answer_steps_down(reply_kwargs):
 
 
 @pytest.mark.asyncio
-async def test_a_local_model_cut_off_reports_the_error_without_resending():
+async def test_a_model_with_no_effort_to_lower_is_resent_with_the_note():
     manager, events = _manager(provider="lm_studio", model="local-model")
     routed = AsyncMock(return_value=_reply(
         manager, requested=None, answer="", provider="lm_studio", model="local-model",
     ))
     with patch.object(manager, "_generate_completion_once_routed", new=routed):
-        await _call(manager)
+        await _call(manager, _moto_output_cut_off_note_retries=NOTE_RETRIES)
 
-    assert routed.await_count == 1
+    assert routed.await_count == 1 + NOTE_RETRIES
+    steps = _named(events, "provider_retry_cooldown")
+    assert len(steps) == NOTE_RETRIES
+    assert "local-model reached its output limit (128,000 tokens) before writing any answer. MOTO is sending" in steps[0]["message"]
+    assert all("reasoning effort" not in step["message"] for step in steps)
     (failure,) = _named(events, "model_output_contract_failed")
     assert "local-model reached its output limit (128,000 tokens) before writing any answer" in failure["message"]
     assert "reasoning effort" not in failure["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort,provider,model", [
+    ("max", "claude_api", CLAUDE),
+    ("auto", "lm_studio", "local-model"),
+    ("auto", "vllm", "local-model"),
+    ("high", "openrouter", "vendor/model"),
+])
+async def test_a_noted_resend_that_answers_goes_back_on_every_route(effort, provider, model):
+    manager, events = _manager(effort, provider=provider, model=model)
+    replies = [
+        _reply(manager, requested=effort, answer="", provider=provider, model=model),
+        _reply(manager, requested=effort, answer="{}", provider=provider, model=model),
+    ]
+    routed = AsyncMock(side_effect=replies)
+    with patch.object(manager, "_generate_completion_once_routed", new=routed):
+        response = await _call(manager)
+
+    assert response["choices"][0]["message"]["content"] == "{}"
+    assert routed.await_count == 2
+    assert routed.await_args_list[1].kwargs["messages"][-1]["content"].endswith(NOTE)
+    assert len(_named(events, "provider_retry_cooldown")) == 1
+    assert not _named(events, "model_output_contract_failed")
+
+
+def test_the_note_follows_the_last_turn_without_changing_or_stacking():
+    plain = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"}]
+    noted = APIClientManager._with_output_cut_off_note(plain)
+    assert noted == [plain[0], {"role": "user", "content": f"task\n\n{NOTE}"}]
+    assert plain[1]["content"] == "task"
+    # Built from the caller's messages each time, so a second resend has one note.
+    assert APIClientManager._with_output_cut_off_note(plain) == noted
+
+    tool_turn = [{"role": "user", "content": "task"}, {"role": "tool", "tool_call_id": "c", "content": "42"}]
+    assert APIClientManager._with_output_cut_off_note(tool_turn) == [*tool_turn, {"role": "user", "content": NOTE}]
+    structured = [{"role": "user", "content": [{"type": "text", "text": "task"}]}]
+    assert APIClientManager._with_output_cut_off_note(structured) == [*structured, {"role": "user", "content": NOTE}]
+
+
+@pytest.mark.asyncio
+async def test_a_noted_resend_too_large_for_the_context_returns_the_earlier_cut_off():
+    manager, events = _manager("max")
+    cut_off = _reply(manager, requested="max", answer="")
+    too_large = ProviderContextLengthError(
+        "prompt too long", route=ProviderRouteIdentity(provider="claude_api", model=CLAUDE, role_id=ROLE),
+    )
+    routed = AsyncMock(side_effect=[cut_off, too_large])
+    with patch.object(manager, "_generate_completion_once_routed", new=routed):
+        response = await _call(manager)
+
+    assert response is cut_off
+    assert routed.await_count == 2
+    (failure,) = _named(events, "model_output_contract_failed")
+    assert "no longer fit the context window" in failure["message"]
+    # The rejected request never reached the model, so no ask is claimed.
+    assert "MOTO asked it" not in failure["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_resend_returns_the_earlier_cut_off_instead_of_its_error():
+    manager, events = _manager("max")
+    cut_off = _reply(manager, requested="max", answer="")
+    routed = AsyncMock(side_effect=[cut_off, cut_off, RuntimeError("template rejects two user turns")])
+    with patch.object(manager, "_generate_completion_once_routed", new=routed):
+        response = await _call(manager)
+
+    assert response is cut_off
+    assert routed.await_count == 3
+    (failure,) = _named(events, "model_output_contract_failed")
+    assert "MOTO asked it once to reach its answer sooner" in failure["message"]
+    assert "The request MOTO sent again failed (RuntimeError)" in failure["message"]
+
+
+@pytest.mark.asyncio
+async def test_max_call_time_stopping_a_resend_returns_the_earlier_cut_off():
+    import asyncio
+
+    from backend.shared.api_client_manager import RetryableProviderError
+
+    manager, events = _manager("max")
+    cut_off = _reply(manager, requested="max", answer="")
+    resend_started = asyncio.Event()
+
+    async def routed(**kwargs):
+        if routed.calls:
+            resend_started.set()
+            await asyncio.sleep(3600)
+        routed.calls += 1
+        return cut_off
+
+    routed.calls = 0
+
+    async def max_call_time(call, *, task_id, role_id, model):
+        # The role's Max call time ends the call while its noted resend runs.
+        task = asyncio.ensure_future(call)
+        await resend_started.wait()
+        task.cancel()
+        raise RetryableProviderError(
+            provider="claude_api", provider_label="Claude API", role_id=role_id, model=model,
+            reason="max_call_time_exceeded", message="stopped", task_id=task_id,
+        )
+
+    with patch.object(manager, "_generate_completion_once_routed", new=routed), \
+            patch.object(manager, "_with_role_max_call_time", new=max_call_time):
+        response = await _call(manager)
+
+    assert response is cut_off
+    (failure,) = _named(events, "model_output_contract_failed")
+    assert "Max call time stopped the request MOTO sent again" in failure["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_caller_held_to_one_call_gets_no_note_resends():
+    manager, events = _manager("max")
+    routed = AsyncMock(return_value=_reply(manager, requested="max", answer=""))
+    with patch.object(manager, "_generate_completion_once_routed", new=routed):
+        await _call(manager, _moto_output_cut_off_note_retries=0)
+
+    assert routed.await_count == 1
+    assert "_moto_output_cut_off_note_retries" not in routed.await_args.kwargs
+    assert not _named(events, "provider_retry_cooldown")
+    assert len(_named(events, "model_output_contract_failed")) == 1
+
+
+@pytest.mark.asyncio
+async def test_token_measurement_uses_the_messages_that_produced_the_reply():
+    manager, _events = _manager("max")
+    replies = [_reply(manager, requested="max", answer=""), _reply(manager, requested="max", answer="{}")]
+    with patch.object(manager, "_generate_completion_once_routed", new=AsyncMock(side_effect=replies)), \
+            patch.object(manager, "_schedule_token_measurement") as measure:
+        await _call(manager)
+
+    measured = measure.call_args.args[1]
+    assert measured[-1]["content"].endswith(NOTE)
+
+
+@pytest.mark.asyncio
+async def test_a_context_error_on_the_first_send_still_raises():
+    manager, _events = _manager("max")
+    too_large = ProviderContextLengthError(
+        "prompt too long", route=ProviderRouteIdentity(provider="claude_api", model=CLAUDE, role_id=ROLE),
+    )
+    with patch.object(manager, "_generate_completion_once_routed", new=AsyncMock(side_effect=too_large)):
+        with pytest.raises(ProviderContextLengthError):
+            await _call(manager)
+
+
+def test_note_only_resends_have_no_limit_by_default():
+    assert APIClientManager.OUTPUT_CUT_OFF_NOTE_RETRIES is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort,provider,model", [
+    ("max", "claude_api", CLAUDE),
+    ("auto", "lm_studio", "local-model"),
+])
+async def test_a_route_that_cannot_lower_effort_keeps_resending_until_an_answer(effort, provider, model):
+    manager, events = _manager(effort, provider=provider, model=model)
+    cut_offs = [_reply(manager, requested=effort, answer="", provider=provider, model=model) for _ in range(12)]
+    answer = _reply(manager, requested=effort, answer="{}", provider=provider, model=model)
+    routed = AsyncMock(side_effect=[*cut_offs, answer])
+    with patch.object(manager, "_generate_completion_once_routed", new=routed):
+        response = await _call(manager)
+
+    assert response["choices"][0]["message"]["content"] == "{}"
+    assert routed.await_count == 13
+    assert all(call.kwargs["messages"][-1]["content"].endswith(NOTE) for call in routed.await_args_list[1:])
+    steps = _named(events, "provider_retry_cooldown")
+    assert [step["retry_attempt"] for step in steps] == list(range(1, 13))
+    assert "(extra try 12)" in steps[-1]["message"] and " of " not in steps[-1]["message"].split("extra try")[1]
+    assert not _named(events, "model_output_contract_failed")

@@ -1354,6 +1354,75 @@
       "title": "Clear destroys history or leaves active state"
     },
     {
+      "description": "A Lean-verified theorem whose hypotheses contradict or only cover an already-solved case keeps a novel rating or is discarded instead of stored as not novel, or a malformed hypothesis status fails or rewrites the primary novelty decision.",
+      "existing_scenarios": [
+        "focused_hypothesis_bad_extension_never_fails_reply",
+        "focused_hypothesis_collapse_rates_not_novel_standalone",
+        "focused_hypothesis_details_collapse_not_novel",
+        "focused_hypothesis_invalid_status_unclassified",
+        "focused_hypothesis_lean_contradiction_wins",
+        "focused_hypothesis_live_status_keeps_rating",
+        "focused_hypothesis_probe_errors_unavailable",
+        "focused_hypothesis_unreasoned_collapse_unverified",
+        "focused_registration_lean_contradiction_stored_not_novel",
+        "focused_registration_probe_failure_still_registers",
+        "focused_registration_review_collapse_records_followup",
+        "model_current_product_law_families"
+      ],
+      "gap_score": 0,
+      "missing_isolated_artifacts": [],
+      "priority": "high",
+      "rank": 25,
+      "required_adapters": [
+        "model",
+        "focused_production"
+      ],
+      "required_fields": [
+        "hypothesis_novelty",
+        "proof_scope_isolation",
+        "prompt_context"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "support": [
+        {
+          "adapter": "model",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "model_current_product_law_families"
+          ],
+          "status": "passed"
+        },
+        {
+          "adapter": "focused_production",
+          "missing_invariants": [],
+          "result_statuses": [
+            "passed"
+          ],
+          "scenario_ids": [
+            "focused_hypothesis_bad_extension_never_fails_reply",
+            "focused_hypothesis_collapse_rates_not_novel_standalone",
+            "focused_hypothesis_details_collapse_not_novel",
+            "focused_hypothesis_invalid_status_unclassified",
+            "focused_hypothesis_lean_contradiction_wins",
+            "focused_hypothesis_live_status_keeps_rating",
+            "focused_hypothesis_probe_errors_unavailable",
+            "focused_hypothesis_unreasoned_collapse_unverified",
+            "focused_registration_lean_contradiction_stored_not_novel",
+            "focused_registration_probe_failure_still_registers",
+            "focused_registration_review_collapse_records_followup"
+          ],
+          "status": "passed"
+        }
+      ],
+      "supporting_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "title": "Conditional proof with dead hypotheses is rated novel or lost"
+    },
+    {
       "description": "A directly injected source reappears as supplemental evidence, or optional retrieval silently replaces mandatory source text when the configured context is too small.",
       "existing_scenarios": [
         "generated_rag_prompt_boundaries_seed_29",
@@ -1364,7 +1433,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 25,
+      "rank": 26,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1415,7 +1484,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 26,
+      "rank": 27,
       "required_adapters": [
         "model"
       ],
@@ -1450,7 +1519,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 27,
+      "rank": 28,
       "required_adapters": [
         "model"
       ],
@@ -1487,7 +1556,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 28,
+      "rank": 29,
       "required_adapters": [
         "model"
       ],
@@ -1528,7 +1597,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 29,
+      "rank": 30,
       "required_adapters": [
         "model",
         "focused_production"
@@ -1580,7 +1649,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 30,
+      "rank": 31,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1632,7 +1701,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 31,
+      "rank": 32,
       "required_adapters": [
         "model",
         "focused_production"
@@ -1682,7 +1751,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 32,
+      "rank": 33,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1731,7 +1800,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 33,
+      "rank": 34,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1780,7 +1849,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 34,
+      "rank": 35,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1829,7 +1898,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 35,
+      "rank": 36,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1878,7 +1947,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 36,
+      "rank": 37,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1928,7 +1997,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 37,
+      "rank": 38,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -1978,7 +2047,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 38,
+      "rank": 39,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -2043,7 +2112,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 39,
+      "rank": 40,
       "required_adapters": [
         "model",
         "real_route",
@@ -2119,7 +2188,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 40,
+      "rank": 41,
       "required_adapters": [
         "model"
       ],
@@ -2176,7 +2245,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 41,
+      "rank": 42,
       "required_adapters": [
         "model",
         "focused_production"
@@ -2247,7 +2316,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 42,
+      "rank": 43,
       "required_adapters": [
         "model"
       ],
@@ -2282,7 +2351,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "high",
-      "rank": 43,
+      "rank": 44,
       "required_adapters": [
         "model"
       ],
@@ -2317,7 +2386,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 44,
+      "rank": 45,
       "required_adapters": [
         "model"
       ],
@@ -2360,7 +2429,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 45,
+      "rank": 46,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -2418,7 +2487,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 46,
+      "rank": 47,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -2473,7 +2542,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 47,
+      "rank": 48,
       "required_adapters": [
         "model",
         "real_coordinator"
@@ -2529,7 +2598,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 48,
+      "rank": 49,
       "required_adapters": [
         "model"
       ],
@@ -2564,7 +2633,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 49,
+      "rank": 50,
       "required_adapters": [
         "model"
       ],
@@ -2599,7 +2668,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "medium",
-      "rank": 50,
+      "rank": 51,
       "required_adapters": [
         "model"
       ],
@@ -2634,7 +2703,7 @@
       "gap_score": 0,
       "missing_isolated_artifacts": [],
       "priority": "critical",
-      "rank": 51,
+      "rank": 52,
       "required_adapters": [
         "model"
       ],

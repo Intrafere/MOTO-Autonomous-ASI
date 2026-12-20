@@ -542,6 +542,7 @@ class ProofSearchIndexer:
                 novelty_scope TEXT NOT NULL DEFAULT 'standalone',
                 novelty_group_claim TEXT NOT NULL DEFAULT '',
                 novelty_group_proof_ids_json TEXT NOT NULL DEFAULT '[]',
+                hypothesis_status_reason TEXT NOT NULL DEFAULT '',
                 verified INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 live_context_status TEXT NOT NULL DEFAULT 'active',
@@ -587,6 +588,10 @@ class ProofSearchIndexer:
         if "novelty_group_claim" not in columns:
             conn.execute(
                 "ALTER TABLE proof_records ADD COLUMN novelty_group_claim TEXT NOT NULL DEFAULT ''"
+            )
+        if "hypothesis_status_reason" not in columns:
+            conn.execute(
+                "ALTER TABLE proof_records ADD COLUMN hypothesis_status_reason TEXT NOT NULL DEFAULT ''"
             )
         if "novelty_group_proof_ids_json" not in columns:
             conn.execute(
@@ -894,6 +899,7 @@ class ProofSearchIndexer:
             novelty_scope=row["novelty_scope"],
             novelty_group_claim=row["novelty_group_claim"],
             novelty_group_proof_ids=_json_list("novelty_group_proof_ids_json"),
+            hypothesis_status_reason=row["hypothesis_status_reason"],
             verified=bool(row["verified"]),
             created_at=row["created_at"],
             live_context_status=row["live_context_status"],
@@ -961,7 +967,8 @@ _PROOF_RECORD_INSERT_SQL = """
         client_proof_id, canonical_locator_json, canonical_locator_digest,
         dependency_names_json, topic_tags_json, domain_tags_json, module,
         source_path, novelty_tier, novelty_reasoning, novelty_scope,
-        novelty_group_claim, novelty_group_proof_ids_json, verified, created_at,
+        novelty_group_claim, novelty_group_proof_ids_json, hypothesis_status_reason,
+        verified, created_at,
         live_context_status, live_context_owner_run_id, live_context_pruned_at,
         live_context_pruned_by, canonical_uri, metadata_json
     ) VALUES (
@@ -974,7 +981,8 @@ _PROOF_RECORD_INSERT_SQL = """
         :client_proof_id, :canonical_locator_json, :canonical_locator_digest,
         :dependency_names_json, :topic_tags_json, :domain_tags_json, :module,
         :source_path, :novelty_tier, :novelty_reasoning, :novelty_scope,
-        :novelty_group_claim, :novelty_group_proof_ids_json, :verified, :created_at,
+        :novelty_group_claim, :novelty_group_proof_ids_json, :hypothesis_status_reason,
+        :verified, :created_at,
         :live_context_status, :live_context_owner_run_id, :live_context_pruned_at,
         :live_context_pruned_by, :canonical_uri, :metadata_json
     )

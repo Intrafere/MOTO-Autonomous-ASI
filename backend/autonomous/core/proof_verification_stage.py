@@ -320,6 +320,15 @@ class ProofVerificationProviderPause(Exception):
 MASTER_PROOF_WAIT_POLL_SECONDS = 2.0
 
 
+def effective_max_parallel_candidates(override: Optional[int] = None) -> int:
+    """Concurrent Proof Attempts for one run: a per-run override, else the saved setting.
+
+    0 means no limit (every approved candidate runs at once).
+    """
+    raw = override if override is not None else getattr(system_config, "proof_max_parallel_candidates", 6)
+    return 0 if raw is None else max(0, int(raw))
+
+
 class ProofVerificationStage:
     """Run the full proof-verification checkpoint pipeline."""
 
@@ -1192,8 +1201,22 @@ class ProofVerificationStage:
         competition_config=None,
         checkpoint_competition_state: Optional[dict[str, Any]] = None,
         competition_observer=None,
+        use_solution_path: bool = True,
+        max_parallel_candidates: Optional[int] = None,
+        inject_proof_library: bool = True,
     ) -> ProofStageResult:
-        """Run proof identification, formalization, Lean 4 checking, and novelty review."""
+        """Run proof identification, formalization, Lean 4 checking, and novelty review.
+
+        ``max_parallel_candidates`` overrides the Concurrent Proof Attempts setting
+        for this run only (0 = no limit); None uses the saved setting.
+        ``inject_proof_library=False`` keeps the store's verified proofs list out
+        of the prompt, for a source that already is a chosen set of those proofs.
+        Pruning that list then cannot relieve an overflow, so no pruning
+        pressure is reported.
+        """
+        if not inject_proof_library:
+            proof_pruning_pressure_callback = None
+        max_parallel_setting = effective_max_parallel_candidates(max_parallel_candidates)
         result = (
             checkpoint_result.model_copy(deep=True)
             if checkpoint_result is not None
@@ -1301,7 +1324,7 @@ class ProofVerificationStage:
                       "source_type": source_type, "source_id": source_id,
                       "round": proof_round_index, "trigger": trigger,
                       "primary_route": proof_pruning_route_fingerprint or [submitter_model, submitter_context, submitter_max_tokens]},
-            batch_size=int(getattr(system_config, "proof_max_parallel_candidates", 6) or 0),
+            batch_size=max_parallel_setting,
             state=checkpoint_competition_state,
             checkpoint=lambda: save_checkpoint("running"), observer=observe_competition,
         )
@@ -1321,7 +1344,7 @@ class ProofVerificationStage:
                 "refresh_injected_proof_context",
                 None,
             )
-            if not callable(refresh):
+            if not inject_proof_library or not callable(refresh):
                 return user_prompt
             refreshed = await refresh(
                 user_prompt,
@@ -1501,7 +1524,7 @@ class ProofVerificationStage:
                 context_window=submitter_context,
                 max_output_tokens=submitter_max_tokens,
                 role_id=f"autonomous_proof_identification_{role_suffix}",
-                solution_path_manager=self.solution_path_manager,
+                solution_path_manager=self.solution_path_manager if use_solution_path else None,
             )
             identification_user_prompt = await refresh_user_prompt()
             open_proof_targets, open_target_sources = await self._load_open_proof_targets(
@@ -1868,8 +1891,6 @@ class ProofVerificationStage:
                 },
             )
 
-            max_parallel_raw = getattr(system_config, "proof_max_parallel_candidates", 6)
-            max_parallel_setting = 0 if max_parallel_raw is None else int(max_parallel_raw)
             indexed_candidates = [
                 (candidate_indexes.get(candidate.theorem_id, index), candidate)
                 for index, candidate in enumerate(resolved_candidates, start=1)
@@ -1964,6 +1985,7 @@ class ProofVerificationStage:
                         await local_save({"status": "running", "attempt_started": True})
 
                 return await self._run_lean_pipeline_for_candidate(
+                    max_parallel=max_parallel_setting,
                     theorem_candidate=(ProofCandidate.model_validate(local_state["prepared_candidate"])
                         if local_state and local_state.get("prepared_candidate") else theorem_candidate),
                     # Attempt activity names the proof model that made the attempt.
@@ -2998,6 +3020,7 @@ class ProofVerificationStage:
         validator_model: str = "",
         validator_context: int = 0,
         validator_max_tokens: int = 0,
+        max_parallel: Optional[int] = None,
     ) -> _LeanVerificationOutcome:
         """Phase A for one candidate: lemma prep, SMT hint, and Lean 4 attempts.
 
@@ -3369,6 +3392,7 @@ class ProofVerificationStage:
                 broadcast_fn=broadcast_fn,
                 should_stop=should_stop,
                 restart_if_failed=not active_attempts,
+                max_parallel=max_parallel,
             )
             if master_outcome.overflow_feedback is not None and master_outcome.reached_feedback is not None:
                 # The master proof already reached the model, so this overflow sets
@@ -3509,6 +3533,7 @@ class ProofVerificationStage:
         broadcast_fn: BroadcastFn,
         should_stop: ShouldStopFn,
         restart_if_failed: bool,
+        max_parallel: Optional[int] = None,
     ):
         """Solve one master proof candidate through its Lean scaffold.
 
@@ -3588,6 +3613,7 @@ class ProofVerificationStage:
                 solver_role_id=solver_role_id,
                 emit=emit,
                 should_stop=should_stop,
+                max_parallel=max_parallel,
             )
         finally:
             turn.release()
@@ -3612,8 +3638,8 @@ class ProofVerificationStage:
         solver_role_id: str,
         emit: Callable[[str, dict[str, Any]], Awaitable[None]],
         should_stop: ShouldStopFn,
+        max_parallel: Optional[int] = None,
     ):
-        max_parallel_raw = getattr(system_config, "proof_max_parallel_candidates", 6)
         solver = MasterProofSolver(
             state=state,
             store=store,
@@ -3636,7 +3662,7 @@ class ProofVerificationStage:
             source_content=source_content,
             emit=emit,
             should_stop=should_stop,
-            max_parallel=0 if max_parallel_raw is None else max(0, int(max_parallel_raw)),
+            max_parallel=effective_max_parallel_candidates(max_parallel),
         )
         return await solver.run()
 
@@ -3683,6 +3709,9 @@ class ProofVerificationStage:
         competition_config=None,
         checkpoint_competition_state: Optional[dict[str, Any]] = None,
         competition_observer=None,
+        use_solution_path: bool = True,
+        max_parallel_candidates: Optional[int] = None,
+        inject_proof_library: bool = True,
     ) -> ProofStageResult:
         """Run a user-triggered proof check using manual proof role IDs."""
         return await self.run(
@@ -3729,4 +3758,7 @@ class ProofVerificationStage:
             competition_config=competition_config,
             checkpoint_competition_state=checkpoint_competition_state,
             competition_observer=competition_observer,
+            use_solution_path=use_solution_path,
+            max_parallel_candidates=max_parallel_candidates,
+            inject_proof_library=inject_proof_library,
         )

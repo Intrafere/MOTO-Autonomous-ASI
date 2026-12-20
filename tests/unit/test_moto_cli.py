@@ -834,6 +834,19 @@ def test_proof_check_empty_rounds_sets_the_loop_limit(fake_moto, capsys):
     assert sum(1 for request in backend.requests if request["path"] == "/api/proofs/check") == checks_before
 
 
+
+def test_proof_check_concurrent_sets_this_runs_attempts(fake_moto, capsys):
+    backend, data_root = fake_moto
+    backend.routes[("POST", "/api/proofs/check")] = {"proof_run_id": "r9", "queued": True}
+    code, _, _ = _run(capsys, "proofs", "check", "aggregator", "--concurrent", "2",
+                      "--json", "--data-root", str(data_root))
+    assert code == 0
+    assert backend.requests[-1]["body"]["max_parallel_candidates"] == 2
+    checks_before = sum(1 for request in backend.requests if request["path"] == "/api/proofs/check")
+    code, _, _ = _run(capsys, "proofs", "check", "aggregator", "--concurrent", "-1", "--data-root", str(data_root))
+    assert code == moto_cli.EXIT_USAGE
+    assert sum(1 for request in backend.requests if request["path"] == "/api/proofs/check") == checks_before
+
 def test_proof_settings_keep_values_that_were_not_changed(fake_moto, capsys):
     backend, data_root = fake_moto
     backend.routes[("GET", "/api/proofs/status")] = {"lean4_user_enabled": True, "lean4_proof_timeout": 900}

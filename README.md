@@ -9,7 +9,7 @@
 
 # MOTO Autonomous ASI
 ## Autonomous Prototype Superintelligence for Rigorous Research and Solution Generation, with Optional Lean 4 Proof Verification
-**Version: 1.1.14**
+**Version: 1.1.15**
 
 **Runtime & License**
 
@@ -28,6 +28,7 @@
 [![OpenRouter: API Key](https://img.shields.io/badge/OpenRouter-API_Key-6467f2.svg)](https://openrouter.ai/)
 [![LM Studio: Local Models](https://img.shields.io/badge/LM_Studio-Local_Models-7c3aed.svg)](https://lmstudio.ai/)
 [![vLLM: Local Server](https://img.shields.io/badge/vLLM-Local_Server-30a2ff.svg)](https://docs.vllm.ai/)
+[![OpenAI-Compatible: Any Endpoint](https://img.shields.io/badge/OpenAI--Compatible-Any_Endpoint-412991.svg)](#openai-compatible-endpoints)
 
 **A breakthrough in AI-automated theorem generation. Press the one-click launcher file "Click To Launch MOTO.bat" to run the program. MOTO is an autonomous research and solution-generation system powered by Intrafere Research Group's prototype-superintelligence discovery of [Top-P Exploration Through Structured Brainstorming & Validated Feedback](https://intrafere.com/structured-brainstorming-validated-feedback/): a combination of reiterative brainstorming, validation, feedback, and pruning that creates prototype-level superintelligence using creative/combinatory multi-model data from nearly any combination of AI models. When relevant and enabled, MOTO pairs this exploration with automated theorem generation and Lean 4 machine-checked proofs for the exact formal statements it successfully proves.**
 
@@ -74,7 +75,7 @@ Give the program a try — MOTO is as cool as it sounds. Windows has a one-click
 
 ## Outline of MOTO's S.T.E.M. Research and Solution System
 
-MOTO (Multi-Output Token Orchestrator) is a high-risk high-reward, novelty-seeking S.T.E.M. research and solution system designed to run for days at a time after you press start, without user interaction. Mathematics, theorem discovery, and formal proof remain first-class capabilities whenever relevant. This program can support multiple simultaneous models working in parallel from local LM Studio, OpenRouter API keys, desktop OAuth providers such as OpenAI Codex/ChatGPT and xAI Grok/SuperGrok, or a mix of those providers.
+MOTO (Multi-Output Token Orchestrator) is a high-risk high-reward, novelty-seeking S.T.E.M. research and solution system designed to run for days at a time after you press start, without user interaction. Mathematics, theorem discovery, and formal proof remain first-class capabilities whenever relevant. This program can support multiple simultaneous models working in parallel from local LM Studio, OpenRouter API keys, desktop OAuth providers such as OpenAI Codex/ChatGPT and xAI Grok/SuperGrok, any OpenAI-compatible endpoint you add yourself, or a mix of those providers.
 
 On Windows desktop, MOTO holds system-required, execution-required, and display-required Power Requests while a top-level workflow is active and restores normal power behavior when it stops. The display stays on during the run, because on Modern Standby PCs an idle screen-off begins standby; you can still switch the monitor off with its own button. Explicit Sleep, lid-close, Hibernate, shutdown, and critical-battery actions are not blocked. On Modern Standby systems running on battery, Windows may terminate these requests five minutes after the configured sleep timeout; use AC power for unattended long runs. Hosted/generic mode does not use this desktop power request.
 
@@ -83,6 +84,8 @@ On Windows desktop, MOTO holds system-required, execution-required, and display-
 - 🤖 **Autonomous Topic Selection, Brainstorming, and Paper Generation**: AI chooses research avenues based on high-level goals and produces you a final answer with ZERO extra user input. Let MOTO run for days using the best models without touching it, or for a few hours using a faster draft model. How deep you research and how long it takes is left up to you, the user.
 - **OpenRouter/OAuth**: Supports local LM Studio models, OpenRouter API-key models, and desktop-only OAuth subscription logins as separate provider paths. Run local LM Studio models offline, use OpenRouter to access many third-party providers, or add OpenAI Codex/ChatGPT or xAI Grok/SuperGrok OAuth for subscription-backed chat/model roles. OAuth is supplementary because RAG embeddings are routed separately through LM Studio, vLLM, OpenRouter, or hosted FastEmbed.
 - **vLLM (desktop only)**: Point MOTO at your own vLLM servers under `Inference Connectivity > vLLM`. MOTO detects each served model and its context window, lets every role use vLLM as its provider, and can use a vLLM embedding model for RAG, so vLLM can replace LM Studio or cloud providers entirely.
+- **Any OpenAI-compatible endpoint (desktop only)**: If a provider is not listed, you can still use it. Add any hosted or self-run OpenAI-compatible Chat Completions API under `OpenRouter & Cloud Subscriptions > Manual OpenAI-Compatible Endpoint Setup` with a base URL and an optional API key, then every role can pick its models. See [OpenAI-Compatible Endpoints](#openai-compatible-endpoints).
+- **Wolfram|Alpha verification (optional)**: While writing a paper, the writing model can check facts and calculations with Wolfram|Alpha before stating them. Add your Wolfram App ID under `Agent Tools > Wolfram Alpha`. Wolfram Research is an official partner of MOTO.
 - **Optional Automated Theorem Generation (Lean 4)**: When enabled, every brainstorm and paper is run through a parallel proof pipeline that identifies theorem/lemma candidates, searches Mathlib for relevant lemmas, optionally runs Z3/SMT for conservative early-exit hints, then attempts Lean 4 formalization (up to 5 retries per candidate with failure-hint direct injection). Only Lean 4-verified proofs are stored, and novel proofs are fed back into subsequent brainstorming as highest-priority context. Secondary to Top-P Exploration and silent when disabled.
 - 🌐 **Auto Top-p Translate**: Read MOTO's papers, proofs, brainstorms, and results in your own language. Turn it on under `Agent Tools > Auto Top-p Translate`, pick your languages, and choose a translator model and a validator model. MOTO translates outputs part by part in the background, with the validator checking each part, while your research keeps running; math, code, and Lean proofs are kept exactly as written. A language switch in each viewer shows the translation as it becomes ready, **Request translation** queues a single document, and **Translate all** covers older work. Translator calls are kept out of workflow token totals and paper model credits.
 
@@ -117,7 +120,8 @@ Your provider choices determine what leaves the machine:
 
 - **Closest to offline during normal research:** use LM Studio at its default loopback address for both model inference and embeddings, and leave OpenRouter, desktop cloud providers, Wolfram|Alpha, and other optional network integrations disabled.
 - **OpenRouter or desktop OAuth/subscription provider:** the provider receives the complete model-visible context assembled for each selected role. Depending on the workflow, this may include prompts, uploaded or retrieved text, accumulated research, drafts, proof material, feedback, and tool results.
-- **Wolfram|Alpha enabled:** Wolfram receives each generated computational query that the writing model invokes and the App ID. A cloud writing model also receives Wolfram's returned result.
+- **OpenAI-compatible endpoint:** the endpoint you added receives the same model-visible context for each role that uses it. With a self-run endpoint on your own machine or network, that context stays there.
+- **Wolfram|Alpha enabled:** Wolfram Research is an official partner of MOTO. Wolfram receives each generated computational query that the writing model invokes and the App ID. A cloud writing model also receives Wolfram's returned result.
 - **Hosted/generic mode:** embeddings run inside the sandbox with FastEmbed, but language-model inference uses OpenRouter, so hosted operation is not near-offline.
 
 Desktop credentials are persisted through the operating system's credential store, not browser `localStorage`; hosted credentials are environment-injected or held in backend process memory. “Near-offline” is not an air-gap guarantee: installation, updates, package/model downloads, optional Lean/Mathlib setup, non-loopback LM Studio configuration, and enabled integrations can use the network. Before processing sensitive material, read the full [security, privacy, credential-storage, logging, and provider-retention guidance](SECURITY.md#privacy-and-external-data-flow).
@@ -273,7 +277,7 @@ moto --help                                   # every command
 
 - **Backend**: Python 3.10+, FastAPI, Uvicorn
 - **Frontend**: React, Vite, Tailwind CSS
-- **AI**: LM Studio API, vLLM OpenAI-compatible servers, OpenRouter API, desktop OAuth providers such as OpenAI Codex/ChatGPT and xAI Grok/SuperGrok
+- **AI**: LM Studio API, vLLM OpenAI-compatible servers, any other OpenAI-compatible Chat Completions endpoint, OpenRouter API, desktop OAuth providers such as OpenAI Codex/ChatGPT and xAI Grok/SuperGrok
 - **RAG**: ChromaDB, Nomic Embeddings (LM Studio or a vLLM embedding server), or OpenRouter embeddings fallback if no local embedding model is available (not recommended - slower).
 - **WebSocket**: Real-time updates
 
@@ -355,12 +359,24 @@ moto-math-variant/
 ### OpenRouter/OAuth
 
 Each role supports:
-- **Provider**: LM Studio (local), vLLM (your own local or LAN server), OpenRouter (cloud API key), or desktop OAuth providers such as OpenAI Codex and xAI Grok/SuperGrok
+- **Provider**: LM Studio (local), vLLM (your own local or LAN server), OpenRouter (cloud API key), desktop OAuth providers such as OpenAI Codex and xAI Grok/SuperGrok, or any OpenAI-compatible endpoint you have added
 - **Model Selection**: Choose from available models
 - **Host/Provider**: Select a specific OpenRouter provider when needed
 - **Fallback**: Optional local fallback (an LM Studio or vLLM model) if a role's provider fails or runs out of credits
 
 `OpenRouter/OAuth` in the header is where you manage OpenRouter credentials and desktop OAuth logins. OpenRouter keys are stored through the backend keyring in desktop/default mode and in memory in hosted/generic mode. Desktop OAuth logins store tokens securely on the desktop backend and are selected through the `oAuth` provider dropdown; supported providers include OpenAI Codex/ChatGPT and xAI Grok/SuperGrok. These OAuth paths are separate from regular API-key billing, are not available in hosted/generic mode, and cannot be the only startup provider because MOTO's RAG embeddings are not routed through OAuth providers.
+
+### OpenAI-Compatible Endpoints
+
+Desktop only. MOTO can use any hosted or self-run API that speaks the OpenAI Chat Completions format, even when the provider has no button of its own.
+
+1. Open `OpenRouter & Cloud Subscriptions` in the header and choose `Manual OpenAI-Compatible Endpoint Setup`.
+2. Add an endpoint: a name, its base URL, and an API key if it needs one. Keys are stored in the OS keyring.
+3. Add the models you want to use. Enter each model's context window and maximum output tokens. MOTO fills these in only when the endpoint publishes them and never guesses.
+4. Optionally set each model's reasoning style, whether it accepts a temperature and tool calls, and its prices per million tokens for the spend meter.
+5. Pick the endpoint's button in any role's provider selector. Its models can also be a role's fallback.
+
+These endpoints supply chat models only. RAG embeddings still need LM Studio, a vLLM embedding model, or OpenRouter, so an OpenAI-compatible endpoint cannot be your only provider at first startup. They are not available in hosted/generic mode.
 
 ### Context and Output Settings
 

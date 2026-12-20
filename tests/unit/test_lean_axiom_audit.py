@@ -99,6 +99,32 @@ def test_client_audit_runs_the_audit_copy_once(tmp_path, monkeypatch) -> None:
     assert "theorem t : 1 = 2 := myFake" in runs[0]
 
 
+def test_client_reuses_a_definitive_audit_of_the_same_source(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(lean4_client.system_config, "lean4_enabled", True)
+    client = _ready_client(tmp_path)
+    runs: list[str] = []
+    outputs = iter([(1, "error: timeout", ""), None, None])
+
+    async def fake_run(*, temp_filename: str, prepared_code: str, timeout: int):
+        runs.append(prepared_code)
+        result = next(outputs)
+        if result is not None:
+            return result
+        marker = prepared_code.split('IO.println "', 1)[1].split(" BEGIN", 1)[0]
+        return 0, f"{marker} BEGIN\n{marker} AXIOM propext\n{marker} END", ""
+
+    monkeypatch.setattr(client, "_run_lean_file_once", fake_run)
+    code = "theorem t : True := trivial"
+
+    # An unavailable audit is not kept, so the next audit of the source runs Lean.
+    assert asyncio.run(client.audit_axioms(code)).status == "unavailable"
+    first = asyncio.run(client.audit_axioms(code))
+    again = asyncio.run(client.audit_axioms(code))
+
+    assert first == again == LeanAxiomAudit(status="reported", axioms=("propext",))
+    assert len(runs) == 2
+
+
 def test_client_audit_never_starts_workspace_setup(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(lean4_client.system_config, "lean4_enabled", True)
     client = Lean4Client(lean_path="", workspace_dir=str(tmp_path))

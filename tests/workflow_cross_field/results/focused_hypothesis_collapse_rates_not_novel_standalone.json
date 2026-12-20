@@ -1,0 +1,42 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "tier_not_novel",
+    "standalone_scope",
+    "group_fields_cleared",
+    "note_appended"
+  ],
+  "faked_dependencies": [
+    "novelty assessments supplied by the test"
+  ],
+  "fields": [
+    "hypothesis_novelty",
+    "proof_scope_isolation",
+    "prompt_context"
+  ],
+  "invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "observed_transition": "a contradictory or reduces-to-solved status rates the theorem not_novel standalone",
+  "real_components": [
+    "backend/autonomous/core/proof_novelty.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_hypothesis_collapse_rates_not_novel_standalone",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:5aeb3eca660c9eac99a7c06fe95f6e7e7ee0215358284d2de4ffb467ea7682cf",
+  "test_file": "tests/unit/test_proof_hypothesis_status.py",
+  "test_selectors": [
+    "tests/unit/test_proof_hypothesis_status.py::test_collapsed_status_rates_not_novel_standalone"
+  ]
+}

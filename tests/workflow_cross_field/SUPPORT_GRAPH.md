@@ -104,6 +104,21 @@ Schema version: 3.
 | `risk.cli_control_surface_drift` | `cli_control.template_replays_into_valid_start` | `cli_control_surface` | `model` | passed | declared=yes, observed=yes, binding=model | generated_cli_start_template_chain_seed_7 |
 | `risk.cli_control_surface_drift` | `cli_control.template_replays_into_valid_start` | `cli_control_surface` | `real_coordinator` | uncovered | declared=no, observed=no | no observed scenario |
 | `risk.cli_control_surface_drift` | `cli_control.template_replays_into_valid_start` | `cli_control_surface` | `real_route` | passed | declared=yes, observed=yes, binding=checker | real_start_template_replays_through_cli_into_next_start |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `browser_smoke` | uncovered | declared=no, observed=no | no observed scenario |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_hypothesis_bad_extension_never_fails_reply |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_hypothesis_collapse_rates_not_novel_standalone |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_hypothesis_details_collapse_not_novel |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_hypothesis_invalid_status_unclassified |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_hypothesis_lean_contradiction_wins |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_hypothesis_live_status_keeps_rating |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_hypothesis_probe_errors_unavailable |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_hypothesis_unreasoned_collapse_unverified |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_registration_lean_contradiction_stored_not_novel |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_registration_probe_failure_still_registers |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_registration_review_collapse_records_followup |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `model` | passed | declared=yes, observed=yes, binding=model | model_current_product_law_families |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `real_coordinator` | uncovered | declared=no, observed=no | no observed scenario |
+| `risk.conditional_proof_novelty_inflated` | `proof_novelty.collapsed_hypotheses_stored_not_novel` | `hypothesis_novelty` | `real_route` | uncovered | declared=no, observed=no | no observed scenario |
 | `risk.context_overflow_activity_loses_identity` | `events.autonomous_mandatory_overflow_checkpoint_preserved` | `websocket_api_contracts` | `browser_smoke` | uncovered | declared=no, observed=no | no observed scenario |
 | `risk.context_overflow_activity_loses_identity` | `events.autonomous_mandatory_overflow_checkpoint_preserved` | `websocket_api_contracts` | `focused_production` | passed | declared=yes, observed=yes, binding=direct | focused_autonomous_mandatory_overflow_stops_durably |
 | `risk.context_overflow_activity_loses_identity` | `events.autonomous_mandatory_overflow_checkpoint_preserved` | `websocket_api_contracts` | `model` | passed | declared=yes, observed=yes, binding=model | generated_overflow_lifecycle_matrix_seed_29 |
@@ -569,6 +584,6 @@ How each passed (scenario, law) claim is tied to its test. `checker`: a producti
 | Binding | Passed law claims | Distinct laws |
 |---|---:|---:|
 | checker | 20 | 18 |
-| direct | 90 | 61 |
+| direct | 101 | 62 |
 | selector_only | 15 | 11 |
-| model | 138 | 65 |
+| model | 139 | 66 |

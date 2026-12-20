@@ -11,8 +11,11 @@ from backend.shared.config import system_config
 from backend.shared.json_key_recovery import KeySpec, ObjectSchema, recover_key_labels
 from backend.shared.json_parser import parse_json
 from backend.shared.response_extraction import extract_message_text
-from backend.shared.lean4_client import get_lean4_client, raise_for_lean_workspace_failure
-from backend.shared.lean_proof_integrity import validate_full_lean_proof_integrity
+from backend.shared.lean4_client import Lean4Result, get_lean4_client, raise_for_lean_workspace_failure
+from backend.shared.lean_proof_integrity import (
+    validate_full_lean_proof_integrity,
+    validate_lean_proof_integrity,
+)
 from backend.shared.model_error_utils import is_non_retryable_model_error
 from backend.shared.model_output_contract import report_model_output_normalizations
 from backend.shared.models import LeanCompileReceipt, ProofAttemptFeedback
@@ -395,13 +398,22 @@ async def verify_brainstorm_proof_candidate(
                 failure_feedback=metadata_rejection,
             )
 
-        lean_result = await get_lean4_client().check_proof(
-            lean_code,
-            timeout=system_config.lean4_proof_timeout,
+        # Proof devices visible in the source are rejected before Lean runs; the
+        # reason is repair feedback like any Lean error.
+        pre_lean = validate_lean_proof_integrity(
+            lean_code=lean_code,
+            allowed_baseline=allowed_baseline,
         )
-        # Lean never ran: stop the workflow instead of spending repair calls or
-        # recording a rejection for a proof nobody checked.
-        raise_for_lean_workspace_failure(lean_result)
+        if pre_lean.valid:
+            lean_result = await get_lean4_client().check_proof(
+                lean_code,
+                timeout=system_config.lean4_proof_timeout,
+            )
+            # Lean never ran: stop the workflow instead of spending repair calls or
+            # recording a rejection for a proof nobody checked.
+            raise_for_lean_workspace_failure(lean_result)
+        else:
+            lean_result = Lean4Result(success=False, error_output=pre_lean.reason)
         feedback = ProofAttemptFeedback(
             attempt=attempt_number,
             theorem_id="brainstorm_inline_proof",

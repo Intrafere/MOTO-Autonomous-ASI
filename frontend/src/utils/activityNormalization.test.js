@@ -61,6 +61,24 @@ describe('shared activity normalization', () => {
     expect(hasRecentActivityDuplicate([first], nextAttempt)).toBe(false);
   });
 
+  test('reads the identity already stored on feed rows instead of normalizing them again', () => {
+    const candidate = normalizeActivityEvent({
+      event: 'compiler_rejection',
+      data: { submission_id: 'sub-1', attempt: 1 },
+    });
+    let reads = 0;
+    const feedRow = {
+      get activityIdentity() {
+        reads += 1;
+        return candidate.activityIdentity;
+      },
+    };
+    const feed = Array.from({ length: 500 }, () => feedRow);
+
+    expect(hasRecentActivityDuplicate(feed, candidate)).toBe(true);
+    expect(reads).toBe(1);
+  });
+
   test('does not collapse repeated lifecycle events that lack an instance identity', () => {
     const first = {
       event: 'phase_transition',

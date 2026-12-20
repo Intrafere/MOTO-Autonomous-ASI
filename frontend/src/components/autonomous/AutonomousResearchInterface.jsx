@@ -7,6 +7,7 @@ import './AutonomousResearch.css';
 import LivePaperProgress from './LivePaperProgress';
 import LiveTier3Progress from './LiveTier3Progress';
 import TextFileUploader from '../TextFileUploader';
+import useScrollToNewestActivity from '../../hooks/useScrollToNewestActivity';
 import AllowedOutputsRow from '../AllowedOutputsRow';
 import AdditionalModalitiesRow from '../AdditionalModalitiesRow';
 import { buildProofSettingsPayload, publishProofSettings } from '../../utils/proofRuntimeSettings';
@@ -58,7 +59,6 @@ const AutonomousResearchInterface = ({
   const [proofOutputUpdating, setProofOutputUpdating] = useState(false);
   const [startRequested, setStartRequested] = useState(false);
   const activityFeedRef = useRef(null);
-  const prevActivityLengthRef = useRef(0);
   const proofOutputsAvailable = !capabilities?.genericMode;
   const directorAvailable = !capabilities?.genericMode && capabilities?.autonomousDirectorAvailable !== false;
   const showStopControl = isRunning || isStopping || startRequested;
@@ -66,14 +66,7 @@ const AutonomousResearchInterface = ({
   const controlsLocked = isRunning || isStopping || startRequested;
   const visibleActivity = (activity || []).filter((item) => !HIDDEN_LIVE_ACTIVITY_EVENTS.has(item?.event));
 
-  // Auto-scroll activity feed only when new items are added (not on mount/tab switch)
-  useEffect(() => {
-    const currentLength = visibleActivity.length;
-    if (currentLength > prevActivityLengthRef.current && activityFeedRef.current) {
-      activityFeedRef.current.scrollTop = activityFeedRef.current.scrollHeight;
-    }
-    prevActivityLengthRef.current = currentLength;
-  }, [visibleActivity.length]);
+  useScrollToNewestActivity(activityFeedRef, visibleActivity);
 
   // Listen for critique phase events in activity feed
   useEffect(() => {
