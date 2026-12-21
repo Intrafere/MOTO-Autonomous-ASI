@@ -59,6 +59,8 @@ import {
   subscribeToProofSettings,
 } from '../../utils/proofRuntimeSettings';
 import RawSettingsEditor from '../RawSettingsEditor';
+import ProofSelectionSettings from './ProofSelectionSettings';
+import { normalizeProofSelection } from '../../utils/proofRunOverrides';
 import { readBooleanStorage } from '../../utils/safeStorage';
 import { migrateStoredRecommendedModels } from '../../utils/recommendedModelMigration';
 import './AutonomousResearch.css';
@@ -970,6 +972,11 @@ const AutonomousResearchSettings = ({
     if (!isLoadedFromStorage) return;
     onConfigChange({ proof_competition: normalizeProofCompetition(localConfig.proof_competition) });
   }, [isLoadedFromStorage, localConfig.proof_competition]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!isLoadedFromStorage) return;
+    onConfigChange({ proof_selection: normalizeProofSelection(localConfig.proof_selection) });
+  }, [isLoadedFromStorage, localConfig.proof_selection]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Update LM Studio models when prop changes
   useEffect(() => {
@@ -2304,6 +2311,26 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           hasOpenRouterKey={hasOpenRouterKey}
           lmStudioEnabled={lmStudioEnabled}
           showProofStrengthBadge
+        />
+        <ProofSelectionSettings
+          value={localConfig.proof_selection}
+          onChange={(next) => {
+            markProfileAsCustom();
+            setLocalConfig(current => ({ ...current, proof_selection: normalizeProofSelection(next) }));
+          }}
+          capabilities={capabilities}
+          fallbackRole={{
+            provider: localConfig.high_param_provider,
+            model_id: localConfig.high_param_model || '',
+            openrouter_provider: localConfig.high_param_openrouter_provider ?? null,
+            openrouter_reasoning_effort: localConfig.high_param_openrouter_reasoning_effort ?? 'auto',
+            lm_studio_fallback_id: localConfig.high_param_lm_studio_fallback ?? null,
+            context_window: localConfig.high_param_context_window,
+            max_output_tokens: localConfig.high_param_max_tokens,
+            temperature: localConfig.high_param_temperature ?? null,
+            max_call_seconds: localConfig.high_param_max_call_seconds ?? null,
+          }}
+          isRunning={isRunning}
         />
         <ProofCompetitionSettings
           localConfig={localConfig}

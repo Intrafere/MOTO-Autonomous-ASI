@@ -398,7 +398,8 @@ project-root/
 │   │   │       ├── MathematicalProofs.jsx   # Flat live-session per-proof tab reused by Autonomous and Manual modes; shared run controls plus readable owning-run prune status/actions, dependency graph, and scoped exports
 │   │   │       ├── MathematicalProofs.css   # Proof library styles
 │   │   │       ├── ProofCheckModeModal.jsx  # Accessible shared one-round/continuous proof-check chooser used by every check entry point; its Advanced section sets this run's empty-round limit and optional different proof model
-│   │   │       ├── ProofCheckAdvancedOptions.jsx # Proof-check Advanced section: per-run proof and Validator models (shared RoleModelEditor cards), empty-round limit, and concurrent proof attempts, with hover help
+│   │   │       ├── ProofCheckAdvancedOptions.jsx # Proof-check Advanced section: per-run proof, proof selection, and Validator models (shared RoleModelEditor cards), empty-round limit, and concurrent proof attempts, with hover help
+│   │   │       ├── ProofSelectionSettings.jsx # Autonomous Settings card for the saved Proof Selection Model (the model that chooses proofs; Rigor & Proofs still solves)
 │   │   │       ├── ProofRunStatusControls.jsx # Shared source/run round, pruning, Stop, and terminal status controls
 │   │   │       ├── MasterProofDetails.jsx   # Master proof view on proof cards: solved steps, solved template, per-step proofs, and one-bundle download (loads the export on demand)
 │   │   │       ├── ProofGraph.jsx           # Hand-rolled SVG proof dependency graph view

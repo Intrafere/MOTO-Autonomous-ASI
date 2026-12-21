@@ -41,7 +41,7 @@ function getSourceTitlePreview(sourceTitle) {
 }
 
 // Confirms a user-started proof check: run mode plus optional per-run Advanced options.
-// onConfirm(mode, { proofModelOverride, validatorModelOverride, noDiscoveryRoundLimit,
+// onConfirm(mode, { proofModelOverride, selectionModelOverride, validatorModelOverride, noDiscoveryRoundLimit,
 // maxParallelCandidates }) receives null for
 // options left at their defaults.
 export default function ProofCheckModeModal({
@@ -72,6 +72,9 @@ export default function ProofCheckModeModal({
   const [capabilities, setCapabilities] = useState(null);
   const [useDifferentModel, setUseDifferentModel] = useState(false);
   const [useDifferentValidator, setUseDifferentValidator] = useState(false);
+  const [useDifferentSelection, setUseDifferentSelection] = useState(false);
+  // Off: the run continues this source's unfinished master proofs from their saved steps.
+  const [restartMasterProofs, setRestartMasterProofs] = useState(false);
   const defaultRuntimeConfig = useMemo(
     () => (sourceType ? buildProofRuntimeConfigForSource(sourceType, sourceId) : null) || null,
     [sourceType, sourceId],
@@ -82,6 +85,15 @@ export default function ProofCheckModeModal({
   const [validatorConfig, setValidatorConfig] = useState(
     () => proofRoleToEditorConfig(defaultRuntimeConfig?.validator || null),
   );
+  // Starts from the saved proof selection model, else the proof model.
+  const [selectionConfig, setSelectionConfig] = useState(
+    () => proofRoleToEditorConfig(
+      defaultRuntimeConfig?.selection?.model_id
+        ? defaultRuntimeConfig.selection
+        : defaultRuntimeConfig?.brainstorm || null,
+    ),
+  );
+  const [selectionLimitsLoading, setSelectionLimitsLoading] = useState(false);
   const [limitsLoading, setLimitsLoading] = useState(false);
   const [validatorLimitsLoading, setValidatorLimitsLoading] = useState(false);
   const [emptyRoundText, setEmptyRoundText] = useState(String(DEFAULT_EMPTY_ROUND_LIMIT));
@@ -91,7 +103,7 @@ export default function ProofCheckModeModal({
   const [localError, setLocalError] = useState('');
 
   // Desktop vs hosted providers for the model cards; desktop until /api/features answers.
-  const anyModelCard = useDifferentModel || useDifferentValidator;
+  const anyModelCard = useDifferentModel || useDifferentValidator || useDifferentSelection;
   useEffect(() => {
     if (!anyModelCard || capabilities) return undefined;
     let isCurrent = true;
@@ -168,6 +180,8 @@ export default function ProofCheckModeModal({
     const options = {
       proofModelOverride: null,
       validatorModelOverride: null,
+      selectionModelOverride: null,
+      restartMasterProofs,
       noDiscoveryRoundLimit: null,
       maxParallelCandidates: null,
     };
@@ -178,6 +192,14 @@ export default function ProofCheckModeModal({
       const problem = proofRunModelProblem(modelConfig, { lmStudioEnabled });
       if (problem) return { error: problem };
       options.proofModelOverride = editorConfigToProofRole(modelConfig, { lmStudioEnabled });
+    }
+    if (useDifferentSelection) {
+      if (selectionLimitsLoading) {
+        return { error: 'Still loading the context window and max output for the chosen proof selection model…' };
+      }
+      const problem = proofRunModelProblem(selectionConfig, { lmStudioEnabled, kind: 'selection' });
+      if (problem) return { error: problem };
+      options.selectionModelOverride = editorConfigToProofRole(selectionConfig, { lmStudioEnabled });
     }
     if (useDifferentValidator) {
       if (validatorLimitsLoading) {
@@ -223,6 +245,8 @@ export default function ProofCheckModeModal({
   // Shown beside the collapsed Advanced button, so choices made there stay visible.
   const advancedSummary = [
     useDifferentModel ? `Proof model: ${modelConfig.modelId || 'not chosen'}` : '',
+    restartMasterProofs ? 'Restart proof loop' : '',
+    useDifferentSelection ? `Selects proofs: ${selectionConfig.modelId || 'not chosen'}` : '',
     useDifferentValidator ? `Validator: ${validatorConfig.modelId || 'not chosen'}` : '',
     mode === 'loop_with_pruning' && emptyRoundText.trim() !== String(DEFAULT_EMPTY_ROUND_LIMIT)
       ? `Empty-round limit: ${emptyRoundText.trim() === '0' ? 'unlimited' : emptyRoundText.trim() || 'not set'}`
@@ -347,7 +371,7 @@ export default function ProofCheckModeModal({
             anchorClassName="help-tooltip-anchor--inline"
             useFixedPosition
           >
-            Optional settings for this run only: run it with a different proof model or Validator model, and choose how many
+            Optional settings for this run only: restart the proof loop instead of continuing unfinished master proofs, run it with a different proof model, proof selection model, or Validator model, and choose how many
             empty rounds in a row end a continuous loop (0 = unlimited). Nothing here changes your saved settings.
           </HelpTooltip>
           {!advancedOpen && advancedSummary && (
@@ -359,6 +383,11 @@ export default function ProofCheckModeModal({
               <ProofCheckAdvancedOptions
                 mode={mode}
                 capabilities={capabilities}
+                restartMasterProofs={restartMasterProofs}
+                onRestartMasterProofsChange={(checked) => {
+                  setRestartMasterProofs(checked);
+                  clearLocalError();
+                }}
                 useDifferentModel={useDifferentModel}
                 onUseDifferentModelChange={(checked) => {
                   setUseDifferentModel(checked);
@@ -370,6 +399,17 @@ export default function ProofCheckModeModal({
                   clearLocalError();
                 }}
                 onLimitsLoadingChange={setLimitsLoading}
+                useDifferentSelection={useDifferentSelection}
+                onUseDifferentSelectionChange={(checked) => {
+                  setUseDifferentSelection(checked);
+                  clearLocalError();
+                }}
+                selectionConfig={selectionConfig}
+                onSelectionConfigChange={(next) => {
+                  setSelectionConfig(next);
+                  clearLocalError();
+                }}
+                onSelectionLimitsLoadingChange={setSelectionLimitsLoading}
                 useDifferentValidator={useDifferentValidator}
                 onUseDifferentValidatorChange={(checked) => {
                   setUseDifferentValidator(checked);

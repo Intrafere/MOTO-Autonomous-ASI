@@ -296,6 +296,41 @@ describe('terminal model error recovery', () => {
     });
   });
 
+  test('names the failing role for provider repair stops and keeps the message', () => {
+    const payload = {
+      terminal_event_id: 'terminal-provider-repair',
+      reason: 'provider_repair_required',
+      notification_kind: 'model_error',
+      fatal: true,
+      role_id: 'autonomous_topic_exploration_validator',
+      role_label: 'Validator',
+      title: 'Validator model failed: repair required',
+      configured_provider: 'openrouter',
+      configured_model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+      message: 'Provider reported: DEGRADED function cannot be invoked',
+    };
+    expect(buildTerminalModelErrorNotification(payload)).toMatchObject({
+      notification_kind: 'model_error',
+      provider: 'openrouter',
+      model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+      title: 'Validator model failed: repair required',
+      message: 'Provider reported: DEGRADED function cannot be invoked',
+      // The same key the backend stores the popup under (colons kept), so a stop
+      // recovered from status does not show a second popup.
+      notification_key: (
+        'openrouter:autonomous_topic_exploration_validator:provider_repair_required:'
+        + 'nvidia/nemotron-3-ultra-550b-a55b:free'
+      ),
+    });
+    expect(buildTerminalModelErrorNotification({ ...payload, notification_key: 'stored-key' }))
+      .toMatchObject({ notification_key: 'stored-key' });
+    const { title: _omitted, ...withoutTitle } = payload;
+    expect(buildTerminalModelErrorNotification(withoutTitle)).toMatchObject({
+      title: 'Model configuration requires repair',
+      message: 'Provider reported: DEGRADED function cannot be invoked',
+    });
+  });
+
   test('does not turn ordinary user stops into model errors', () => {
     expect(buildTerminalModelErrorNotification({
       reason: 'user_stop',

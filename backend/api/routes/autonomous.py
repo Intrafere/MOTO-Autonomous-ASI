@@ -1141,6 +1141,11 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
                 if any(route.provider != "openrouter" or route.lm_studio_fallback_id
                        for route in request.proof_competition.secondaries):
                     raise HTTPException(status_code=400, detail="Hosted proof competitors must use OpenRouter without a local fallback.")
+            if system_config.generic_mode and request.proof_selection is not None and (
+                request.proof_selection.provider != "openrouter"
+                or request.proof_selection.lm_studio_fallback_id
+            ):
+                raise HTTPException(status_code=400, detail="The hosted proof selection model must use OpenRouter without a local fallback.")
             effective_allow_mathematical_proofs = bool(
                 request.allow_mathematical_proofs and not system_config.generic_mode
             )
@@ -1251,6 +1256,7 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
                 creativity_emphasis_boost_enabled=request.creativity_emphasis_boost_enabled,
                 allow_mathematical_proofs=effective_allow_mathematical_proofs,
                 proof_competition=request.proof_competition,
+                proof_selection=request.proof_selection,
                 allow_research_papers=request.allow_research_papers,
                 validator_supercharge_enabled=request.validator_supercharge_enabled,
                 validator_supercharge_acceptance_depth=request.validator_supercharge_acceptance_depth,

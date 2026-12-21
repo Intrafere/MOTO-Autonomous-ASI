@@ -523,29 +523,34 @@ async def test_a_save_and_restart_continues_the_run_even_without_the_restart_opt
 
 
 @pytest.mark.asyncio
-async def test_a_save_and_restart_keeps_a_hold_for_the_users_repair(harness) -> None:
+async def test_a_saved_legacy_repair_hold_loads_as_a_stop_for_repair(harness) -> None:
+    # Earlier builds held for repair with the Director still enabled.
     harness.director.note_episode_started(_user_request())
     harness.director._set_status(
-        director_module.STATUS_REPAIR_WAIT, waiting_until=None, waiting_reason="cut_off_proofs"
+        director_module.LEGACY_STATUS_REPAIR_WAIT, waiting_until=None, waiting_reason="cut_off_proofs"
     )
     harness.director.note_backend_shutdown()
 
     fresh = _Harness(AutonomousDirector())
-    assert fresh.director.save_restart_holds_for_repair() is True
+    assert not fresh.director.owns_run
+    payload = fresh.director.status_payload()
+    assert payload["status"] == director_module.STATUS_STOPPED and payload["enabled"] is False
+    assert payload["stopped_reason"] == director_module.REPAIR_STOP_REASON
+    assert payload["repair_reason"] == "cut_off_proofs"
     assert fresh.director.resume_at_boot(force=True) is None
     await asyncio.sleep(0)
     assert fresh.starts == [] and fresh.sleeps == []
-    assert fresh.director.owns_run
-    assert fresh.director.status == director_module.STATUS_REPAIR_WAIT
+    # A Start on the same goal still continues that episode.
+    fresh.director.note_episode_started(_user_request())
+    assert fresh.director.status == STATUS_RUNNING and fresh.director.owns_run
     await fresh.director.shutdown()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "repair"),
-    [(director_module.STATUS_WAITING, False), (director_module.STATUS_REPAIR_WAIT, True)],
+    "status", [director_module.STATUS_WAITING, director_module.LEGACY_STATUS_REPAIR_WAIT]
 )
-async def test_a_save_and_restart_keeps_the_time_left_of_a_scheduled_wait(harness, status, repair) -> None:
+async def test_a_save_and_restart_keeps_the_time_left_of_a_scheduled_wait(harness, status) -> None:
     from datetime import datetime, timedelta, timezone
 
     harness.director.note_episode_started(_user_request())
@@ -554,14 +559,13 @@ async def test_a_save_and_restart_keeps_the_time_left_of_a_scheduled_wait(harnes
     harness.director.note_backend_shutdown()
 
     fresh = _Harness(AutonomousDirector())
-    assert fresh.director.save_restart_holds_for_repair() is False
     task = fresh.director.resume_at_boot(force=True)
     assert task is not None
     await task
     assert 590 <= fresh.sleeps[0] <= 600
     waiting = [data for event, data in fresh.events if event == "director_waiting"]
     assert waiting[0]["reason"] == "provider_repair"
-    assert waiting[0]["repair"] is repair
+    assert "repair" not in waiting[0]
     assert len(fresh.starts) == 1
     await fresh.director.shutdown()
 
@@ -1618,12 +1622,12 @@ async def test_a_proof_truncation_with_a_possible_change_restarts_with_normal_ba
     assert harness.sleeps == [director_module.FIRST_RETRY_SECONDS]
     assert len(harness.starts) == 1
     assert harness.starts[0]["high_param_openrouter_reasoning_effort"] == "medium"
-    assert not any(data.get("repair") for event, data in harness.events if event == "director_waiting")
+    assert not any(event == "director_stopped" for event, _ in harness.events)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", [{"action": "continue"}, {"action": "wait_for_repair"}, None])
-async def test_a_proof_truncation_with_no_possible_change_waits_for_the_user(harness, monkeypatch, outcome) -> None:
+async def test_a_proof_truncation_with_no_possible_change_stops_for_the_user(harness, monkeypatch, outcome) -> None:
     director = harness.director
     # Proofs-only with effort already at the floor: nothing can be lowered or turned off.
     director.note_episode_started(
@@ -1638,14 +1642,7 @@ async def test_a_proof_truncation_with_no_possible_change_waits_for_the_user(har
         SimpleNamespace(reason=director_module.PROOF_TRUNCATION_REASON, notification_kind=None, message="cut off")
     )
     await director._task
-    assert harness.starts == [] and harness.sleeps == []
-    assert director.status == director_module.STATUS_REPAIR_WAIT
-    payload = director.status_payload()
-    assert payload["waiting_until"] is None
-    assert payload["waiting_reason"] == director_module.PROOF_TRUNCATION_REASON
-    waits = [data for event, data in harness.events if event == "director_waiting"]
-    assert waits and waits[-1]["repair"] is True and waits[-1]["delay_seconds"] == 0
-    assert waits[-1]["reason"] == director_module.PROOF_TRUNCATION_REASON
+    _assert_stopped_for_repair(harness, director_module.PROOF_TRUNCATION_REASON)
     assert director._ensure_loaded()["pending_route_changes"] == []
 
 
@@ -1838,3 +1835,280 @@ def test_a_saved_request_from_before_scheduled_reviews_still_starts(harness) -> 
     assert "director_review_interval_seconds" not in request
     with pytest.raises(Exception):
         AutonomousResearchStartRequest(user_research_prompt="x", director_review_interval_seconds=1)
+
+
+# -- stopping for the user's repair of a failing model ---------------------------------
+
+
+def _forbid_consultation(director, monkeypatch) -> list:
+    calls: list = []
+
+    async def consult(kind, *, in_run, detail=None):
+        calls.append(kind)
+        return {"action": "continue"}
+
+    monkeypatch.setattr(director, "_consult", consult)
+    return calls
+
+
+def _assert_stopped_for_repair(harness, reason: str) -> None:
+    """Direction ended: nothing scheduled, nothing running, the PC free to sleep."""
+    director = harness.director
+    assert director.status == director_module.STATUS_STOPPED
+    assert not director.owns_run
+    payload = director.status_payload()
+    assert payload["enabled"] is False
+    assert payload["stopped_reason"] == director_module.REPAIR_STOP_REASON
+    assert payload["repair_reason"] == reason
+    assert payload["waiting_until"] is None
+    assert harness.starts == [] and harness.sleeps == []
+    assert director._task is None or director._task.done()
+    assert director._sleep_held is False
+    assert not any(event == "director_waiting" for event, _ in harness.events)
+    stops = [data for event, data in harness.events if event == "director_stopped"]
+    assert len(stops) == 1
+    assert stops[0]["reason"] == director_module.REPAIR_STOP_REASON
+    assert stops[0]["repair_reason"] == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notification_kind", ["model_error", None])
+async def test_a_provider_repair_ending_stops_the_director_without_consulting(
+    harness, monkeypatch, notification_kind
+) -> None:
+    director = harness.director
+    director.note_episode_started(_user_request())
+    calls = _forbid_consultation(director, monkeypatch)
+
+    director.note_terminal(SimpleNamespace(
+        reason=director_module.PROVIDER_REPAIR_STOP_REASON,
+        notification_kind=notification_kind,
+        message="OpenRouter cannot serve the Validator.",
+    ))
+    await director._task
+    await asyncio.sleep(0)
+
+    assert calls == []
+    _assert_stopped_for_repair(harness, director_module.PROVIDER_REPAIR_STOP_REASON)
+
+
+@pytest.mark.asyncio
+async def test_any_model_error_ending_stops_but_a_missing_local_model_resumes(harness, monkeypatch) -> None:
+    director = harness.director
+    director.note_episode_started(_user_request())
+    calls = _forbid_consultation(director, monkeypatch)
+    director.note_terminal(SimpleNamespace(
+        reason="spending_limit_reached", notification_kind="model_error", message="limit"
+    ))
+    await director._task
+    assert calls == []
+    _assert_stopped_for_repair(harness, "spending_limit_reached")
+
+    director.note_episode_started(_user_request(user_research_prompt="Another goal."))
+    director.note_terminal(SimpleNamespace(
+        reason="local_model_unavailable", notification_kind="model_error", message="LM Studio is off"
+    ))
+    await director._task
+    assert calls == []
+    assert harness.sleeps == [director_module.FIRST_RETRY_SECONDS]
+    assert len(harness.starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_lean_workspace_stop_resumes_with_waits_instead_of_stopping(harness, monkeypatch) -> None:
+    # Lean out of memory or a broken cache can clear on its own; the Director must
+    # not wait for a person (auto-resume stands aside while it runs).
+    director = harness.director
+    director.note_episode_started(_user_request())
+    calls = _forbid_consultation(director, monkeypatch)
+    director.note_terminal(SimpleNamespace(
+        reason=director_module.LEAN_WORKSPACE_REPAIR_REASON,
+        notification_kind="model_error",
+        message="Lean ran out of memory",
+    ))
+    await director._task
+    assert calls == []
+    assert director.owns_run
+    assert not any(event == "director_stopped" for event, _ in harness.events)
+    assert harness.sleeps == [director_module.FIRST_RETRY_SECONDS]
+    assert len(harness.starts) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_consultation_asking_to_wait_for_repair_stops_instead_of_restarting(
+    harness, monkeypatch
+) -> None:
+    director = harness.director
+    director.note_episode_started(_user_request())
+    # The only consultation that can ask this today follows a finished Tier 3 answer.
+    monkeypatch.setattr(AutonomousDirector, "_tier3_answer_complete", staticmethod(lambda: True))
+    calls: list = []
+
+    async def consult(kind, *, in_run, detail=None):
+        calls.append(kind)
+        return {"action": "wait_for_repair"}
+
+    monkeypatch.setattr(director, "_consult", consult)
+    director.note_terminal(None)
+    await director._task
+    await asyncio.sleep(0)
+    assert calls == ["final_answer_complete"]
+    _assert_stopped_for_repair(harness, "")
+
+
+async def _director_stopped_for_repair(harness, monkeypatch):
+    director = harness.director
+    director.note_episode_started(_user_request())
+    _forbid_consultation(director, monkeypatch)
+    state = director._ensure_loaded()
+    state["episode"] = 3
+    state["sub_goal"] = "Bound Y."
+    state["carry_forward"] = "Known: Z."
+    state["history"] = [{"decision": "rescope_prompt", "episode": 2}]
+    state["episode_sessions"] = [{"episode": 1, "session_id": "s1"}, {"episode": 2, "session_id": "s2"}]
+    state["last_review_at"] = "2000-01-01T00:00:00+00:00"
+    state["last_progress_at"] = "2000-01-01T00:00:00+00:00"
+    director._consecutive_restarts = 4
+    director._save()
+    director.note_terminal(SimpleNamespace(
+        reason=director_module.PROVIDER_REPAIR_STOP_REASON, notification_kind="model_error", message="m"
+    ))
+    await director._task
+    assert director.status == director_module.STATUS_STOPPED and not director.owns_run
+    return director
+
+
+@pytest.mark.asyncio
+async def test_a_user_start_on_the_same_goal_after_a_repair_stop_continues_the_direction(harness, monkeypatch) -> None:
+    director = await _director_stopped_for_repair(harness, monkeypatch)
+    repaired = _user_request(validator_model="vendor/working-model", director_no_progress_seconds=3600)
+
+    director.note_episode_started(repaired)
+    await asyncio.sleep(0)
+
+    state = director._ensure_loaded()
+    assert state["status"] == STATUS_RUNNING
+    assert director.owns_run
+    assert "stopped_reason" not in state and "repair_reason" not in state
+    assert state["episode"] == 3
+    assert state["sub_goal"] == "Bound Y." and state["carry_forward"] == "Known: Z."
+    assert state["history"] == [{"decision": "rescope_prompt", "episode": 2}]
+    assert [item["session_id"] for item in state["episode_sessions"]] == ["s1", "s2"]
+    assert state["base_request"]["validator_model"] == "vendor/working-model"
+    assert "must-not-be-saved" not in json.dumps(state)
+    assert state["no_progress_seconds"] == 3600
+    assert not state["last_review_at"].startswith("2000-")
+    assert not state["last_progress_at"].startswith("2000-")
+    assert director._consecutive_restarts == 0
+
+
+@pytest.mark.asyncio
+async def test_a_user_start_with_the_current_episode_prompt_after_a_repair_stop_continues(harness, monkeypatch) -> None:
+    # An empty composer is filled with the session's saved prompt, which from a later
+    # episode on is the episode prompt, not the goal as typed.
+    director = await _director_stopped_for_repair(harness, monkeypatch)
+    episode_prompt = director._build_episode_request()["user_research_prompt"]
+    assert episode_prompt.strip() != director._ensure_loaded()["goal"].strip()
+
+    director.note_episode_started(_user_request(user_research_prompt=episode_prompt))
+
+    state = director._ensure_loaded()
+    assert state["episode"] == 3
+    assert state["goal"] != episode_prompt
+    assert [item["session_id"] for item in state["episode_sessions"]] == ["s1", "s2"]
+    assert director._build_episode_request()["user_research_prompt"] == episode_prompt
+
+
+@pytest.mark.asyncio
+async def test_a_user_start_on_a_different_goal_after_a_repair_stop_begins_a_new_direction(harness, monkeypatch) -> None:
+    director = await _director_stopped_for_repair(harness, monkeypatch)
+
+    director.note_episode_started(_user_request(user_research_prompt="A different goal."))
+
+    state = director._ensure_loaded()
+    assert state["goal"] == "A different goal."
+    assert state["episode"] == 1
+    assert state["history"] == [] and state["episode_sessions"] == []
+    assert state["sub_goal"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_a_plain_start_after_a_repair_stop_leaves_the_director_stopped(harness, monkeypatch) -> None:
+    director = await _director_stopped_for_repair(harness, monkeypatch)
+    director.note_plain_start()
+    assert director.status == director_module.STATUS_STOPPED and not director.owns_run
+    assert harness.starts == []
+    # Direction ended for good: the card no longer offers to continue, and a later
+    # Director Start on the same goal begins afresh.
+    assert director.status_payload()["stopped_reason"] == "plain_start"
+    director.note_episode_started(_user_request())
+    assert director._ensure_loaded()["episode"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["user_stop", "other_workflow"])
+async def test_a_stop_or_another_workflow_after_a_repair_stop_ends_the_direction(
+    harness, monkeypatch, end
+) -> None:
+    director = await _director_stopped_for_repair(harness, monkeypatch)
+    if end == "user_stop":
+        director.note_user_stopped()
+    else:
+        director.note_workflow_committed("leanoj")
+    assert director.status_payload()["stopped_reason"] != director_module.REPAIR_STOP_REASON
+    director.note_episode_started(_user_request())
+    assert director._ensure_loaded()["episode"] == 1
+
+
+@pytest.mark.asyncio
+async def test_continuing_after_a_repair_stop_drops_the_directors_old_route_changes(
+    harness, monkeypatch
+) -> None:
+    director = await _director_stopped_for_repair(harness, monkeypatch)
+    state = director._ensure_loaded()
+    state["applied_route_changes"] = ["lower_reasoning_effort:rigor_proofs"]
+    state["pending_route_changes"] = ["proofs_off_next_episode"]
+    state["stop_after_episode"] = True
+    director._save()
+    repaired = _proof_route_request(high_param_openrouter_reasoning_effort="high")
+
+    director.note_episode_started(repaired)
+
+    state = director._ensure_loaded()
+    assert state["episode"] == 3
+    assert state["applied_route_changes"] == [] and state["pending_route_changes"] == []
+    assert state["stop_after_episode"] is False
+    request = director._build_episode_request()
+    assert request["high_param_openrouter_reasoning_effort"] == "high"
+    assert request["allow_mathematical_proofs"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_user_start_after_a_user_stop_begins_a_new_direction(harness) -> None:
+    director = harness.director
+    director.note_episode_started(_user_request())
+    director._ensure_loaded()["episode"] = 3
+    director.note_user_stopped()
+    director.note_episode_started(_user_request())
+    assert director._ensure_loaded()["episode"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_user_start_when_not_stopped_for_repair_still_begins_a_new_direction(harness) -> None:
+    director = harness.director
+    director.note_episode_started(_user_request())
+    state = director._ensure_loaded()
+    state["episode"] = 3
+    state["history"] = [{"decision": "rescope_prompt", "episode": 2}]
+    state["episode_sessions"] = [{"episode": 1, "session_id": "s1"}]
+    director._save()
+    # Waiting on a timed restart is not a stop for the user's repair.
+    director.note_terminal(SimpleNamespace(reason="internal_error", notification_kind=None, message="boom"))
+    await director._task
+
+    director.note_episode_started(_user_request())
+
+    state = director._ensure_loaded()
+    assert state["episode"] == 1
+    assert state["history"] == [] and state["episode_sessions"] == []

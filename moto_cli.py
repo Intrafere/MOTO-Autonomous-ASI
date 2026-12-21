@@ -2946,7 +2946,7 @@ def cmd_restart(args: argparse.Namespace) -> int:
 
     def human(p: dict) -> str:
         resumed = [item for item in items if item.get("status") == "resumed"]
-        # Work kept waiting on purpose (for example the Director's repair hold).
+        # Work kept waiting on purpose rather than resumed or failed.
         waiting = [item for item in items if item.get("status") not in ("resumed", "failed")]
         lines: list[str] = []
         if resumed:

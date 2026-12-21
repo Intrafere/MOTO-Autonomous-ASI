@@ -19,6 +19,7 @@ import {
   formatProofName,
   withRouteIdentity,
   masterProofCountNote,
+  proofCandidatesFoundText,
   formatProofCheckCompleteText,
   isProofCheckErrorEvent,
   MODEL_OUTPUT_NORMALIZED_EVENT,
@@ -229,10 +230,8 @@ const AutonomousResearchLogs = ({ stats, events }) => {
           proofRoundLabel() ? `${proofRoundLabel()} discovery` : 'Proof discovery',
         );
       case 'proof_check_candidates_found': {
-        const count = Number(data.count || 0);
-        const subject = count === 1 ? 'proof candidate' : 'proof candidates';
         const prefix = proofRoundLabel() ? `${proofRoundLabel()} discovery` : 'Proof discovery';
-        return `${prefix} found ${count} ${subject}; ${count} will be attempted${masterProofCountNote(data)}`;
+        return proofCandidatesFoundText(data, prefix);
       }
       case 'proof_candidate_list_review_started':
         return `Validator review started for proof-list attempt ${data.list_attempt || 1} (${data.proposed_count || 0} proposed${masterProofCountNote(data, 'proposed')})`;

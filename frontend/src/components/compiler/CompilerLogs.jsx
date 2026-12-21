@@ -15,6 +15,7 @@ import {
   hasRecentAssistantProofPackDuplicate,
   hasRecentProofActivityDuplicate,
   masterProofCountNote,
+  proofCandidatesFoundText,
   MASTER_PROOF_EXPANSION_EVENT,
   formatMasterProofExpansionMessage,
   MODEL_OUTPUT_NORMALIZED_EVENT,
@@ -590,7 +591,6 @@ function CompilerLogs({ providerActivity = [] }) {
       return formatEmptyProofDiscoveryMessage(prefix);
     }
     if (type === 'proof_check_candidates_found') {
-      const count = Number(data.count || 0);
       const round = Number(data.proof_round_index || 0);
       const maxRounds = Number(data.proof_max_rounds || 0);
       const isUnbounded = (
@@ -601,8 +601,7 @@ function CompilerLogs({ providerActivity = [] }) {
       const prefix = round > 0
         ? `Proof round ${round}${!isUnbounded && maxRounds > 1 ? `/${maxRounds}` : ''} discovery`
         : 'Proof discovery';
-      const subject = count === 1 ? 'proof candidate' : 'proof candidates';
-      return `${prefix} found ${count} ${subject}; ${count} will be attempted${masterProofCountNote(data)}`;
+      return proofCandidatesFoundText(data, prefix);
     }
     if (type === 'proof_candidate_list_review_started') {
       return `Validator review started for proof-list attempt ${data.list_attempt || 1} (${data.proposed_count || 0} proposed${masterProofCountNote(data, 'proposed')})`;

@@ -3,6 +3,7 @@ import { CLOUD_ACCESS_PROVIDERS } from './oauthProviders';
 import { migrateStoredRecommendedModels } from './recommendedModelMigration';
 import { normalizeRoleTemperature } from './roleTemperature';
 import { normalizeRoleMaxCallSeconds } from './roleMaxCallTime';
+import { normalizeProofSelection, proofSelectionProblem } from './proofRunOverrides';
 import {
   DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
   normalizeSuperchargeAcceptanceDepth,
@@ -695,6 +696,7 @@ function publicLocalConfigForStorage(localConfig = {}) {
   return {
     ...pickPublicFields(localConfig, PUBLIC_LOCAL_CONFIG_STORAGE_KEYS),
     proof_competition: normalizeProofCompetition(localConfig.proof_competition),
+    proof_selection: normalizeProofSelection(localConfig.proof_selection),
     validator_openrouter_reasoning_effort: normalizeOpenRouterReasoningEffort(localConfig.validator_openrouter_reasoning_effort, localConfig.validator_provider),
     assistant_openrouter_reasoning_effort: normalizeOpenRouterReasoningEffort(localConfig.assistant_openrouter_reasoning_effort, localConfig.assistant_provider),
     writer_openrouter_reasoning_effort: normalizeOpenRouterReasoningEffort(localConfig.writer_openrouter_reasoning_effort, localConfig.writer_provider),
@@ -875,6 +877,7 @@ function normalizeStoredSettings(settings = {}) {
     localConfig: {
       ...baseLocalConfig,
       proof_competition: normalizeProofCompetition(inputLocalConfig.proof_competition),
+      proof_selection: normalizeProofSelection(inputLocalConfig.proof_selection),
       ...mirrorCritiqueFromRigor(baseLocalConfig),
     },
     freeOnly: settings.freeOnly ?? DEFAULT_AUTONOMOUS_SETTINGS.freeOnly,
@@ -1014,6 +1017,8 @@ export function getAutonomousConfigIssues(config, { assistantEnabled = true } = 
   const roles = ['validator', 'writer', 'high_param', ...(assistantEnabled ? ['assistant'] : [])];
   roles.forEach(role => checkRole(role, roleLabels[role], config[`${role}_provider`], config[`${role}_model`],
     config[`${role}_context_window`], config[`${role}_max_tokens`]));
+  const selectionProblem = proofSelectionProblem(config.proof_selection);
+  if (selectionProblem) errors.push(selectionProblem);
   return { errors, roleIssues };
 }
 
@@ -1043,6 +1048,7 @@ export function settingsToAutonomousConfig(settings) {
       max_call_seconds: normalizeRoleMaxCallSeconds(cfg.maxCallSeconds),
     })),
     proof_competition: normalizeProofCompetition(localConfig.proof_competition),
+    proof_selection: normalizeProofSelection(localConfig.proof_selection),
     creativity_emphasis_boost_enabled: Boolean(normalized.creativityEmphasisBoostEnabled),
     validator_provider: localConfig.validator_provider,
     validator_model: localConfig.validator_model,

@@ -4,7 +4,7 @@ export const BUNDLED_VERSION = packageInfo.version;
 export const MOTO_GITHUB_URL = 'https://github.com/Intrafere/MOTO-Autonomous-ASI';
 export const releaseNotes = {
   '1.1.15': {
-    summary: 'A new Save & Restart button brings MOTO back exactly where it was, MOTO now checks whether the hypotheses of a conditional theorem can actually hold, and older research can be sent back to Lean 4 from the Completed Works Library.',
+    summary: 'A new Save & Restart button brings MOTO back exactly where it was, MOTO now checks whether the hypotheses of a conditional theorem can actually hold, proof checks pick up where they left off, and older research can be sent back to Lean 4 from the Completed Works Library.',
     sections: [
       {
         title: 'Save & Restart',
@@ -36,6 +36,23 @@ export const releaseNotes = {
         items: [
           'A new **Stage 1 Brainstorm History** tab in the Completed Works Library lists the brainstorms of every research run, grouped by run, each with the same "Try to prove with Lean 4 theorem prover" button, run status, and Stop control as in the current run.',
           'In the **Proof Library**, each research run\'s collection now has its own Lean 4 button. It works only from that run\'s verified proofs in the list you are viewing (Novel, Duplicate Novel, Not Novel, or All) and stores new proofs in that run\'s collection.',
+        ],
+      },
+      {
+        title: 'Proof checks pick up where they left off',
+        tone: 'feature',
+        items: [
+          'Master proofs still being built when you stop a check keep every step they closed. The next "Try to prove with Lean 4 theorem prover" on the same brainstorm or paper continues them in its first round, and a looping check looks for new proofs after that.',
+          'The model running the new check does the continuing, so one model can finish a proof another one started.',
+          'To start fresh instead, tick **Restart proof loop** in the proof check popup\'s Advanced section. The saved files of the closed master proofs are kept.',
+        ],
+      },
+      {
+        title: 'Choose which model selects proofs',
+        tone: 'feature',
+        items: [
+          'One model can now choose which proofs to attempt while another solves them. Set it for one run in the proof check popup\'s Advanced section, or save one under the Rigor & Proofs Submitter in Autonomous Settings.',
+          'The Rigor & Proofs model, or the proof model chosen for the run, still writes every Lean proof, and the Validator still reviews every proposed list. When it is off, nothing changes.',
         ],
       },
       {

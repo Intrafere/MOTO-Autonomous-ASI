@@ -99,6 +99,8 @@ describe('ProofCheckModeModal', () => {
     expect(onConfirm).toHaveBeenCalledWith('loop_with_pruning', {
       proofModelOverride: null,
       validatorModelOverride: null,
+      selectionModelOverride: null,
+      restartMasterProofs: false,
       noDiscoveryRoundLimit: null,
       maxParallelCandidates: null,
     });
@@ -132,9 +134,53 @@ describe('ProofCheckModeModal', () => {
     expect(onConfirm).toHaveBeenCalledWith('loop_with_pruning', {
       proofModelOverride: null,
       validatorModelOverride: null,
+      selectionModelOverride: null,
+      restartMasterProofs: false,
       noDiscoveryRoundLimit: 0,
       maxParallelCandidates: null,
     });
+  });
+
+  test('Restart proof loop starts fresh instead of continuing unfinished master proofs', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal sourceTitle="Paper one" onClose={() => {}} onConfirm={onConfirm} />);
+
+    // Lives in Advanced, beside the other checkboxes.
+    expect(screen.queryByRole('checkbox', { name: 'Restart proof loop' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    const restart = screen.getByRole('checkbox', { name: 'Restart proof loop' });
+    expect(restart).not.toBeChecked();
+    await user.click(restart);
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    expect(onConfirm).toHaveBeenCalledWith('one_round', expect.objectContaining({ restartMasterProofs: true }));
+  });
+
+  test('Advanced chooses a different model to select proofs, starting from the saved one', async () => {
+    buildProofRuntimeConfigForSource.mockReturnValue({
+      brainstorm: SAVED_PROOF_ROLE,
+      paper: SAVED_PROOF_ROLE,
+      validator: { ...SAVED_PROOF_ROLE, model_id: SAVED_VALIDATOR_ROLE_ID, context_window: 100000, max_output_tokens: 20000 },
+      selection: { ...SAVED_PROOF_ROLE, model_id: 'openrouter/beta', context_window: 100000, max_output_tokens: 20000 },
+    });
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    render(<ProofCheckModeModal sourceType="brainstorm" sourceId="topic_001" sourceTitle="B1" onClose={() => {}} onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('button', { name: 'Advanced' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Use a different model to select proofs for this run' }));
+    expect(await screen.findByRole('heading', { name: 'Proof Selection Model for This Run' })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Start proof check' }));
+
+    const options = onConfirm.mock.calls[0][1];
+    expect(options.selectionModelOverride).toMatchObject({
+      model_id: 'openrouter/beta',
+      context_window: 100000,
+      max_output_tokens: 20000,
+      supercharge_enabled: false,
+    });
+    expect(options.proofModelOverride).toBeNull();
   });
 
   test('Advanced sets concurrent proof attempts for this run only', async () => {
@@ -156,6 +202,8 @@ describe('ProofCheckModeModal', () => {
     expect(onConfirm).toHaveBeenCalledWith('one_round', {
       proofModelOverride: null,
       validatorModelOverride: null,
+      selectionModelOverride: null,
+      restartMasterProofs: false,
       noDiscoveryRoundLimit: null,
       maxParallelCandidates: 2,
     });

@@ -20,6 +20,7 @@ import { normalizeRoleTemperature } from '../utils/roleTemperature';
 import { normalizeRoleMaxCallSeconds } from '../utils/roleMaxCallTime';
 import { normalizeSuperchargeAcceptanceDepth } from '../utils/superchargeDepth';
 import { isReplayedProofRunActivity } from '../utils/proofRunActivityRecovery';
+import { proofSelectionStartRole } from '../utils/proofRunOverrides';
 
 export {
   MANUAL_AGGREGATOR_PROOF_SOURCE_ID,
@@ -436,6 +437,10 @@ export function buildCurrentProofRuntimeConfig() {
       validator,
       assistant,
       proof_competition: competitionFromAutonomousConfig(config),
+      // Saved model that selects proofs; blank lets Rigor & Proofs select them.
+      ...(proofSelectionStartRole(config.proof_selection) ? {
+        selection: proofSelectionStartRole(config.proof_selection),
+      } : {}),
     };
   } catch (error) {
     console.warn('Failed to build current proof runtime config:', error);
@@ -858,7 +863,9 @@ export function useProofCheckRuntime() {
     scope = null,
     runMode = 'one_round',
     proofModelOverride = null,
+    selectionModelOverride = null,
     validatorModelOverride = null,
+    restartMasterProofs = false,
     noDiscoveryRoundLimit = null,
     maxParallelCandidates = null,
   }) => {
@@ -880,7 +887,9 @@ export function useProofCheckRuntime() {
         runMode,
         proofRuntimeConfig: isProofRuntimeConfigComplete(proofRuntimeConfig) ? proofRuntimeConfig : null,
         proofModelOverride,
+        selectionModelOverride,
         validatorModelOverride,
+        restartMasterProofs,
         noDiscoveryRoundLimit,
         maxParallelCandidates,
       });

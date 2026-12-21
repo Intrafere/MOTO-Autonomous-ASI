@@ -746,6 +746,9 @@ class AutonomousResearchStartRequest(BaseModel):
     """Request to start autonomous research mode."""
     user_research_prompt: str
     proof_competition: ProofCompetitionConfig = Field(default_factory=ProofCompetitionConfig)
+    # Optional model that chooses which proofs to attempt (candidate discovery).
+    # None: the Rigor & Proofs model chooses and solves, as before.
+    proof_selection: Optional[ProofRoleRuntimeConfig] = None
     submitter_configs: List[SubmitterConfig]  # Per-submitter configs for brainstorm aggregation (1-10)
     creativity_emphasis_boost_enabled: bool = False
     allow_mathematical_proofs: bool = True
@@ -994,6 +997,9 @@ class ProofRuntimeConfigSnapshot(BaseModel):
     validator: ProofRoleConfigSnapshot
     assistant: ProofRoleConfigSnapshot = Field(default_factory=ProofRoleConfigSnapshot)
     proof_competition: ProofCompetitionConfig = Field(default_factory=ProofCompetitionConfig)
+    # Model that chooses which proofs to attempt. Blank: the proof-solving
+    # slot (brainstorm or paper) chooses too.
+    selection: ProofRoleConfigSnapshot = Field(default_factory=ProofRoleConfigSnapshot)
 
 
 class ProofDependency(BaseModel):
@@ -2207,6 +2213,13 @@ class ProofCheckRequest(BaseModel):
     # Optional Validator model for this run only: replaces the validator slot
     # (candidate-list review, integrity, novelty, scaffold and pruning checks).
     validator_model_override: Optional[ProofRoleConfigSnapshot] = None
+    # Optional model that chooses which proofs to attempt for this run only;
+    # the proof model (or its override) still solves them.
+    selection_model_override: Optional[ProofRoleConfigSnapshot] = None
+    # False (default): the first round continues this source's unfinished master
+    # proofs from their saved steps. True ("Restart proof loop"): start fresh;
+    # those saved master proofs are closed (files kept) and not continued.
+    restart_master_proofs: bool = False
     # Continuous runs only: consecutive no-candidate rounds that end the run.
     # None keeps the default (10); 0 means no limit.
     no_discovery_round_limit: Optional[int] = Field(default=None, ge=0, le=1_000_000)

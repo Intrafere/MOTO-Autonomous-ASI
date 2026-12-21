@@ -691,14 +691,13 @@ async def test_restore_without_a_template_fails_visibly(harness) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("owns_run", "holds", "status"),
-    [(True, False, "resumed"), (True, True, "held"), (False, False, "failed")],
+    ("owns_run", "status"),
+    [(True, "resumed"), (False, "failed")],
 )
 async def test_restore_of_a_director_run_reports_without_starting(
-    harness, director, autonomous_routes, owns_run, holds, status
+    harness, director, autonomous_routes, owns_run, status
 ) -> None:
     director.owns_run = owns_run
-    director.save_restart_holds_for_repair = lambda: holds
     restore = await _restore(harness, _plan(workflow={"mode": "director", "template": None}))
     assert autonomous_routes["starts"] == []
     assert restore["items"][0]["status"] == status
@@ -935,6 +934,7 @@ async def test_restart_requests_list_only_active_runs_that_can_be_queued_again(m
                 "last_completed_round": 2,
                 "consecutive_no_discovery_rounds": 1,
                 "round_memory": [],
+                "master_proof_owner": with_request.proof_run_id,
             },
         }]
     finally:
@@ -1118,6 +1118,36 @@ async def test_restart_requests_carry_the_round_memory(monkeypatch) -> None:
     finally:
         blocker.set()
         await manager._runs[response.proof_run_id].task
+
+
+@pytest.mark.asyncio
+async def test_master_proof_owner_carries_through_save_and_restart(monkeypatch) -> None:
+    manager = ProofRunManager()
+    saved = {"request": {"source_type": "paper", "source_id": "paper-1"}, "pinned_session_id": ""}
+    first, first_blocker = await _queue(manager, monkeypatch, "one_round", restart_request=saved)
+    try:
+        control = manager._runs[first.proof_run_id]
+        assert control.master_proof_owner == first.proof_run_id
+        assert control.replayed is False
+        [entry] = await manager.restart_requests()
+        assert entry["resume_progress"]["master_proof_owner"] == first.proof_run_id
+    finally:
+        first_blocker.set()
+        await manager._runs[first.proof_run_id].task
+
+    replay, replay_blocker = await _queue(
+        manager, monkeypatch, "one_round",
+        resume_progress={"last_completed_round": 0, "master_proof_owner": first.proof_run_id},
+    )
+    try:
+        control = manager._runs[replay.proof_run_id]
+        assert control.master_proof_owner == first.proof_run_id
+        assert control.replayed is True
+        assert first.proof_run_id in await manager.active_master_proof_owners()
+        assert await manager.active_master_proof_owners(exclude_run_id=replay.proof_run_id) == set()
+    finally:
+        replay_blocker.set()
+        await manager._runs[replay.proof_run_id].task
 
 
 @pytest.mark.asyncio

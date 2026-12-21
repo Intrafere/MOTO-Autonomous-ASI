@@ -839,7 +839,9 @@ export const autonomousAPI = {
     runMode = 'one_round',
     proofRuntimeConfig = null,
     proofModelOverride = null,
+    selectionModelOverride = null,
     validatorModelOverride = null,
+    restartMasterProofs = false,
     noDiscoveryRoundLimit = null,
     maxParallelCandidates = null,
   }) {
@@ -859,8 +861,15 @@ export const autonomousAPI = {
     if (proofModelOverride) {
       body.proof_model_override = proofModelOverride;
     }
+    if (selectionModelOverride) {
+      body.selection_model_override = selectionModelOverride;
+    }
     if (validatorModelOverride) {
       body.validator_model_override = validatorModelOverride;
+    }
+    // Restart proof loop: start fresh instead of continuing unfinished master proofs.
+    if (restartMasterProofs) {
+      body.restart_master_proofs = true;
     }
     // Continuous runs only; 0 means no limit, null keeps the backend default.
     if (runMode === 'loop_with_pruning' && Number.isInteger(noDiscoveryRoundLimit) && noDiscoveryRoundLimit >= 0) {

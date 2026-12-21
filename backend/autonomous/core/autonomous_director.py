@@ -44,12 +44,16 @@ STATUS_IDLE = "idle"
 STATUS_RUNNING = "running"          # an episode run is active
 STATUS_CONSULTING = "consulting"    # deciding after an episode run ended
 STATUS_WAITING = "waiting"          # the next start is scheduled
-STATUS_REPAIR_WAIT = "repair_wait"  # waiting for the user to repair a provider
 STATUS_SOLVED = "solved"
 STATUS_STOPPED = "stopped"
+# Saved by builds that held for repair instead of stopping; read only to migrate.
+LEGACY_STATUS_REPAIR_WAIT = "repair_wait"
 # Stop reason when the backend restarted and the user had not chosen resume-on-restart.
 BACKEND_RESTART_STOP_REASON = "backend_restart"
-ACTIVE_STATUSES = frozenset({STATUS_RUNNING, STATUS_CONSULTING, STATUS_WAITING, STATUS_REPAIR_WAIT})
+# Stop reason when the research cannot continue until the user fixes something
+# (a model that cannot be served, a rejected key, a proof route with no change left).
+REPAIR_STOP_REASON = "repair_required"
+ACTIVE_STATUSES = frozenset({STATUS_RUNNING, STATUS_CONSULTING, STATUS_WAITING})
 
 NEW_EPISODE_STOP_REASON = "director_new_episode"
 SOLVED_STOP_REASON = "director_solved"
@@ -58,6 +62,8 @@ DIRECTOR_STOP_REASONS = frozenset({NEW_EPISODE_STOP_REASON, SOLVED_STOP_REASON, 
 
 CONTEXT_OVERFLOW_REASON = "context_overflow"
 PROOF_TRUNCATION_REASON = "proof_output_truncation_recovery_exhausted"
+PROVIDER_REPAIR_STOP_REASON = "provider_repair_required"
+LEAN_WORKSPACE_REPAIR_REASON = "lean_workspace_repair_required"
 
 DEFAULT_NO_PROGRESS_SECONDS = 3 * 3600
 # Progress marker counts that reset the no-progress clock when they grow.
@@ -194,6 +200,17 @@ class AutonomousDirector:
                 payload = {}
             if not isinstance(payload, dict) or payload.get("schema") != STATE_SCHEMA:
                 payload = {}
+            if payload.get("status") == LEGACY_STATUS_REPAIR_WAIT:
+                if payload.get("waiting_until"):
+                    # A timed retry, which is an ordinary scheduled start.
+                    payload["status"] = STATUS_WAITING
+                else:
+                    payload.update({
+                        "status": STATUS_STOPPED,
+                        "enabled": False,
+                        "stopped_reason": REPAIR_STOP_REASON,
+                        "repair_reason": payload.pop("waiting_reason", None),
+                    })
             self._state = payload
         return self._state
 
@@ -240,30 +257,55 @@ class AutonomousDirector:
             base = _strip_credentials(body)
             base.pop("max_runtime_seconds", None)
             base["direct_answer_enabled"] = False
-            self._remove_solution_file()
-            state.clear()
-            state.update({
-                "enabled": True,
-                "goal": str(body.get("user_research_prompt") or ""),
-                "base_request": base,
-                "user_allowed_proofs": bool(body.get("allow_mathematical_proofs")),
-                "no_progress_seconds": int(body.get("director_no_progress_seconds") or DEFAULT_NO_PROGRESS_SECONDS),
-                "resume_on_restart": bool(body.get("director_resume_on_restart")),
-                "episode": 1,
-                "sub_goal": "",
-                "carry_forward": "",
-                "pending_route_changes": [],
-                "applied_route_changes": [],
-                "next_episode": None,
-                "history": [],
-                "feedback": [],
-                "earlier_proofs": [],
-                "episode_sessions": [],
-                "started_at": _now_iso(),
-                "stop_after_episode": False,
-                "solution": None,
-            })
-            self._consecutive_restarts = 0
+            if self._continues_after_repair(body):
+                # The Director stopped because the user had to fix something; the user
+                # fixed it and pressed Start on the same goal with the Director on:
+                # direction continues (same episode, its history and focus) with the
+                # repaired settings.
+                state["enabled"] = True
+                state.pop("stopped_reason", None)
+                state.pop("repair_reason", None)
+                # The new request is the repaired setup: route changes the Director
+                # made to the old one must not be applied over it again.
+                state["applied_route_changes"] = []
+                state["pending_route_changes"] = []
+                state["stop_after_episode"] = False
+                state["base_request"] = base
+                state["user_allowed_proofs"] = bool(body.get("allow_mathematical_proofs"))
+                state["no_progress_seconds"] = int(
+                    body.get("director_no_progress_seconds") or DEFAULT_NO_PROGRESS_SECONDS
+                )
+                state["resume_on_restart"] = bool(body.get("director_resume_on_restart"))
+                # The time spent held is not research time: the no-progress clock
+                # starts again, so the repaired run is not rescoped at once.
+                state["last_review_at"] = _now_iso()
+                state["last_progress_at"] = _now_iso()
+                self._consecutive_restarts = 0
+            else:
+                self._remove_solution_file()
+                state.clear()
+                state.update({
+                    "enabled": True,
+                    "goal": str(body.get("user_research_prompt") or ""),
+                    "base_request": base,
+                    "user_allowed_proofs": bool(body.get("allow_mathematical_proofs")),
+                    "no_progress_seconds": int(body.get("director_no_progress_seconds") or DEFAULT_NO_PROGRESS_SECONDS),
+                    "resume_on_restart": bool(body.get("director_resume_on_restart")),
+                    "episode": 1,
+                    "sub_goal": "",
+                    "carry_forward": "",
+                    "pending_route_changes": [],
+                    "applied_route_changes": [],
+                    "next_episode": None,
+                    "history": [],
+                    "feedback": [],
+                    "earlier_proofs": [],
+                    "episode_sessions": [],
+                    "started_at": _now_iso(),
+                    "stop_after_episode": False,
+                    "solution": None,
+                })
+                self._consecutive_restarts = 0
         now = _now_iso()
         episode = int(state.get("episode") or 1)
         # A start of an episode that already ran once resumes it (same session).
@@ -298,6 +340,22 @@ class AutonomousDirector:
             "resumed": resumed,
         }))
 
+    def _continues_after_repair(self, body: Dict[str, Any]) -> bool:
+        """True when a user Start continues a Director run that stopped for the user's repair."""
+        state = self._ensure_loaded()
+        if not (
+            state.get("status") == STATUS_STOPPED
+            and state.get("stopped_reason") == REPAIR_STOP_REASON
+        ):
+            return False
+        prompt = str(body.get("user_research_prompt") or "").strip()
+        # The composer may hold the goal as typed, or the current episode's prompt
+        # (what the session saved and the UI fills an empty composer with).
+        return bool(prompt) and prompt in {
+            str(state.get("goal") or "").strip(),
+            str(self._build_episode_request().get("user_research_prompt") or "").strip(),
+        }
+
     def note_plain_start(self) -> None:
         """A Start without the Director ends Director ownership."""
         from backend.autonomous.core.autonomous_coordinator import autonomous_coordinator
@@ -305,6 +363,17 @@ class AutonomousDirector:
         autonomous_coordinator.director_boundary_callback = None
         if self.owns_run:
             self._stop("plain_start")
+        else:
+            self._end_repair_stop("plain_start")
+
+    def _end_repair_stop(self, reason: str) -> None:
+        """A stop for the user's repair can be continued only by the next Start;
+        anything else the user does first ends that direction for good."""
+        state = self._ensure_loaded()
+        if state.get("status") == STATUS_STOPPED and state.get("stopped_reason") == REPAIR_STOP_REASON:
+            state["stopped_reason"] = reason
+            state.pop("repair_reason", None)
+            self._save()
 
     def note_terminal(self, terminal_event: Any) -> bool:
         """The episode run ended. Returns True when the Director handles what happens next."""
@@ -335,6 +404,8 @@ class AutonomousDirector:
     def note_user_stopped(self) -> None:
         if self.owns_run:
             self._stop("user_stopped")
+        else:
+            self._end_repair_stop("user_stopped")
 
     def note_cleared(self) -> None:
         self._cancel_generation += 1
@@ -353,6 +424,8 @@ class AutonomousDirector:
             return
         if self.owns_run:
             self._stop("other_workflow_started")
+        else:
+            self._end_repair_stop("other_workflow_started")
 
     def note_backend_shutdown(self) -> None:
         self._shutting_down = True
@@ -375,20 +448,12 @@ class AutonomousDirector:
             return None
         return self._schedule_start(BOOT_DELAY_SECONDS, reason="backend_restart")
 
-    def save_restart_holds_for_repair(self) -> bool:
-        """True while the run waits, with no start scheduled, for the user to fix settings."""
-        state = self._ensure_loaded()
-        return state.get("status") == STATUS_REPAIR_WAIT and not state.get("waiting_until")
-
     def _resume_after_save_restart(self) -> Optional[asyncio.Task]:
-        """Continue the run as it was: a hold for the user's repair stays a hold,
-        and a scheduled wait keeps the time it had left."""
-        if self.save_restart_holds_for_repair():
-            return None
+        """Continue the run as it was: a scheduled wait keeps the time it had left."""
         state = self._ensure_loaded()
         status = state.get("status")
         delay = SAVE_RESTART_DELAY_SECONDS
-        if status in {STATUS_WAITING, STATUS_REPAIR_WAIT}:
+        if status == STATUS_WAITING:
             try:
                 until = datetime.fromisoformat(str(state.get("waiting_until")))
                 delay = max(delay, until.timestamp() - time.time())
@@ -396,11 +461,9 @@ class AutonomousDirector:
                 pass
         generation = self._cancel_generation
         reason = "save_restart"
-        if status in {STATUS_WAITING, STATUS_REPAIR_WAIT}:
+        if status == STATUS_WAITING:
             reason = str(state.get("waiting_reason") or reason)
-        return self._task_replace(
-            self._start_next(delay, generation, reason, repair=status == STATUS_REPAIR_WAIT)
-        )
+        return self._task_replace(self._start_next(delay, generation, reason))
 
     async def shutdown(self) -> None:
         # Read the task first: cancelling clears the handle, and the cancelled
@@ -475,6 +538,8 @@ class AutonomousDirector:
             "waiting_until": state.get("waiting_until"),
             "waiting_reason": state.get("waiting_reason"),
             "stopped_reason": state.get("stopped_reason"),
+            # Why the run needs the user's repair, when it stopped for one.
+            "repair_reason": state.get("repair_reason"),
             "pending_route_changes": list(state.get("pending_route_changes") or []),
             "last_decision": history[-1] if history else None,
             "decisions": len(history),
@@ -631,6 +696,13 @@ class AutonomousDirector:
             if kind is None:
                 await self._restart_with_backoff(reason, generation)
                 return
+            if kind == "provider_repair":
+                # A model the run cannot continue without failed definitively (a
+                # degraded or withdrawn model, a revoked key, no entitlement).
+                # Restarting would only fail again, so direction ends here with no
+                # consultation; the user repairs the settings and presses Start.
+                await self._stop_for_user_repair(reason)
+                return
             try:
                 outcome = await self._consult(kind, in_run=False, detail=self._terminal_detail(terminal_event))
             except asyncio.CancelledError:
@@ -675,7 +747,12 @@ class AutonomousDirector:
             return "context_overflow"
         if reason == PROOF_TRUNCATION_REASON:
             return "proof_truncation"
-        if getattr(terminal_event, "notification_kind", None) == "model_error" and reason != "local_model_unavailable":
+        if reason == PROVIDER_REPAIR_STOP_REASON or (
+            getattr(terminal_event, "notification_kind", None) == "model_error"
+            # A missing local model and a Lean workspace stop (out of memory, a
+            # broken cache) can clear on their own: those resume with waits.
+            and reason not in {"local_model_unavailable", LEAN_WORKSPACE_REPAIR_REASON}
+        ):
             return "provider_repair"
         return None
 
@@ -715,10 +792,10 @@ class AutonomousDirector:
             if self._ensure_proof_route_change():
                 await self._restart_with_backoff(reason, generation)
             else:
-                await self._wait_for_user_repair(reason)
+                await self._stop_for_user_repair(reason)
             return
-        if action == "wait_for_repair" or kind == "provider_repair":
-            await self._restart_with_backoff(reason, generation, repair=True)
+        if action == "wait_for_repair":
+            await self._stop_for_user_repair(reason)
             return
         if kind == "final_answer_complete":
             # The finished session is retired; research continues on the same focus.
@@ -730,16 +807,22 @@ class AutonomousDirector:
             return
         await self._restart_with_backoff(reason, generation)
 
-    async def _wait_for_user_repair(self, reason: str) -> None:
-        """Wait, with no start scheduled, until the user changes settings and starts again."""
-        self._set_status(STATUS_REPAIR_WAIT, waiting_until=None, waiting_reason=reason)
+    async def _stop_for_user_repair(self, reason: str) -> None:
+        """End direction: the research cannot go on until the user fixes something.
+
+        Nothing is scheduled and nothing keeps running. The episode, its history and
+        focus are kept, so a Start on the same goal with the Director on continues
+        this episode with the repaired settings."""
+        self._stop(REPAIR_STOP_REASON)
+        state = self._ensure_loaded()
+        state["repair_reason"] = reason
+        self._save()
         self._release_sleep()
-        await self._broadcast("director_waiting", {
-            "event_id": f"director:{self._ensure_loaded().get('started_at')}:repair:{_now_iso()}",
-            "reason": reason,
-            "delay_seconds": 0,
-            "repair": True,
-            "episode": int(self._ensure_loaded().get("episode") or 1),
+        await self._broadcast("director_stopped", {
+            "event_id": f"director:{state.get('started_at')}:stopped:{_now_iso()}",
+            "reason": REPAIR_STOP_REASON,
+            "repair_reason": reason,
+            "episode": int(state.get("episode") or 1),
         })
 
     def _ensure_proof_route_change(self) -> bool:
@@ -769,7 +852,7 @@ class AutonomousDirector:
         self._save()
         return True
 
-    async def _restart_with_backoff(self, reason: str, generation: int, *, repair: bool = False) -> None:
+    async def _restart_with_backoff(self, reason: str, generation: int) -> None:
         if (
             self._episode_started_mono is not None
             and self._monotonic() - self._episode_started_mono >= HEALTHY_EPISODE_SECONDS
@@ -777,14 +860,13 @@ class AutonomousDirector:
             self._consecutive_restarts = 0
         delay = min(FIRST_RETRY_SECONDS * (2 ** self._consecutive_restarts), MAX_RETRY_SECONDS)
         self._consecutive_restarts += 1
-        await self._start_next(delay, generation, reason, repair=repair)
+        await self._start_next(delay, generation, reason)
 
-    async def _start_next(self, delay: float, generation: int, reason: str, *, repair: bool = False) -> None:
+    async def _start_next(self, delay: float, generation: int, reason: str) -> None:
         if generation != self._cancel_generation:
             return
-        status = STATUS_REPAIR_WAIT if repair else STATUS_WAITING
         until = datetime.fromtimestamp(time.time() + delay, tz=timezone.utc).isoformat()
-        self._set_status(status, waiting_until=until, waiting_reason=reason)
+        self._set_status(STATUS_WAITING, waiting_until=until, waiting_reason=reason)
         self._hold_sleep()
         state = self._ensure_loaded()
         episode = int(state.get("episode") or 1)
@@ -792,7 +874,6 @@ class AutonomousDirector:
             "event_id": f"director:{state.get('started_at')}:waiting:{until}",
             "reason": reason,
             "delay_seconds": int(delay),
-            "repair": repair,
             "episode": episode,
             # False when the coming start resumes the episode that already ran.
             "new_episode": state.get("run_started_episode") != episode,

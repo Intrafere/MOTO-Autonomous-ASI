@@ -174,6 +174,7 @@ export const DIRECTOR_EVENTS = Object.freeze([
   'director_waiting',
   'director_start_failed',
   'director_review_failed',
+  'director_stopped',
 ]);
 
 const DIRECTOR_DECISION_LABELS = {
@@ -239,7 +240,6 @@ export const formatDirectorEventMessage = (event = '', data = {}) => {
       return 'Director: research goal solved and verified';
     case 'director_waiting': {
       const delay = formatDirectorDelay(data.delay_seconds);
-      if (data.repair) return `Director: waiting for a provider or setup fix; trying again in ${delay}`;
       return data.new_episode === false
         ? `Director: episode${episode} resumes in ${delay}`
         : `Director: next episode starts in ${delay}`;
@@ -252,6 +252,9 @@ export const formatDirectorEventMessage = (event = '', data = {}) => {
       const detail = data.error_detail ? `: ${data.error_detail}` : '';
       return `Director review failed${detail}. Research continues.`;
     }
+    case 'director_stopped':
+      return 'Director stopped: the research needs your repair. Fix the failing model or '
+        + `setting in Settings, then press Start with the 24/7 Director on to continue episode${episode}.`;
     default:
       return 'Director update';
   }
@@ -506,6 +509,25 @@ export const masterProofCountNote = (data = {}, wording = 'as') => {
   return wording === 'proposed'
     ? `, ${masters} of them ${noun}`
     : ` (${masters} as ${noun}, each built from several steps)`;
+};
+
+// Live Activity line for proof_check_candidates_found. A round that continues the
+// stopped check's unfinished master proofs proposes nothing new, so it is never
+// described as discovery.
+export const proofCandidatesFoundText = (data = {}, discoveryPrefix = 'Proof discovery') => {
+  const count = Number(data.count || 0);
+  const resumed = Number(data.resumed_master_count || 0);
+  const subject = count === 1 ? 'proof candidate' : 'proof candidates';
+  if (resumed > 0 && resumed >= count) {
+    const roundLabel = String(discoveryPrefix).replace(/\s*discovery$/i, '').trim();
+    const lead = roundLabel && roundLabel !== 'Proof' ? `${roundLabel}: continuing` : 'Continuing';
+    const noun = resumed === 1 ? 'master proof' : 'master proofs';
+    return `${lead} ${resumed} unfinished ${noun} of the stopped check from ${resumed === 1 ? 'its' : 'their'} saved steps; no new proofs were proposed`;
+  }
+  const resumedNote = resumed > 0
+    ? `; ${resumed} of them continue${resumed === 1 ? 's' : ''} an unfinished master proof from its saved steps`
+    : '';
+  return `${discoveryPrefix} found ${count} ${subject}; ${count} will be attempted${masterProofCountNote(data)}${resumedNote}`;
 };
 
 export const MASTER_PROOF_EVENT = 'master_proof_progress';
@@ -858,6 +880,7 @@ export const getActivityIcon = (event = '', item = {}) => {
     case 'director_verification_failed':
     case 'director_start_failed':
     case 'director_review_failed':
+    case 'director_stopped':
       return '⚠';
     case 'auto_research_resumed':
     case 'autonomous_auto_resume_scheduled':
@@ -1070,6 +1093,7 @@ export const getActivityClass = (event = '', item = {}) => {
     event === 'director_verification_failed'
     || event === 'director_start_failed'
     || event === 'director_review_failed'
+    || event === 'director_stopped'
   ) {
     return 'activity-warning';
   }

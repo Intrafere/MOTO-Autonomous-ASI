@@ -391,6 +391,12 @@ def _manual_aggregator_proof_event_message(event_type: str, data: dict) -> str:
         note = ""
         if masters:
             note = f" ({masters} as master proof{'' if masters == 1 else 's'}, each built from several steps)"
+        resumed = int(data.get("resumed_master_count") or 0)
+        if resumed:
+            note += (
+                f"; {resumed} of them continue{'s' if resumed == 1 else ''} an unfinished "
+                f"master proof from its saved steps"
+            )
         return f"Proof discovery found {count} {subject}; {count} will be attempted{note}"
     if event_type == "proof_attempt_started":
         return f"Lean proof attempt started: {target}"
@@ -889,12 +895,13 @@ def _apply_proof_model_override(
     snapshot: ProofRuntimeConfigSnapshot,
     request: ProofCheckRequest,
 ) -> ProofRuntimeConfigSnapshot:
-    """Use the request's per-run proof and Validator models.
+    """Use the request's per-run proof, selection, and Validator models.
 
     A proof model replaces only the brainstorm and paper slots (the Rigor &
-    Proofs proof solver, which also proposes pruning); a Validator model
-    replaces only the validator slot. The Assistant and any backup proof models
-    stay as configured.
+    Proofs proof solver, which also proposes pruning); a selection model
+    replaces only the selection slot (choosing which proofs to attempt); a
+    Validator model replaces only the validator slot. The Assistant and any
+    backup proof models stay as configured.
     """
     update: Dict[str, ProofRoleConfigSnapshot] = {}
     if request.proof_model_override is not None:
@@ -905,6 +912,12 @@ def _apply_proof_model_override(
         )
         update["brainstorm"] = proof_role.model_copy(deep=True)
         update["paper"] = proof_role.model_copy(deep=True)
+    if request.selection_model_override is not None:
+        update["selection"] = _checked_override_role(
+            request.selection_model_override,
+            "Choose a model to select this proof run's proofs.",
+            "This proof run's proof selection model",
+        ).model_copy(deep=True)
     if request.validator_model_override is not None:
         update["validator"] = _checked_override_role(
             request.validator_model_override,
@@ -1118,6 +1131,86 @@ def _manual_proof_role_ids(source_type: str, proof_run_id: str = "") -> list[str
     return [f"autonomous_proof_{kind}_{suffix}" for kind in _MANUAL_PROOF_ROLE_KINDS]
 
 
+RESTART_PROOF_LOOP_REASON = "closed when a proof check was started with Restart proof loop"
+
+
+async def _old_round_master_proofs(
+    proof_database: Any,
+    *,
+    run_id: str,
+    source_type: str,
+    source_id: str,
+    owner: str,
+    replayed: bool,
+    busy_owners: set[str],
+) -> list[Any]:
+    """The unfinished master proofs of the stopped check this one continues.
+
+    A check queued again by Save & Restart continues only its own (``owner``).
+    Otherwise it continues the most recently saved stopped check on this source:
+    master proofs a still-running check owns, or saved before owners were
+    recorded, are left alone. None are offered while master proofs are off.
+    """
+    from backend.autonomous.core.master_proof import MasterProofStore
+    from backend.shared.proof_kind_policy import ProofKindPolicy
+
+    if not ProofKindPolicy.from_config().master:
+        return []
+    directory_getter = getattr(proof_database, "get_master_proofs_dir", None)
+    if directory_getter is None or not run_id:
+        return []
+    states = await MasterProofStore(directory_getter()).list_unfinished(
+        run_id=run_id,
+        source_type=source_type,
+        source_id=source_id,
+    )
+    if replayed:
+        return [state for state in states if state.owner_run_id == owner]
+    stopped = [
+        state
+        for state in states
+        if state.owner_run_id and state.owner_run_id not in busy_owners
+    ]
+    if not stopped:
+        return []
+    # Oldest saved first, so the last one belongs to the most recent stopped check.
+    newest_owner = stopped[-1].owner_run_id
+    return [state for state in stopped if state.owner_run_id == newest_owner]
+
+
+async def _close_master_proofs(proof_database: Any, states: list[Any]) -> int:
+    """Restart proof loop: mark the old round's master proofs failed (files kept)."""
+    from backend.autonomous.core.master_proof import MasterProofStore
+
+    if not states:
+        return 0
+    store = MasterProofStore(proof_database.get_master_proofs_dir())
+    for state in states:
+        state.status = "failed"
+        state.failure_reason = RESTART_PROOF_LOOP_REASON
+        await store.save(state)
+    return len(states)
+
+
+def _master_proof_candidates(states: list[Any]) -> list[ProofCandidate]:
+    return [
+        ProofCandidate(
+            theorem_id=f"resumed_master_{state.master_key[:12]}",
+            statement=state.statement,
+            proposal_kind="master_proof",
+        )
+        for state in states
+    ]
+
+
+def _proof_selection_role(
+    snapshot: ProofRuntimeConfigSnapshot,
+    role_config: ProofRoleConfigSnapshot,
+) -> ProofRoleConfigSnapshot:
+    """The model that chooses which proofs to attempt: the selection slot, else the proof model."""
+    return snapshot.selection if snapshot.selection.model_id else role_config
+
+
 def _configure_manual_roles(
     source_type: str,
     snapshot: ProofRuntimeConfigSnapshot,
@@ -1130,7 +1223,7 @@ def _configure_manual_roles(
     suffix = _manual_proof_role_suffix(source_type, proof_run_id)
     api_client_manager.configure_role(
         f"autonomous_proof_identification_{suffix}",
-        _build_model_config(role_config),
+        _build_model_config(_proof_selection_role(snapshot, role_config)),
     )
     api_client_manager.configure_role(
         f"autonomous_proof_lemma_search_{suffix}",
@@ -2348,13 +2441,26 @@ async def _run_manual_proof_check(
             proof_set_revision=await scoped_proof_database.get_proof_set_revision(),
         )
 
+        # Master proofs this run works on are stamped with its owner, so the
+        # next check (or this one again after Save & Restart) continues them.
+        from backend.autonomous.core.master_proof import master_proof_owner
+
+        master_owner = (
+            run_control.master_proof_owner or run_control.snapshot.proof_run_id
+            if manager_owned_run
+            else ""
+        )
+        replayed_run = bool(manager_owned_run and run_control.replayed)
+        master_proof_owner.set(master_owner)
+        first_round_pending = True
+
         async def execute_round(
             round_index: int,
             round_trigger: str,
             prior_round_results: Tuple[str, ...],
             reservation_token: str,
         ):
-            nonlocal source_title, current_fingerprint, retry_activity_payload
+            nonlocal source_title, current_fingerprint, retry_activity_payload, first_round_pending
             if legacy_sleep_owner is not None and round_index == 1:
                 refreshed = source
             else:
@@ -2436,6 +2542,37 @@ async def _run_manual_proof_check(
                         round_index,
                         len(checkpoint_candidates),
                     )
+            # This run's first round continues only the stopped check's
+            # unfinished master proofs from their saved steps, proposing nothing
+            # new; Restart proof loop closes them instead and starts fresh.
+            resumed_master_candidates: List[ProofCandidate] = []
+            if first_round_pending:
+                first_round_pending = False
+                old_round = await _old_round_master_proofs(
+                    scoped_proof_database,
+                    run_id=active_run_id,
+                    source_type=request.source_type,
+                    source_id=refreshed.source_id,
+                    owner=master_owner,
+                    replayed=replayed_run,
+                    busy_owners=(
+                        await proof_run_manager.active_master_proof_owners(
+                            exclude_run_id=run_control.snapshot.proof_run_id,
+                        )
+                        if manager_owned_run
+                        else set()
+                    ),
+                )
+                if request.restart_master_proofs:
+                    closed = await _close_master_proofs(scoped_proof_database, old_round)
+                    if closed:
+                        logger.info(
+                            "Proof run %s restarted: closed %s unfinished master proof(s) of the old round",
+                            run_control.snapshot.proof_run_id,
+                            closed,
+                        )
+                else:
+                    resumed_master_candidates = _master_proof_candidates(old_round)
 
             async def save_manual_checkpoint(payload: dict) -> None:
                 nonlocal checkpoint_status
@@ -2464,6 +2601,10 @@ async def _run_manual_proof_check(
                     submitter_model=role_config.model_id,
                     submitter_context=role_config.context_window,
                     submitter_max_tokens=role_config.max_output_tokens,
+                    selection_model=_proof_selection_role(snapshot, role_config).model_id,
+                    selection_context=_proof_selection_role(snapshot, role_config).context_window,
+                    selection_max_tokens=_proof_selection_role(snapshot, role_config).max_output_tokens,
+                    resumed_master_candidates=resumed_master_candidates or None,
                     validator_model=snapshot.validator.model_id,
                     validator_context=snapshot.validator.context_window,
                     validator_max_tokens=snapshot.validator.max_output_tokens,
@@ -3365,8 +3506,13 @@ async def queue_manual_proof_check(
             restart_request={
                 # The model settings this check resolved, so the check queued
                 # again after a restart uses them even before its workflow is back.
+                # Queued again after a restart, it continues its own master
+                # proofs rather than closing them a second time.
                 "request": request.model_copy(
-                    update={"proof_runtime_config": resolved_runtime_config}
+                    update={
+                        "proof_runtime_config": resolved_runtime_config,
+                        "restart_master_proofs": False,
+                    }
                 ).model_dump(mode="json"),
                 "pinned_session_id": binding.pinned_session_id,
             },

@@ -46,6 +46,7 @@ from backend.autonomous.core.master_proof import (
     MasterProofState,
     MasterProofStore,
     master_proof_key,
+    master_proof_owner,
 )
 from backend.shared.config import system_config
 from backend.shared.context_overflow import (
@@ -150,6 +151,16 @@ def _candidate_list_fingerprint(
         for candidate in candidates
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _candidates_found_message(*, approved: int, proposed: int, resumed: int) -> str:
+    """Live Activity text for the candidates a round will attempt."""
+    if resumed:
+        return (
+            f"Continuing {resumed} unfinished master proof{'' if resumed == 1 else 's'} "
+            "of the stopped check from their saved steps; this round proposes no new proofs."
+        )
+    return f"Validator approved {approved} of {proposed} proposed candidates for Lean."
 
 
 def _candidate_list_review_scope(
@@ -1204,8 +1215,20 @@ class ProofVerificationStage:
         use_solution_path: bool = True,
         max_parallel_candidates: Optional[int] = None,
         inject_proof_library: bool = True,
+        selection_model: str = "",
+        selection_context: int = 0,
+        selection_max_tokens: int = 0,
+        resumed_master_candidates: Optional[list[ProofCandidate]] = None,
     ) -> ProofStageResult:
         """Run proof identification, formalization, Lean 4 checking, and novelty review.
+
+        ``selection_model`` (with its context and output budget) is the model
+        that chooses which proofs to attempt; blank means the submitter model
+        chooses as well as solves.
+        ``resumed_master_candidates`` are the unfinished master proofs of the
+        stopped check this one continues. They were approved when first proposed,
+        so the round attempts only them: no discovery and no candidate-list
+        review. Later rounds propose new proofs as usual.
 
         ``max_parallel_candidates`` overrides the Concurrent Proof Attempts setting
         for this run only (0 = no limit); None uses the saved setting.
@@ -1520,9 +1543,9 @@ class ProofVerificationStage:
             )
             candidate_list_validation_prompt = canonical_user_prompt or user_prompt
             identification_agent = ProofIdentificationAgent(
-                model_id=submitter_model,
-                context_window=submitter_context,
-                max_output_tokens=submitter_max_tokens,
+                model_id=selection_model or submitter_model,
+                context_window=selection_context if selection_model else submitter_context,
+                max_output_tokens=selection_max_tokens if selection_model else submitter_max_tokens,
                 role_id=f"autonomous_proof_identification_{role_suffix}",
                 solution_path_manager=self.solution_path_manager if use_solution_path else None,
             )
@@ -1540,9 +1563,23 @@ class ProofVerificationStage:
                 candidate_list_state.get("status") == "rejected"
                 and bool(candidate_list_state.get("semantic_rejections"))
             )
+            resumed_masters = [
+                candidate
+                for candidate in (resumed_master_candidates or [])
+                if candidate.theorem_id not in processed_candidate_ids
+            ]
+            resumed_master_ids = {
+                candidate.theorem_id for candidate in (resumed_master_candidates or [])
+            }
+            if theorem_candidates is not None and resumed_master_ids:
+                theorem_candidates = [
+                    candidate
+                    for candidate in theorem_candidates
+                    if candidate.theorem_id not in resumed_master_ids
+                ]
             resolved_candidates = (
                 []
-                if resume_requires_regeneration
+                if resume_requires_regeneration or resumed_masters
                 else await self._resolve_candidates(
                     theorem_candidates=theorem_candidates,
                     identification_agent=identification_agent,
@@ -1843,6 +1880,20 @@ class ProofVerificationStage:
                 if _stop_requested():
                     await save_checkpoint("stopped")
                     return result
+            if resumed_masters:
+                resumed_statements = {
+                    " ".join(candidate.statement.split()).lower()
+                    for candidate in resumed_masters
+                }
+                resolved_candidates = [
+                    *resumed_masters,
+                    *(
+                        candidate
+                        for candidate in resolved_candidates
+                        if " ".join(candidate.statement.split()).lower()
+                        not in resumed_statements
+                    ),
+                ]
             for index, candidate in enumerate(resolved_candidates, start=1):
                 candidate_indexes.setdefault(candidate.theorem_id, index)
 
@@ -1877,12 +1928,13 @@ class ProofVerificationStage:
                     "proposed_count": len(
                         candidate_list_state.get("proposed_candidates", [])
                     ),
-                    "approved_count": len(resolved_candidates),
+                    "approved_count": len(resolved_candidates) - len(resumed_masters),
                     "master_proof_count": _master_proof_count(resolved_candidates),
-                    "message": (
-                        f"Validator approved {len(resolved_candidates)} of "
-                        f"{len(candidate_list_state.get('proposed_candidates', []))} "
-                        "proposed candidates for Lean."
+                    "resumed_master_count": len(resumed_masters),
+                    "message": _candidates_found_message(
+                        approved=len(resolved_candidates) - len(resumed_masters),
+                        proposed=len(candidate_list_state.get("proposed_candidates", [])),
+                        resumed=len(resumed_masters),
                     ),
                     "theorems_preview": [
                         f"Proof {self._proof_label_for_index(candidate_indexes.get(candidate.theorem_id, index))}: {candidate.statement[:180]}"
@@ -3031,11 +3083,13 @@ class ProofVerificationStage:
         """
         if should_stop and should_stop():
             raise asyncio.CancelledError()
+        # SMT translation is solving work, so it runs on the proof-solving model
+        # (the lemma-search role), not the model that selects candidates.
         identification_agent = ProofIdentificationAgent(
             model_id=submitter_model,
             context_window=submitter_context,
             max_output_tokens=submitter_max_tokens,
-            role_id=f"autonomous_proof_identification_{role_suffix}",
+            role_id=f"autonomous_proof_lemma_search_{role_suffix}",
         )
         lemma_search_agent = MathlibLemmaSearchAgent(
             model_id=submitter_model,
@@ -3595,6 +3649,13 @@ class ProofVerificationStage:
                     theorem_id=candidate.theorem_id,
                     statement=candidate.statement,
                 )
+            # Record which proof check is working on it, so a later check
+            # continues exactly the master proofs this one leaves unfinished.
+            owner = master_proof_owner.get()
+            if owner and state.owner_run_id != owner:
+                state.owner_run_id = owner
+                if state.scaffold_code or state.status != "scaffolding":
+                    await store.save(state)
             return await self._solve_master_proof(
                 state=state,
                 store=store,
@@ -3712,6 +3773,10 @@ class ProofVerificationStage:
         use_solution_path: bool = True,
         max_parallel_candidates: Optional[int] = None,
         inject_proof_library: bool = True,
+        selection_model: str = "",
+        selection_context: int = 0,
+        selection_max_tokens: int = 0,
+        resumed_master_candidates: Optional[list[ProofCandidate]] = None,
     ) -> ProofStageResult:
         """Run a user-triggered proof check using manual proof role IDs."""
         return await self.run(
@@ -3761,4 +3826,8 @@ class ProofVerificationStage:
             use_solution_path=use_solution_path,
             max_parallel_candidates=max_parallel_candidates,
             inject_proof_library=inject_proof_library,
+            selection_model=selection_model,
+            selection_context=selection_context,
+            selection_max_tokens=selection_max_tokens,
+            resumed_master_candidates=resumed_master_candidates,
         )

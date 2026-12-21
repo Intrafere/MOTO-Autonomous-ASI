@@ -96,6 +96,12 @@ class ProofRunControl:
     # The rounds this run remembers (rule 22): seeded by Save & Restart, kept current
     # by the round driver so a later Save & Restart can carry it over again.
     round_memory: tuple = ()
+    # The owner this run stamps on the master proofs it works on: its own ID, or
+    # the ID of the run a Save & Restart replaced, so the replay finds its own.
+    master_proof_owner: str = ""
+    # Set when Save & Restart queued this run: it continues only its own master
+    # proofs, never another stopped check's.
+    replayed: bool = False
 
 
 def _resume_progress_fields(resume_progress: Optional[dict], run_mode: str) -> dict:
@@ -363,6 +369,11 @@ class ProofRunManager:
                 restart_request=restart_request,
                 source_session_id=str(source_session_id or "").strip(),
                 round_memory=_resume_round_memory(resume_progress, run_mode),
+                master_proof_owner=(
+                    str((resume_progress or {}).get("master_proof_owner") or "").strip()
+                    or proof_run_id
+                ),
+                replayed=isinstance(resume_progress, dict),
             )
             async with self._lock:
                 self._runs[proof_run_id] = control
@@ -1079,9 +1090,22 @@ class ProofRunManager:
                     "last_completed_round": snapshot.last_completed_round,
                     "consecutive_no_discovery_rounds": snapshot.consecutive_no_discovery_rounds,
                     "round_memory": list(control.round_memory),
+                    "master_proof_owner": control.master_proof_owner or snapshot.proof_run_id,
                 },
             })
         return entries
+
+    async def active_master_proof_owners(self, *, exclude_run_id: str = "") -> set[str]:
+        """Master proof owners of the runs still going, other than ``exclude_run_id``."""
+        async with self._lock:
+            controls = list(self._runs.values())
+        return {
+            control.master_proof_owner or control.snapshot.proof_run_id
+            for control in controls
+            if control.snapshot.proof_run_id != exclude_run_id
+            and control.snapshot.status not in TERMINAL_STATUSES
+            and not control.stop_event.is_set()
+        }
 
     async def shutdown_all(self) -> None:
         """Stop and fully drain every current-process manual proof run."""

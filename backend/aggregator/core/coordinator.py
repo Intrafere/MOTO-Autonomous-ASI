@@ -34,7 +34,12 @@ from backend.shared.lean4_client import (
     LeanWorkspaceRepairRequiredError,
 )
 from backend.shared.provider_errors import ProviderRepairRequiredError
-from backend.shared.provider_route_identity import merge_route_identity, with_route_identity
+from backend.shared.openrouter_client import sanitize_provider_error_text
+from backend.shared.provider_route_identity import (
+    merge_route_identity,
+    role_label as provider_role_label,
+    with_route_identity,
+)
 from backend.shared.context_overflow import (
     CONTEXT_OVERFLOW_RESOLUTION,
     CONTEXT_OVERFLOW_STOP_MESSAGE,
@@ -1854,7 +1859,15 @@ class Coordinator:
         submitter: SubmitterAgent,
         error: ProviderRepairRequiredError,
     ) -> None:
-        """Disable one redundant generation lane, or stop if none would remain."""
+        """Disable one redundant generation lane, or stop if none would remain.
+
+        Main Submitter 1 is never a redundant lane: its model also serves the
+        parent's own steps (topic, completion and title decisions, the solution
+        path review), so its definitive failure stops the run for repair."""
+        role_id = f"aggregator_submitter_{submitter.submitter_id}"
+        if submitter.submitter_id == 1:
+            await self._handle_provider_repair_required(error, role_id=role_id)
+            return
         self.disabled_submitter_ids.add(submitter.submitter_id)
         submitter.is_running = False
         submitter.state.is_active = False
@@ -1862,7 +1875,6 @@ class Coordinator:
             item for item in self.submitters
             if item.submitter_id not in self.disabled_submitter_ids
         ]
-        role_id = f"aggregator_submitter_{submitter.submitter_id}"
         if not remaining:
             await self._handle_provider_repair_required(error, role_id=role_id)
             return
@@ -1942,8 +1954,15 @@ class Coordinator:
             await submitter.stop()
         await self._cancel_validator_after_fatal_stop()
         await queue_manager.clear()
+        label = provider_role_label(role_id) or role_id
+        model_text = f" model '{error.model}' for" if error.model else ""
+        reported = sanitize_provider_error_text(error.error_detail, max_chars=400)
         payload = {
             "workflow_mode": self._activity_workflow_mode(),
+            # A parent workflow turns this payload into its stop event; the tag makes
+            # that event raise the model-error popup and tells the 24/7 Director
+            # the run needs the user's repair.
+            "notification_kind": "model_error",
             "role_id": role_id,
             "provider": error.provider,
             "provider_label": error.provider_label,
@@ -1951,9 +1970,12 @@ class Coordinator:
             "reason": error.reason,
             "recoverable": True,
             "workflow_continues": False,
+            "fatal": True,
+            "title": f"{label} model failed: repair required",
             "message": (
-                f"Research stopped because {error.provider_label} cannot serve the "
-                f"progression-critical role {role_id}."
+                f"Research stopped because {error.provider_label} cannot serve{model_text} "
+                f"the {label} ({role_id}), a role the research cannot continue without."
+                + (f" Provider reported: {reported}" if reported else "")
             ),
             "error_detail": str(error),
             "terminal_guidance": error.terminal_guidance,

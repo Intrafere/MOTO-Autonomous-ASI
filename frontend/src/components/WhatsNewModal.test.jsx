@@ -39,6 +39,8 @@ describe('release highlights', () => {
       'Save & Restart',
       'Conditional theorems are checked',
       'Send older research back to Lean 4',
+      'Proof checks pick up where they left off',
+      'Choose which model selects proofs',
       'Changes',
       'Fixes',
     ]);

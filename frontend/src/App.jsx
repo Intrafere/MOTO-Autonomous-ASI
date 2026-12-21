@@ -108,6 +108,7 @@ import {
   getStoredLeanOJSettings,
   persistLeanOJSettings,
 } from './utils/leanojProfiles';
+import { normalizeProofSelection, proofSelectionStartRole } from './utils/proofRunOverrides';
 import { normalizeFeaturesPayload } from './utils/featureCapabilities';
 import {
   DEFAULT_CONTEXT_WINDOW,
@@ -148,6 +149,7 @@ import {
   formatHungConnectionMessage,
   withRouteIdentity,
   masterProofCountNote,
+  proofCandidatesFoundText,
   MASTER_PROOF_EXPANSION_EVENT,
   formatMasterProofExpansionMessage,
   MODEL_OUTPUT_NORMALIZED_EVENT,
@@ -443,17 +445,27 @@ export function buildTerminalModelErrorNotification(data = {}) {
   if (data.reason === LEAN_WORKSPACE_REPAIR_REASON) {
     return buildLeanWorkspaceRepairNotification(data);
   }
+  const provider = data.effective_provider || data.configured_provider || 'model_provider';
+  const model = data.effective_model || data.configured_model || '';
+  const isProviderRepair = data.notification_kind === 'model_error'
+    && !['proof_output_truncation_recovery_exhausted', 'context_overflow'].includes(data.reason);
   return {
     ...data,
+    // The backend stores a provider-repair stop under this exact key (raw model ID,
+    // colons kept), so a stop recovered from status matches the stored popup and
+    // its dismissal instead of showing twice.
+    ...(isProviderRepair && !data.notification_key ? {
+      notification_key: `${provider}:${data.role_id || 'autonomous'}:${data.reason}:${model || '*'}`,
+    } : {}),
     notification_kind: 'model_error',
-    provider: data.effective_provider || data.configured_provider || 'model_provider',
-    model: data.effective_model || data.configured_model || '',
+    provider,
+    model,
     title: data.reason === 'proof_output_truncation_recovery_exhausted'
       ? 'Proof model output repeatedly truncated'
       : (
         data.reason === 'context_overflow'
           ? 'Proof context limit reached'
-          : 'Model configuration requires repair'
+          : (data.title || 'Model configuration requires repair')
       ),
   };
 }
@@ -1304,6 +1316,7 @@ function App() {
         high_param_temperature: autonomousConfig.high_param_temperature ?? null,
         high_param_max_call_seconds: autonomousConfig.high_param_max_call_seconds ?? null,
         proof_competition: autonomousConfig.proof_competition || { enabled: false, secondaries: [] },
+        proof_selection: normalizeProofSelection(autonomousConfig.proof_selection),
         critique_submitter_provider: autonomousConfig.high_param_provider,
         critique_submitter_model: autonomousConfig.high_param_model,
         critique_submitter_openrouter_provider: autonomousConfig.high_param_openrouter_provider,
@@ -1969,11 +1982,9 @@ function App() {
       return `Proof round ${round}/${maxRounds}`;
     };
     const formatProofCandidatesFoundMessage = (data = {}) => {
-      const count = Number(data.count || 0);
       const roundLabel = proofRoundLabel(data);
-      const subject = count === 1 ? 'proof candidate' : 'proof candidates';
       const prefix = roundLabel ? `${roundLabel} discovery` : 'Proof discovery';
-      return `${prefix} found ${count} ${subject}; ${count} will be attempted${masterProofCountNote(data)}`;
+      return proofCandidatesFoundText(data, prefix);
     };
     const proofLeanResponse = (data = {}) => formatProofLeanResponse(data, {
       formatError: (text) => formatReason(text, 960),
@@ -2806,10 +2817,13 @@ function App() {
             notification => notification.notification_key !== data.notification_key
           ));
         }
-        void addModelErrorNotification(setModelErrorNotifications, data);
+        void addModelErrorNotification(
+          setModelErrorNotifications,
+          buildTerminalModelErrorNotification(data) || data,
+        );
       }
     }));
-    
+
     // Tier 3 events
     unsubscribers.push(websocket.on('tier3_started', (data) => {
       autonomousTierRef.current = 'tier3_final_answer';
@@ -3904,6 +3918,7 @@ function App() {
             max_call_seconds: normalizeRoleMaxCallSeconds(route.max_call_seconds),
           })),
         },
+        proof_selection: proofSelectionStartRole(autonomousConfig.proof_selection, { lmStudioEnabled }),
         // Deprecated critique fields mirror Rigor & Proofs for compatibility.
         critique_submitter_provider: normalizeRuntimeProvider(
           autonomousConfig.high_param_provider,

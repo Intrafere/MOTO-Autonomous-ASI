@@ -512,11 +512,6 @@ class SaveAndRestart:
 
             if not autonomous_director.owns_run:
                 self._add_item("workflow", label, "failed", "The 24/7 Director is no longer directing this run.")
-            elif autonomous_director.save_restart_holds_for_repair():
-                self._add_item(
-                    "workflow", label, "held",
-                    "The 24/7 Director still waits for you to fix its settings and press Start.",
-                )
             else:
                 self._add_item("workflow", label, "resumed", "The 24/7 Director continues its run.")
             return
