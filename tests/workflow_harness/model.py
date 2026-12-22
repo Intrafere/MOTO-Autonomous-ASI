@@ -355,6 +355,7 @@ class WorkflowModel:
                 "leanoj.parent_control_generation_fences_children",
                 "model_output.contract_failure_not_semantic",
                 "model_output.normalizations_visible_and_guarded",
+                "proof_novelty.collapsed_hypotheses_stored_not_novel",
             }
         )
 

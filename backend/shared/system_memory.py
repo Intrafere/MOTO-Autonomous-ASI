@@ -22,6 +22,8 @@ class MemorySnapshot:
     available_bytes: int
     limit_bytes: int
     kind: Literal["commit", "physical"]
+    # Free physical RAM, when the platform reports it separately.
+    physical_available_bytes: Optional[int] = None
 
 
 class _MemoryStatusEx(ctypes.Structure):
@@ -48,6 +50,7 @@ def _windows_commit_snapshot() -> Optional[MemorySnapshot]:
         available_bytes=int(status.ullAvailPageFile),
         limit_bytes=int(status.ullTotalPageFile),
         kind="commit",
+        physical_available_bytes=int(status.ullAvailPhys),
     )
 
 
@@ -64,6 +67,7 @@ def _proc_meminfo_snapshot(meminfo_path: Path) -> Optional[MemorySnapshot]:
         available_bytes=values["MemAvailable"],
         limit_bytes=values["MemTotal"],
         kind="physical",
+        physical_available_bytes=values["MemAvailable"],
     )
 
 

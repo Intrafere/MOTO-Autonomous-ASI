@@ -118,6 +118,7 @@ class ProofCandidateListStageTests(unittest.IsolatedAsyncioTestCase):
         proof_run_context=None,
         canonical_user_prompt="",
         checkpoint_processed_candidate_ids=None,
+        resumed_master_candidates=None,
     ):
         stage = ProofVerificationStage()
         with patch.object(system_config, "lean4_enabled", True):
@@ -148,7 +149,80 @@ class ProofCandidateListStageTests(unittest.IsolatedAsyncioTestCase):
                 trigger=trigger,
                 run_id=run_id,
                 proof_run_context=proof_run_context,
+                resumed_master_candidates=resumed_master_candidates,
             )
+
+    async def test_resumed_master_proofs_are_the_whole_round(self):
+        resumed = ProofCandidate(
+            theorem_id="resumed_master_abc",
+            statement="Saved master statement.",
+            proposal_kind="master_proof",
+        )
+        events = []
+        stopped = False
+
+        async def broadcast(event, payload):
+            nonlocal stopped
+            events.append((event, payload))
+            if event == "proof_check_candidates_found":
+                stopped = True
+
+        validate = AsyncMock(side_effect=AssertionError("nothing new is proposed"))
+        with patch(
+            "backend.autonomous.core.proof_verification_stage."
+            "ProofCandidateListValidator.validate",
+            new=validate,
+        ):
+            await self._run_stage(
+                candidates=[_candidate("thm-0"), _candidate("thm-1")],
+                should_stop=lambda: stopped,
+                broadcast_fn=broadcast,
+                resumed_master_candidates=[resumed],
+            )
+
+        validate.assert_not_awaited()
+        found = next(payload for event, payload in events if event == "proof_check_candidates_found")
+        self.assertEqual(found["count"], 1)
+        self.assertEqual(found["approved_count"], 0)
+        self.assertEqual(found["resumed_master_count"], 1)
+        self.assertEqual(found["master_proof_count"], 1)
+        self.assertTrue(found["theorems_preview"][0].endswith("Saved master statement."))
+        self.assertIn("this round proposes no new proofs", found["message"])
+
+    async def test_resumed_master_proofs_run_without_discovery(self):
+        resumed = ProofCandidate(
+            theorem_id="resumed_master_abc",
+            statement="Saved master statement.",
+            proposal_kind="master_proof",
+        )
+        events = []
+        stopped = False
+
+        async def broadcast(event, payload):
+            nonlocal stopped
+            events.append((event, payload))
+            if event == "proof_check_candidates_found":
+                stopped = True
+
+        validate = AsyncMock(side_effect=AssertionError("nothing new to review"))
+        with patch(
+            "backend.autonomous.core.proof_verification_stage."
+            "ProofCandidateListValidator.validate",
+            new=validate,
+        ):
+            await self._run_stage(
+                candidates=[],
+                should_stop=lambda: stopped,
+                broadcast_fn=broadcast,
+                resumed_master_candidates=[resumed],
+            )
+
+        names = [event for event, _payload in events]
+        self.assertNotIn("proof_check_no_candidates", names)
+        found = next(payload for event, payload in events if event == "proof_check_candidates_found")
+        self.assertEqual(found["count"], 1)
+        self.assertEqual(found["resumed_master_count"], 1)
+        validate.assert_not_awaited()
 
     async def test_any_approved_forwards_only_approved_subset_before_phase_a(self):
         candidates = [_candidate(f"thm-{index}") for index in range(4)]

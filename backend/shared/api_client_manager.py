@@ -614,6 +614,16 @@ class APIClientManager:
     """
     CALL_METADATA_KEY = "_moto_call_metadata"
     AUTO_EFFORT_CEILING_LIMIT = 512
+    # Resends with the answer-sooner note once a cut-off reply's effort cannot be
+    # lowered: None means no limit (each resend is a full model call; Stop ends it).
+    OUTPUT_CUT_OFF_NOTE_RETRIES: Optional[int] = None
+    # Added to every resend of a request whose reply ran out of output before any answer.
+    OUTPUT_CUT_OFF_RETRY_NOTE = (
+        "NOTE FROM MOTO: Your previous reply to this exact request used up its whole output "
+        "length limit before writing any answer, so it was lost. Spend less of your output on "
+        "reasoning this time and reach your final answer sooner, leaving enough room to write "
+        "the complete answer in the required format."
+    )
     # A Supercharge Validator prompt never shows less of the role's task than this.
     SUPERCHARGE_MIN_TASK_CHARS = 2000
     # Below this many tokens of room, moving Assistant memory to retrieval is not tried.
@@ -715,13 +725,15 @@ class APIClientManager:
         self._fallback_failed_notified: set = set()
 
         # Track provider-wide usage-limit cooldowns reported by subscription providers.
-        self._oauth_provider_cooldowns: Dict[str, Dict[str, Any]] = {}
+        self._provider_cooldowns: Dict[str, Dict[str, Any]] = {}
         self._provider_recent_expired_cooldowns: Dict[str, Dict[str, Any]] = {}
         self._provider_resume_pending: Dict[tuple[str, str, str], Dict[str, Any]] = {}
         self._oauth_cooldown_notified: set[str] = set()
         self._oauth_cooldown_fallback_roles: set[str] = set()
         self._oauth_error_notified: set[str] = set()
         self._retryable_provider_backoff_state: Dict[str, int] = {}
+        # Bumped when a user's Start/Stop/Clear forgets every provider failure.
+        self._provider_failure_reset_generation = 0
 
         # Top-level workflow owners may suppress proof-only Assistant memory for
         # a run without changing the user's persisted Session History setting.
@@ -734,6 +746,9 @@ class APIClientManager:
         # User-visible source of calls made by run-scoped roles (manual proof
         # checks), so their provider activity can be routed to the owning feed.
         self._role_activity_sources: Dict[str, Dict[str, str]] = {}
+        # Run-scoped roles whose calls must see only their own source context
+        # (a proof check over one session's proofs), so no Assistant memory.
+        self._assistant_memory_excluded_roles: set[str] = set()
 
         # Lower effort an Auto role keeps after a reply ran out of output while
         # thinking, by (role, "role" | "boost"); each entry names its route.
@@ -1319,12 +1334,12 @@ class APIClientManager:
         provider_key = str(provider or "").strip()
         if not provider_key:
             return None
-        cooldown = self._oauth_provider_cooldowns.get(provider_key)
+        cooldown = self._provider_cooldowns.get(provider_key)
         if not cooldown:
             return None
         cooldown_until = int(cooldown.get("cooldown_until") or cooldown.get("resets_at") or 0)
         if cooldown_until and cooldown_until <= int(time.time()):
-            self._oauth_provider_cooldowns.pop(provider_key, None)
+            self._provider_cooldowns.pop(provider_key, None)
             self._provider_recent_expired_cooldowns[provider_key] = dict(cooldown)
             self._oauth_cooldown_notified = {
                 key for key in self._oauth_cooldown_notified if not key.startswith(f"{provider_key}:")
@@ -1424,6 +1439,9 @@ class APIClientManager:
             return error
         route = getattr(error, "route", None)
         error_detail = getattr(error, "safe_message", "") or str(error)
+        # The provider's own reason (billing, revoked key, model access) is what
+        # the operator must repair, so it travels in the message every log shows.
+        reason_text = sanitize_provider_error_text(error_detail, max_chars=600)
         return ProviderRepairRequiredError(
             provider=provider,
             provider_label=provider_label,
@@ -1433,6 +1451,7 @@ class APIClientManager:
             message=(
                 f"{provider_label} could not serve role '{role_id}'. "
                 "The configured provider route requires operator repair."
+                + (f" Provider reported: {reason_text}" if reason_text else "")
             ),
             terminal_guidance=terminal_guidance or (
                 f"Repair the {provider_label} credential, entitlement, model selection, "
@@ -1590,6 +1609,7 @@ class APIClientManager:
         )
         waited_for_cooldown = False
         cooldown_chunk_attempt = 0
+        reset_generation = self._provider_failure_reset_generation
         while self.is_provider_cooling_down(provider):
             if should_stop is not None and should_stop():
                 return
@@ -1627,11 +1647,20 @@ class APIClientManager:
                     ),
                 }, fields),
                 role_id=active_role,
-                should_stop=should_stop,
+                # A cleared cooldown (a user's Start/Stop/Clear) ends the wait at once.
+                should_stop=lambda: bool(
+                    (should_stop is not None and should_stop())
+                    or provider not in self._provider_cooldowns
+                ),
             )
             if should_stop is not None and should_stop():
                 return
-        if waited_for_cooldown and not (should_stop is not None and should_stop()):
+        if (
+            waited_for_cooldown
+            and not (should_stop is not None and should_stop())
+            # A user's reset ended the wait: the limit never expired, so no "resumed" event.
+            and reset_generation == self._provider_failure_reset_generation
+        ):
             expired = self._provider_recent_expired_cooldowns.get(provider, {})
             self._provider_resume_pending[(provider, active_role, str(error.model or ""))] = {
                 **expired,
@@ -1751,7 +1780,7 @@ class APIClientManager:
             route_kind="primary",
             task_id=task_id,
         ))
-        self._oauth_provider_cooldowns[provider] = payload
+        self._provider_cooldowns[provider] = payload
         return payload
 
     def _mark_oauth_provider_cooldown(
@@ -2280,18 +2309,42 @@ class APIClientManager:
         for role_id in role_ids:
             self._role_activity_sources.pop(role_id, None)
 
+    @staticmethod
+    def _registered_role_key(role_id: str, registered_roles) -> Optional[str]:
+        """Return the registered role matching a role ID or one of its run-suffixed variants."""
+        if not role_id:
+            return None
+        if role_id in registered_roles:
+            return role_id
+        for registered_role in registered_roles:
+            if role_id.startswith(f"{registered_role}_"):
+                return registered_role
+        return None
+
     def _role_activity_source_fields(self, *role_ids: str) -> Dict[str, str]:
         """Return the registered source for a role, including run-suffixed variants."""
         for role_id in role_ids:
+            registered_role = self._registered_role_key(role_id, self._role_activity_sources)
+            if registered_role is not None:
+                return dict(self._role_activity_sources[registered_role])
+        return {}
+
+    def set_assistant_memory_excluded_roles(self, role_ids: List[str], excluded: bool) -> None:
+        """Keep Assistant memory out of (or let it back into) run-scoped roles' calls."""
+        for role_id in role_ids:
             if not role_id:
                 continue
-            source = self._role_activity_sources.get(role_id)
-            if source is not None:
-                return dict(source)
-            for registered_role, registered_source in self._role_activity_sources.items():
-                if role_id.startswith(f"{registered_role}_"):
-                    return dict(registered_source)
-        return {}
+            if excluded:
+                self._assistant_memory_excluded_roles.add(role_id)
+            else:
+                self._assistant_memory_excluded_roles.discard(role_id)
+
+    def _assistant_memory_blocked_for_role(self, role_id: str, task_id: str, prompt: str) -> bool:
+        """Return True when a call must not receive Assistant memory context."""
+        return (
+            self._assistant_memory_role_is_excluded(role_id, task_id, prompt)
+            or self._registered_role_key(role_id, self._assistant_memory_excluded_roles) is not None
+        )
 
     def configure_role(self, role_id: str, config: ModelConfig) -> None:
         """
@@ -2769,7 +2822,7 @@ class APIClientManager:
         prompt = str(messages[0].get("content") or "")
         if not prompt or "ASSISTANT RETRIEVED " in prompt:
             return messages, ""
-        if self._assistant_memory_role_is_excluded(role_id, task_id, prompt):
+        if self._assistant_memory_blocked_for_role(role_id, task_id, prompt):
             return messages, ""
 
         snapshot = self._build_assistant_target_snapshot_with_overrides(
@@ -2869,7 +2922,7 @@ class APIClientManager:
         prompt = str(prompt or "")
         if not prompt or "ASSISTANT RETRIEVED " in prompt:
             return ""
-        if self._assistant_memory_role_is_excluded(role_id, task_id, prompt):
+        if self._assistant_memory_blocked_for_role(role_id, task_id, prompt):
             return ""
         snapshot = self._build_assistant_target_snapshot_with_overrides(
             role_id,
@@ -3712,10 +3765,13 @@ class APIClientManager:
         Returns:
             API response dict
         """
+        # Filled by the call: the messages it last sent and any reply it may hand back.
+        progress: Dict[str, Any] = {}
         try:
             call = self._complete_with_auto_effort_step_down(
                 task_id=task_id,
                 role_id=role_id,
+                progress=progress,
                 call_kwargs={
                     "model": model,
                     "messages": messages,
@@ -3727,15 +3783,31 @@ class APIClientManager:
                     **kwargs,
                 },
             )
-            response = await self._with_role_max_call_time(
-                call,
-                task_id=task_id,
-                role_id=role_id,
-                model=model,
+            try:
+                response = await self._with_role_max_call_time(
+                    call,
+                    task_id=task_id,
+                    role_id=role_id,
+                    model=model,
+                )
+            except RetryableProviderError as error:
+                last = progress.get("last_cut_off")
+                if error.reason != "max_call_time_exceeded" or last is None:
+                    raise
+                # Max call time stopped a resend: the earlier cut-off reply goes back
+                # so the caller's own handling runs instead of a repeated timeout.
+                response = await self._hand_back_output_cut_off(
+                    last, role_id=role_id, task_id=task_id, stopped_by="max_call_time"
+                )
+            last = progress.get("last_cut_off")
+            # Measure against the messages that produced the reply going back.
+            sent_messages = (
+                last["sent_messages"] if last is not None and response is last["response"]
+                else progress.get("sent_messages", messages)
             )
             self._schedule_token_measurement(
                 response,
-                messages,
+                sent_messages,
                 role_id=role_id,
                 uses_tools=bool(tools) or tool_choice is not None,
             )
@@ -3860,16 +3932,26 @@ class APIClientManager:
         task_id: str,
         role_id: str,
         call_kwargs: Dict[str, Any],
+        progress: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Run one routed call; resend at lower effort while an Auto reply has no answer.
+        """Run one routed call; resend it while a reply runs out of output before any answer.
 
         A reply that reaches its output limit before writing any answer spent the
-        whole allowance thinking. Under ``auto`` the same request is sent again at
-        the next lower effort the route offers, and the role keeps that level
-        until its settings change. An effort the user chose is never lowered: the
-        reply is returned as it is, with one Live Activity line saying what
+        whole allowance thinking. Every resend carries a note asking the model to
+        reach its answer sooner. Under ``auto`` the request is sent again at the
+        next lower effort the route offers, and the role keeps that level until
+        its settings change. An effort the user chose, a caller's override, and
+        routes with no effort setting are never lowered: those (and Auto once no
+        lower level is left) keep being resent with the note only, without a
+        limit, until an answer arrives or the call is stopped. A resend that
+        fails, no longer fits the context, or is stopped by Max call time hands
+        back the earlier cut-off reply, with one Live Activity line saying what
         happened.
+
+        ``progress`` receives the messages last sent and the cut-off reply that
+        would go back, so a Max call time stop can still hand that reply back.
         """
+        progress = progress if progress is not None else {}
         override = call_kwargs.get("_moto_reasoning_effort_override")
         # Every resend keeps the Boost decision of the first send, and a Boost
         # Next count is used once for the reply that goes back, never for a
@@ -3877,18 +3959,30 @@ class APIClientManager:
         # translation) or consumes the count itself keeps that ownership.
         call_kwargs = dict(call_kwargs)
         consume_boost_count = call_kwargs.pop("_moto_consume_boost_count", True)
+        # A caller held to one model call (Assistant selection) sets this to 0.
+        note_retry_limit = call_kwargs.pop(
+            "_moto_output_cut_off_note_retries", self.OUTPUT_CUT_OFF_NOTE_RETRIES
+        )
         boost_mode = call_kwargs.get("_moto_force_boost_mode")
         if boost_mode is None:
             boost_mode = self._determine_boost_mode(task_id) or "__none__"
             call_kwargs["_moto_force_boost_mode"] = boost_mode
         steps = {} if override is not None else self._remembered_auto_effort_steps(role_id)
         step_number = 0
-        # One correlation for this call's step-downs; each step is its own attempt.
+        note_retries = 0
+        # Noted resends the model actually answered (still with no answer).
+        note_asks = 0
+        # The latest cut-off, handed back if a resend fails or no longer fits.
+        last_cut_off: Optional[Dict[str, Any]] = None
+        # One correlation for this call's resends; each resend is its own attempt.
         correlation_id = f"auto-effort-step-down:{uuid.uuid4().hex}"
         while True:
             routed_kwargs = dict(call_kwargs)
             if steps:
                 routed_kwargs["_moto_auto_effort_steps"] = dict(steps)
+            if step_number:
+                routed_kwargs["messages"] = self._with_output_cut_off_note(call_kwargs.get("messages"))
+            progress["sent_messages"] = routed_kwargs.get("messages")
             response: Optional[Dict[str, Any]] = None
             truncation: Optional[BaseException] = None
             log_scope = await self._chat_log_scope(role_id)
@@ -3913,7 +4007,20 @@ class APIClientManager:
                     )
                 # Codex reports a reply stopped at its output limit as an error.
                 if not isinstance(error, OpenAICodexError) or not is_retryable_model_output_error(error):
-                    raise
+                    if last_cut_off is None or not isinstance(error, Exception):
+                        raise
+                    # A resend failed (or the note made it too large for the context):
+                    # hand back the earlier cut-off, never an error the first send did
+                    # not have. Cancellation still propagates.
+                    return await self._hand_back_output_cut_off(
+                        last_cut_off,
+                        role_id=role_id,
+                        task_id=task_id,
+                        stopped_by=(
+                            "context" if isinstance(error, ProviderContextLengthError)
+                            else type(error).__name__
+                        ),
+                    )
                 truncation = error
             if log_scope is not None and response is not None:
                 # Saved before unfinished thinking is dropped: the record keeps it.
@@ -3935,6 +4042,8 @@ class APIClientManager:
                     await self._consume_boost_next_for_reply(response, boost_mode, consume_boost_count)
                     return response
 
+            if step_number:
+                note_asks += 1
             cut_off = self._output_cut_off_route(role_id, response, steps)
             lower = None
             if override is None and cut_off["auto"]:
@@ -3945,21 +4054,41 @@ class APIClientManager:
                 sent = await sent_reasoning_effort(
                     cut_off["provider"], cut_off["model"], cut_off["requested"]
                 )
-                await self._report_output_cut_off(
-                    role_id=role_id,
-                    task_id=task_id,
-                    cut_off=cut_off,
-                    sent_effort=sent,
-                    caller_override=override is not None,
-                    stepped_down=step_number > 0,
+                last_cut_off = progress["last_cut_off"] = {
+                    "cut_off": cut_off, "sent": sent, "response": response, "truncation": truncation,
+                    "override": override is not None, "note_asks": note_asks,
+                    "boost_mode": boost_mode, "consume_boost_count": consume_boost_count,
+                    "sent_messages": routed_kwargs.get("messages"),
+                }
+                if note_retry_limit is None or note_retries < note_retry_limit:
+                    # Nothing to lower: resend the same request with the note only.
+                    note_retries += 1
+                    step_number += 1
+                    await self._announce_output_cut_off_retry(
+                        role_id=role_id,
+                        task_id=task_id,
+                        cut_off=cut_off,
+                        from_effort=sent,
+                        to_effort=None,
+                        note_retry=note_retries,
+                        note_retry_limit=note_retry_limit,
+                        caller_override=override is not None,
+                        step_number=step_number,
+                        correlation_id=correlation_id,
+                    )
+                    continue
+                # The cut-off reply (or Codex error) still goes back as this call's answer.
+                return await self._hand_back_output_cut_off(
+                    last_cut_off, role_id=role_id, task_id=task_id
                 )
-                if truncation is not None:
-                    raise truncation
-                # The cut-off reply still goes back as this call's answer.
-                await self._consume_boost_next_for_reply(response, boost_mode, consume_boost_count)
-                return response
 
             from_effort, lower_request, lower_sent = lower
+            last_cut_off = progress["last_cut_off"] = {
+                "cut_off": cut_off, "sent": from_effort, "response": response, "truncation": truncation,
+                "override": False, "note_asks": note_asks,
+                "boost_mode": boost_mode, "consume_boost_count": consume_boost_count,
+                "sent_messages": routed_kwargs.get("messages"),
+            }
             # A parallel call of this role may already have stepped lower; never go back up.
             remembered = self._remembered_auto_effort_steps(role_id).get(cut_off["scope"])
             if remembered:
@@ -3973,15 +4102,48 @@ class APIClientManager:
                 role_id, cut_off["scope"], model=cut_off["model"], effort=lower_request
             )
             step_number += 1
-            await self._announce_auto_effort_step_down(
+            await self._announce_output_cut_off_retry(
                 role_id=role_id,
                 task_id=task_id,
                 cut_off=cut_off,
                 from_effort=from_effort,
                 to_effort=lower_sent,
+                note_retry=0,
+                note_retry_limit=note_retry_limit,
+                caller_override=False,
                 step_number=step_number,
                 correlation_id=correlation_id,
             )
+
+    async def _hand_back_output_cut_off(
+        self,
+        last: Dict[str, Any],
+        *,
+        role_id: str,
+        task_id: str,
+        stopped_by: str = "",
+    ) -> Dict[str, Any]:
+        """Report a cut-off reply that is not resent again, then return it (or raise Codex's error).
+
+        ``stopped_by`` names what ended the resends early: ``context`` (the noted
+        request no longer fit), ``max_call_time``, or a failed resend's error type.
+        """
+        await self._report_output_cut_off(
+            role_id=role_id,
+            task_id=task_id,
+            cut_off=last["cut_off"],
+            sent_effort=last["sent"],
+            caller_override=last["override"],
+            stepped_down=bool(last["note_asks"]) or bool(stopped_by),
+            note_retries=last["note_asks"],
+            stopped_by=stopped_by,
+        )
+        if last["truncation"] is not None:
+            raise last["truncation"]
+        await self._consume_boost_next_for_reply(
+            last["response"], last["boost_mode"], last["consume_boost_count"]
+        )
+        return last["response"]
 
     async def _consume_boost_next_for_reply(
         self,
@@ -4060,27 +4222,70 @@ class APIClientManager:
             return f"{model} reached {limit} before writing any answer."
         return f"{model} reached {limit}{at_effort} before it finished its reply."
 
-    async def _announce_auto_effort_step_down(
+    @classmethod
+    def _with_output_cut_off_note(cls, messages: Any) -> List[Dict[str, Any]]:
+        """The request's messages with the answer-sooner note after its last turn.
+
+        A last user turn with text content gets the note appended; anything else
+        (a tool result, structured content) is followed by a new user turn. The
+        caller's messages are never changed, and the note is never stacked.
+        """
+        noted = list(messages or [])
+        last = noted[-1] if noted else None
+        if isinstance(last, dict) and last.get("role") == "user" and isinstance(last.get("content"), str):
+            noted[-1] = {**last, "content": f"{last['content']}\n\n{cls.OUTPUT_CUT_OFF_RETRY_NOTE}"}
+        else:
+            noted.append({"role": "user", "content": cls.OUTPUT_CUT_OFF_RETRY_NOTE})
+        return noted
+
+    async def _announce_output_cut_off_retry(
         self,
         *,
         role_id: str,
         task_id: str,
         cut_off: Dict[str, Any],
-        from_effort: str,
-        to_effort: str,
+        from_effort: Optional[str],
+        to_effort: Optional[str],
+        note_retry: int,
+        note_retry_limit: Optional[int],
+        caller_override: bool,
         step_number: int,
         correlation_id: str,
     ) -> None:
-        """Publish the error and the step-down as one retry item, then resend at once."""
+        """Publish the error and the resend as one retry item, then resend at once.
+
+        ``to_effort`` names an Auto step-down; without one the same effort is resent
+        with only the answer-sooner note (``note_retry`` of the allowed resends).
+        """
         summary = self._output_cut_off_summary(cut_off, from_effort)
         logger.warning(
             "Reply for role '%s' task '%s' ran out of output at reasoning effort %s; "
-            "Auto steps down to %s.",
+            "resending %s with the answer-sooner note.",
             redact_log_text(role_id, 160),
             redact_log_text(task_id, 120),
-            from_effort,
-            to_effort,
+            from_effort or "none",
+            f"at {to_effort}" if to_effort else f"unchanged (note retry {note_retry})",
         )
+        if to_effort:
+            message = (
+                f"{summary} Auto reasoning effort is stepping down from {from_effort} to "
+                f"{to_effort} and sending the request again, asking the model to reach its "
+                f"answer sooner. This role stays at {to_effort} until its settings change or "
+                "MOTO restarts."
+            )
+        else:
+            if caller_override or not from_effort:
+                why = ""
+            elif cut_off["auto"]:
+                why = "Auto reasoning effort has no lower level left. "
+            else:
+                setting = "Boost's" if cut_off["scope"] == "boost" else "This role's"
+                why = f"{setting} reasoning effort is set to a fixed level, so MOTO did not lower it. "
+            of_limit = f" of {note_retry_limit}" if note_retry_limit is not None else ""
+            message = (
+                f"{summary} {why}MOTO is sending the request again, asking the model to reach "
+                f"its answer sooner (extra try {note_retry}{of_limit})."
+            )
         await self.emit_and_wait_for_retry(
             {
                 "provider": cut_off["provider"],
@@ -4095,11 +4300,7 @@ class APIClientManager:
                 "retry_layer": "router",
                 "reason": "reasoning_output_exhausted",
                 "error_summary": summary,
-                "message": (
-                    f"{summary} Auto reasoning effort is stepping down from {from_effort} to "
-                    f"{to_effort} and sending the request again. This role stays at {to_effort} "
-                    "until its settings change or MOTO restarts."
-                ),
+                "message": message,
             },
             role_id=role_id,
         )
@@ -4113,14 +4314,32 @@ class APIClientManager:
         sent_effort: Optional[str],
         caller_override: bool,
         stepped_down: bool,
+        note_retries: int = 0,
+        stopped_by: str = "",
     ) -> None:
-        """Publish one operational item for a cut-off reply that is not resent here.
+        """Publish one operational item for a cut-off reply that is not resent again.
 
         The reply (or Codex error) still goes back to the caller unchanged, so each
         workflow keeps its own handling. Publication failure never fails the call.
         """
         summary = self._output_cut_off_summary(cut_off, sent_effort)
-        if caller_override or not sent_effort:
+        if note_retries:
+            times = "once" if note_retries == 1 else f"{note_retries} times"
+            summary = (
+                f"{summary} MOTO asked it {times} to reach its answer sooner, and the "
+                "reply goes back to the workflow."
+            )
+        if stopped_by:
+            if stopped_by == "context":
+                why = "Sending it again with a note to answer sooner no longer fit the context window."
+            elif stopped_by == "max_call_time":
+                why = "This role's Max call time stopped the request MOTO sent again."
+            else:
+                why = f"The request MOTO sent again failed ({stopped_by})."
+            advice = (
+                f"{why} Raise this role's Max Output Tokens, or use a model that needs less thinking."
+            )
+        elif caller_override or not sent_effort:
             advice = "Raise this role's Max Output Tokens, or use a model that needs less thinking."
         elif cut_off["auto"]:
             advice = (
@@ -6811,7 +7030,7 @@ class APIClientManager:
 
     def _clear_openrouter_free_tier_cooldown(self) -> None:
         """Forget the OpenRouter free-tier cooldown and its per-role notices."""
-        self._oauth_provider_cooldowns.pop("openrouter", None)
+        self._provider_cooldowns.pop("openrouter", None)
         self._provider_recent_expired_cooldowns.pop("openrouter", None)
         self._oauth_cooldown_notified = {
             key for key in self._oauth_cooldown_notified if not key.startswith("openrouter:")
@@ -7235,7 +7454,7 @@ class APIClientManager:
             return {}
         reset_roles: Dict[str, str] = {}
         async with self._state_lock:
-            self._oauth_provider_cooldowns.pop(provider, None)
+            self._provider_cooldowns.pop(provider, None)
             for role_id, config in self._role_model_configs.items():
                 if config.provider != provider:
                     continue
@@ -7261,7 +7480,104 @@ class APIClientManager:
                 },
             )
         return reset_roles
-    
+
+    async def reset_provider_failure_memory(self, *, reason: str = "") -> Dict[str, Any]:
+        """Forget every earlier provider failure so the next call reaches the provider.
+
+        Run on a user's Start, Stop or Clear (never on automatic restarts): usage-limit
+        cooldowns of every provider, growing retry backoff, OpenRouter free-model
+        cooldowns and account exhaustion, and roles moved to their local fallback.
+        A limit that still holds is simply reported again by the provider.
+        """
+        async with self._state_lock:
+            self._provider_failure_reset_generation += 1
+            cleared_providers = sorted(self._provider_cooldowns)
+            self._provider_cooldowns.clear()
+            self._provider_recent_expired_cooldowns.clear()
+            self._provider_resume_pending.clear()
+            self._oauth_cooldown_notified.clear()
+            self._oauth_cooldown_fallback_roles.clear()
+            self._oauth_error_notified.clear()
+            self._retryable_provider_backoff_state.clear()
+            reset_roles: Dict[str, str] = {}
+            for role_id, config in self._role_model_configs.items():
+                configured = str(config.provider or "")
+                state = self._role_fallback_state.get(role_id)
+                if configured and state and state != configured:
+                    self._role_fallback_state[role_id] = configured
+                    reset_roles[role_id] = configured
+            self._fallback_failed_notified.clear()
+        free_model_manager.clear_account_exhaustion()
+        free_model_manager.clear_failed_models()
+        OpenRouterClient.clear_rate_limit_state()
+        from backend.shared.provider_pause import resume_provider_pauses
+        resume_provider_pauses()
+        from backend.shared.provider_notification_store import clear_usage_limit_notifications
+        try:
+            await asyncio.to_thread(clear_usage_limit_notifications)
+        except Exception:
+            # The live state is already clear; the UI is still told below.
+            logger.exception("Could not remove stored usage-limit notifications")
+        if cleared_providers or reset_roles:
+            logger.info(
+                "Provider failure memory cleared (%s): cooldowns=%s, restored roles=%s",
+                reason or "user action",
+                cleared_providers,
+                sorted(reset_roles),
+            )
+        await self._broadcast("provider_cooldowns_cleared", {
+            "reason": reason,
+            "providers": cleared_providers,
+            "reset_roles": sorted(reset_roles),
+            "message": "Earlier provider limits and errors were cleared; the next call tries the provider again.",
+        })
+        return {"providers": cleared_providers, "reset_roles": reset_roles}
+
+    def active_provider_cooldowns(self) -> List[Dict[str, Any]]:
+        """Return the provider usage-limit cooldowns still in force (for Save & Restart)."""
+        active: List[Dict[str, Any]] = []
+        for provider in list(self._provider_cooldowns):
+            cooldown = self.get_provider_cooldown(provider)
+            if not cooldown:
+                continue
+            entry = {key: value for key, value in cooldown.items() if key != "resets_in_seconds"}
+            try:
+                json.dumps(entry)
+            except (TypeError, ValueError):
+                entry = {
+                    key: cooldown.get(key)
+                    for key in ("provider", "provider_label", "role_id", "model", "reason", "cooldown_until", "resets_at")
+                }
+            active.append(entry)
+        return active
+
+    def restore_provider_cooldowns(self, entries: Any) -> List[str]:
+        """Re-apply cooldowns saved by Save & Restart, dropping any already over."""
+        restored: List[str] = []
+        if not isinstance(entries, list):
+            return restored
+        now = int(time.time())
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            provider = str(entry.get("provider") or "").strip()
+            try:
+                cooldown_until = int(entry.get("cooldown_until") or entry.get("resets_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not provider or cooldown_until <= now:
+                continue
+            self._provider_cooldowns[provider] = {
+                **entry,
+                "provider": provider,
+                "cooldown_until": cooldown_until,
+                "resets_at": cooldown_until,
+            }
+            if provider == "openrouter":
+                OpenRouterClient._free_tier_resets_at = cooldown_until
+            restored.append(provider)
+        return restored
+
     async def get_embeddings(self, texts: List[str], model: str = None) -> List[List[float]]:
         """Embed texts with LM Studio, then vLLM, then OpenRouter (see ``get_embeddings_in_space``)."""
         embeddings, _space = await self.get_embeddings_in_space(texts, model=model)

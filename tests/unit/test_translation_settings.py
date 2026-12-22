@@ -385,7 +385,7 @@ def test_save_propagates_runtime_settings_error(monkeypatch):
     def fail_write(_payload):
         raise runtime_settings.RuntimeSettingsError("Failed to persist runtime settings")
 
-    monkeypatch.setattr(runtime_settings, "_read_settings", lambda: {})
+    monkeypatch.setattr(runtime_settings, "_read_settings", lambda **_kwargs: {})
     monkeypatch.setattr(runtime_settings, "_write_settings", fail_write)
     with pytest.raises(runtime_settings.RuntimeSettingsError):
         translation_settings.save_auto_translate_settings(_settings())

@@ -1,0 +1,59 @@
+.app-header-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.save-restart-button:disabled { opacity: 0.6; cursor: progress; }
+.save-restart-overlay { z-index: 1000000; padding: 20px; }
+.inline-modal-content.save-restart-modal,
+.save-restart-progress {
+  width: min(620px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
+  color: rgba(244, 245, 255, 0.9);
+  background: #1a1a2e;
+  border: 1px solid rgba(158, 169, 255, 0.35);
+  border-radius: 16px;
+  padding: 1.75rem 2rem;
+  line-height: 1.6;
+}
+.save-restart-modal h2,
+.save-restart-progress h2 { color: #fff; font-size: 1.35rem; font-weight: 800; margin: 0 0 0.9rem; }
+.save-restart-modal p,
+.save-restart-progress p { margin: 0 0 0.75rem; }
+.save-restart-plan ul,
+.save-restart-failed { margin: 0 0 0.75rem; padding-left: 20px; }
+.save-restart-notes { color: #d8d8f4; font-size: 0.9rem; }
+.save-restart-error { color: #ffb4a8; }
+.save-restart-footer { display: flex; justify-content: flex-end; gap: 12px; margin-top: 1rem; }
+.save-restart-primary,
+.save-restart-secondary {
+  font: inherit;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 0.5rem 1.3rem;
+  cursor: pointer;
+}
+.save-restart-primary { background: rgba(30, 255, 28, 0.08); color: #1eff1c; border: 1px solid rgba(30, 255, 28, 0.38); }
+.save-restart-secondary { background: rgba(25, 31, 56, 0.85); color: #e3e8ff; border: 1px solid rgba(158, 169, 255, 0.4); }
+.save-restart-primary:disabled,
+.save-restart-secondary:disabled { opacity: 0.5; cursor: not-allowed; }
+.save-restart-modal button:focus-visible,
+.save-restart-progress button:focus-visible { outline: 3px solid #9bb5ff; outline-offset: 4px; }
+.save-restart-progress-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(5, 6, 14, 0.82);
+}
+.save-restart-phases { margin: 0; padding-left: 22px; }
+.save-restart-phases li { color: #8f93b8; margin: 6px 0; }
+.save-restart-phases li.is-done { color: #1eff1c; }
+.save-restart-phases li.is-current { color: #fff; font-weight: 700; }
+.inline-modal-content.save-restart-modal { min-width: 0; }

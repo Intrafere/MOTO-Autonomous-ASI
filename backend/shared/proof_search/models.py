@@ -74,6 +74,7 @@ class UnifiedProofSearchRecord(BaseModel):
     novelty_scope: Literal["standalone", "group"] = "standalone"
     novelty_group_claim: str = ""
     novelty_group_proof_ids: list[str] = Field(default_factory=list)
+    hypothesis_status_reason: str = ""
     verified: bool = True
     created_at: str = ""
     live_context_status: str = "active"

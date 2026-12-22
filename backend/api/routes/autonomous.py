@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Optional, Any, Dict, List
 from fastapi import APIRouter, HTTPException, Response
 
+from backend.api.provider_failure_reset import (
+    defer_provider_failure_reset,
+    reset_provider_failures_for_user_action,
+)
 from backend.shared.cli_control import remember_start_request
 from backend.api.autonomous_auto_resume import (
     AUTO_START_CANCELLED_STATUS,
@@ -355,6 +359,8 @@ async def _get_combined_api_logs(
 
 def _get_start_conflict() -> Optional[str]:
     """Return a user-facing conflict message if another workflow is active."""
+    if workflow_start_guard.start_block_reason:
+        return workflow_start_guard.start_block_reason
     if workflow_start_guard.active_owner:
         if workflow_start_guard.active_owner == AUTONOMOUS_WORKFLOW_OWNER:
             return "Autonomous research is already running"
@@ -375,6 +381,30 @@ def _get_start_conflict() -> Optional[str]:
     return None
 
 
+def _legacy_history_paths() -> Dict[str, Path]:
+    """Paths of the legacy (pre-session) Autonomous storage."""
+    from backend.shared.config import system_config
+
+    return {
+        "papers_dir": Path(system_config.auto_papers_dir),
+        "brainstorms_dir": Path(system_config.auto_brainstorms_dir),
+        "metadata_path": Path(system_config.auto_research_metadata_file),
+        "stats_path": Path(system_config.auto_research_stats_file),
+        "workflow_state_path": Path(system_config.auto_workflow_state_file),
+    }
+
+
+def _session_history_paths(session_root: Path) -> Dict[str, Path]:
+    """Paths of one Autonomous session folder's storage."""
+    return {
+        "papers_dir": session_root / "papers",
+        "brainstorms_dir": session_root / "brainstorms",
+        "metadata_path": session_root / "session_metadata.json",
+        "stats_path": session_root / "session_stats.json",
+        "workflow_state_path": session_root / "workflow_state.json",
+    }
+
+
 def _resolve_history_session_paths(session_id: str) -> Dict[str, Path]:
     """Resolve all session-specific paths needed for Stage 2 paper history operations."""
     from backend.shared.config import system_config
@@ -382,13 +412,7 @@ def _resolve_history_session_paths(session_id: str) -> Dict[str, Path]:
     _validate_history_session_id(session_id)
 
     if session_id == "legacy":
-        paths = {
-            "papers_dir": Path(system_config.auto_papers_dir),
-            "brainstorms_dir": Path(system_config.auto_brainstorms_dir),
-            "metadata_path": Path(system_config.auto_research_metadata_file),
-            "stats_path": Path(system_config.auto_research_stats_file),
-            "workflow_state_path": Path(system_config.auto_workflow_state_file),
-        }
+        paths = _legacy_history_paths()
     else:
         try:
             session_root = resolve_path_within_root(
@@ -401,13 +425,7 @@ def _resolve_history_session_paths(session_id: str) -> Dict[str, Path]:
         if not session_root.exists():
             raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
 
-        paths = {
-            "papers_dir": session_root / "papers",
-            "brainstorms_dir": session_root / "brainstorms",
-            "metadata_path": session_root / "session_metadata.json",
-            "stats_path": session_root / "session_stats.json",
-            "workflow_state_path": session_root / "workflow_state.json",
-        }
+        paths = _session_history_paths(session_root)
 
     if not paths["papers_dir"].exists():
         raise HTTPException(
@@ -1123,6 +1141,11 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
                 if any(route.provider != "openrouter" or route.lm_studio_fallback_id
                        for route in request.proof_competition.secondaries):
                     raise HTTPException(status_code=400, detail="Hosted proof competitors must use OpenRouter without a local fallback.")
+            if system_config.generic_mode and request.proof_selection is not None and (
+                request.proof_selection.provider != "openrouter"
+                or request.proof_selection.lm_studio_fallback_id
+            ):
+                raise HTTPException(status_code=400, detail="The hosted proof selection model must use OpenRouter without a local fallback.")
             effective_allow_mathematical_proofs = bool(
                 request.allow_mathematical_proofs and not system_config.generic_mode
             )
@@ -1233,6 +1256,7 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
                 creativity_emphasis_boost_enabled=request.creativity_emphasis_boost_enabled,
                 allow_mathematical_proofs=effective_allow_mathematical_proofs,
                 proof_competition=request.proof_competition,
+                proof_selection=request.proof_selection,
                 allow_research_papers=request.allow_research_papers,
                 validator_supercharge_enabled=request.validator_supercharge_enabled,
                 validator_supercharge_acceptance_depth=request.validator_supercharge_acceptance_depth,
@@ -1274,6 +1298,7 @@ async def start_autonomous_research(request: AutonomousResearchStartRequest):
 
             autonomous_coordinator.set_direct_answer_enabled(request.direct_answer_enabled)
 
+            await reset_provider_failures_for_user_action("autonomous_start")
             # Start in background with a retained task handle so Stop can cancel it.
             try:
                 _autonomous_workflow_lease = workflow_start_guard.commit(
@@ -1348,6 +1373,7 @@ async def stop_autonomous_research():
         # run is idle then) and wins over any ending reported while it stops.
         autonomous_auto_resume.note_user_stopped()
         autonomous_director.note_user_stopped()
+        defer_provider_failure_reset("autonomous_stop")
         try:
             state = autonomous_coordinator.get_state()
             if not state.is_running and not autonomous_coordinator.is_active:
@@ -1462,7 +1488,9 @@ async def get_direct_answer(response: Response):
 async def clear_autonomous_research(confirm: bool = False):
     """Serialize clear against pending top-level lifecycle transitions."""
     async with workflow_start_guard.reserve():
-        return await _clear_autonomous_research_impl(confirm)
+        result = await _clear_autonomous_research_impl(confirm)
+        defer_provider_failure_reset("autonomous_clear")
+        return result
 
 
 async def _clear_autonomous_research_impl(confirm: bool = False):
@@ -1742,7 +1770,7 @@ async def get_director_episodes(response: Response):
 
 @router.get("/director/episodes/{session_id}/brainstorm/{topic_id}")
 async def get_director_episode_brainstorm(session_id: str, topic_id: str):
-    """One brainstorm of an earlier Director episode's session."""
+    """One brainstorm of an earlier Director episode's session (the reader's shape plus ``session_id``)."""
     _require_director_available()
     from backend.autonomous.memory import director_episode_archive
 
@@ -1781,22 +1809,10 @@ async def control_director(request: DirectorControlRequest):
 async def get_all_brainstorms():
     """Get list of all brainstorm topics with metadata."""
     try:
+        from backend.autonomous.memory import director_episode_archive
+
         brainstorms = await brainstorm_memory.get_all_brainstorms()
-        
-        return {
-            "brainstorms": [
-                {
-                    "topic_id": b.topic_id,
-                    "topic_prompt": b.topic_prompt,
-                    "status": b.status,
-                    "submission_count": b.submission_count,
-                    "papers_generated": b.papers_generated,
-                    "created_at": b.created_at.isoformat() if b.created_at else None,
-                    "last_activity": b.last_activity.isoformat() if b.last_activity else None
-                }
-                for b in brainstorms
-            ]
-        }
+        return {"brainstorms": [director_episode_archive.brainstorm_list_entry(b) for b in brainstorms]}
         
     except Exception as e:
         logger.error(f"Failed to get brainstorms: {e}")
@@ -1866,32 +1882,45 @@ async def get_all_papers():
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+def _brainstorm_session_paths(session_id: str) -> Optional[Dict[str, Path]]:
+    """Paths of the session a brainstorm route addresses, or None for the active store.
+
+    An empty session ID, or the active session's, means the active store; ``legacy``
+    means the pre-session storage. Any other must name an existing Autonomous
+    session folder (404 otherwise).
+    """
+    from backend.autonomous.memory import director_episode_archive
+
+    if not session_id or session_id == _get_active_autonomous_session_id():
+        return None
+    if session_id == "legacy":
+        return _legacy_history_paths()
+    session_root = director_episode_archive.session_dir(session_id)
+    if session_root is None:
+        raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+    return _session_history_paths(session_root)
+
+
 @router.get("/brainstorm/{topic_id}")
-async def get_brainstorm(topic_id: str):
-    """Get specific brainstorm database content."""
+async def get_brainstorm(topic_id: str, session_id: str = ""):
+    """Get specific brainstorm database content.
+
+    ``session_id`` reads the brainstorm from another Autonomous session (an earlier
+    Director episode's); empty or the active session reads the active store.
+    """
     try:
-        metadata = await brainstorm_memory.get_metadata(topic_id)
-        
-        if metadata is None:
+        from backend.autonomous.memory import director_episode_archive
+
+        paths = _brainstorm_session_paths(session_id)
+        store = brainstorm_memory if paths is None else _build_scoped_brainstorm_memory(paths)
+        view = await director_episode_archive.brainstorm_view(store, topic_id)
+        if view is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"Brainstorm not found: {topic_id}"
             )
-        
-        content = await brainstorm_memory.get_database_content(topic_id)
-        submissions = await brainstorm_memory.get_submissions_list(topic_id)
-        
-        return {
-            "topic_id": metadata.topic_id,
-            "topic_prompt": metadata.topic_prompt,
-            "status": metadata.status,
-            "submission_count": metadata.submission_count,
-            "papers_generated": metadata.papers_generated,
-            "created_at": metadata.created_at.isoformat() if metadata.created_at else None,
-            "content": content,
-            "submissions": submissions
-        }
-        
+        return view
+
     except HTTPException:
         raise
     except ValueError:
@@ -1902,6 +1931,23 @@ async def get_brainstorm(topic_id: str):
             redact_log_text(topic_id, 120),
             redact_log_text(e, 240),
         )
+        raise HTTPException(status_code=500, detail="Internal server error")
+
+
+@router.get("/brainstorm-history")
+async def get_brainstorm_history():
+    """Get every Stage 1 brainstorm from legacy and session history."""
+    try:
+        from backend.autonomous.memory import director_episode_archive
+
+        brainstorms = await director_episode_archive.list_history_brainstorms()
+        return {
+            "success": True,
+            "brainstorms": brainstorms,
+            "total_count": len(brainstorms),
+        }
+    except Exception as e:
+        logger.error("Failed to get Stage 1 brainstorm history: %s", redact_log_text(e, 240))
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
@@ -2539,13 +2585,76 @@ async def save_current_compiler_paper():
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+async def _refuse_brainstorm_delete_during_proof_check(session_id: str, topic_id: str) -> None:
+    """Refuse deleting a session's brainstorm while a proof check is bound to it.
+
+    A check names it as ``{session_id}:{topic_id}``, or as the plain topic ID
+    when it was queued while the session was active (that check stays pinned to
+    the session after another one starts). The plain reservation is not
+    consulted: a check pinned to an earlier episode holds the same plain name.
+    """
+    from backend.autonomous.core.proof_run_manager import proof_run_manager
+    from backend.autonomous.core.proof_verification_stage import ProofVerificationStage
+
+    if not session_id:
+        return
+    running = await ProofVerificationStage.is_source_running(
+        "brainstorm", f"{session_id}:{topic_id}"
+    ) or await proof_run_manager.has_active_session_source_run(
+        session_id=session_id,
+        source_type="brainstorm",
+        source_id=topic_id,
+    )
+    if running:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot delete this brainstorm while a proof check is running on it. Stop the proof check first."
+        )
+
+
+async def _delete_session_brainstorm(session_id: str, paths: Dict[str, Path], topic_id: str) -> Dict[str, Any]:
+    """Delete a brainstorm of a session that is not the active one.
+
+    Only that session's own files and metadata change; the active session's stores,
+    metadata, and RAG are never touched.
+    """
+    await _refuse_brainstorm_delete_during_proof_check(session_id, topic_id)
+    scoped_memory = _build_scoped_brainstorm_memory(paths)
+    metadata = await scoped_memory.get_metadata(topic_id)
+    if not metadata:
+        raise HTTPException(status_code=404, detail=f"Brainstorm not found: {topic_id}")
+    associated_papers = metadata.papers_generated or []
+    if not await scoped_memory.delete_brainstorm(topic_id):
+        raise HTTPException(status_code=500, detail=f"Failed to delete brainstorm files for {topic_id}")
+    scoped_metadata = await _build_scoped_research_metadata(paths)
+    await scoped_metadata.delete_brainstorm(topic_id)
+    if (await scoped_metadata.get_stats()).get("current_brainstorm_id") == topic_id:
+        await scoped_metadata.set_current_brainstorm(None)
+    logger.info(
+        "Deleted brainstorm %s of session %s (had %s associated papers)",
+        redact_log_text(topic_id, 120),
+        redact_log_text(session_id, 160),
+        len(associated_papers),
+    )
+    translation_service.note_outputs_changed("autonomous_brainstorm_deleted")
+    return {
+        "success": True,
+        "message": f"Brainstorm {topic_id} deleted successfully",
+        "topic_id": topic_id,
+        "session_id": session_id,
+        "associated_papers": associated_papers,
+    }
+
+
 @router.delete("/brainstorm/{topic_id}")
-async def delete_brainstorm(topic_id: str, confirm: bool = False):
+async def delete_brainstorm(topic_id: str, confirm: bool = False, session_id: str = ""):
     """
     Delete a brainstorm and optionally all its associated papers.
     
     Query params:
         confirm: Must be True to execute deletion (safety check)
+        session_id: Another Autonomous session (an earlier Director episode's) to
+            delete from; empty or the active session deletes from the active store
     """
     try:
         if not confirm:
@@ -2553,6 +2662,10 @@ async def delete_brainstorm(topic_id: str, confirm: bool = False):
                 status_code=400,
                 detail="Must confirm deletion with confirm=true"
             )
+
+        paths = _brainstorm_session_paths(session_id)
+        if paths is not None:
+            return await _delete_session_brainstorm(session_id, paths, topic_id)
         
         # Check if this brainstorm is still owned by the running coordinator.
         # The live aggregator keeps a direct file handle path through shared_training_memory;
@@ -2574,7 +2687,11 @@ async def delete_brainstorm(topic_id: str, confirm: bool = False):
                 status_code=400,
                 detail="Cannot delete the active brainstorm while autonomous research is running. Stop autonomous research first."
             )
-        
+        await _refuse_brainstorm_delete_during_proof_check(
+            session_manager.session_id if session_manager.is_session_active else "",
+            topic_id,
+        )
+
         # Get brainstorm metadata
         metadata = await brainstorm_memory.get_metadata(topic_id)
         if not metadata:

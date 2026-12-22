@@ -144,6 +144,30 @@ class ProviderErrorUtilityTests(unittest.TestCase):
 
         self.assertIn("LM Studio rejected the request", normalized.error_detail)
         self.assertNotIn("secret-value", normalized.error_detail)
+        self.assertIn("LM Studio rejected the request", str(normalized))
+        self.assertNotIn("secret-value", str(normalized))
+
+    def test_provider_repair_message_names_the_provider_reason(self):
+        from backend.shared.subscription_providers.errors import SubscriptionEntitlementError
+
+        normalized = APIClientManager._as_provider_repair_error(
+            provider="claude_api",
+            provider_label="Anthropic Claude",
+            role_id="autonomous_proof_formalization_x",
+            model="claude-haiku-5-5",
+            error=SubscriptionEntitlementError(
+                "Anthropic Claude cannot serve this request until billing is fixed: "
+                "Your credit balance is too low to access the Anthropic API.",
+                provider="claude_api",
+                provider_label="Anthropic Claude",
+                status_code=400,
+                error_code="billing_error",
+            ),
+        )
+
+        message = str(normalized)
+        self.assertIn("requires operator repair", message)
+        self.assertIn("credit balance is too low", message)
 
     def test_timeout_subclass_is_transient(self):
         request = httpx.Request("POST", "https://provider.invalid")

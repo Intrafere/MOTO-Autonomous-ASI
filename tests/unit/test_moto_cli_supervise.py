@@ -1,7 +1,9 @@
 """`moto supervise`: keeps the backend process alive and never starts workflows itself."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import time
 
 import pytest
 
@@ -55,11 +57,11 @@ class _World:
         self.sleeps.append(seconds)
         self.clock += seconds
 
-    def run(self, cycles: int, **kwargs) -> None:
+    def run(self, cycles: int, data_root: Path = Path("data"), **kwargs) -> None:
         options = {"interval": 60.0, "failures_before_restart": 3, "auto_resume": True}
         options.update(kwargs)
         moto_cli.supervise(
-            Path("data"),
+            data_root,
             report=lambda event, data: self.reports.append((event, data)),
             hooks=self.hooks(),
             max_cycles=cycles,
@@ -200,3 +202,44 @@ def test_systemd_unit_is_a_quoted_user_service():
     assert "WantedBy=default.target" in unit
     assert "User=" not in unit
     assert 'ExecStart="' in unit
+
+
+def _write_pending(data_root: Path, deadline_epoch) -> Path:
+    marker = data_root / ".moto_restart" / "pending.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"restart_id": "r1", "deadline_epoch": deadline_epoch}), encoding="utf-8")
+    return marker
+
+
+def test_save_restart_in_progress_leaves_the_backend_alone(tmp_path):
+    _write_pending(tmp_path, time.time() + 600)
+    world = _World([False, False, False, False], pid_alive=False)
+    world.run(4, data_root=tmp_path)
+    assert world.launch_envs == []
+    assert world.terminated == []
+    assert world.graceful_requests == []
+    assert world.events() == ["restart_in_progress"]  # noted once, not every check
+
+
+def test_supervision_resumes_once_the_restart_marker_is_gone(tmp_path):
+    marker = _write_pending(tmp_path, time.time() + 600)
+    world = _World([False, False], pid_alive=False)
+    world.run(1, data_root=tmp_path)
+    marker.unlink()
+    world.run(1, data_root=tmp_path)
+    assert len(world.launch_envs) == 1
+
+
+@pytest.mark.parametrize("deadline", [0, "soon", None])
+def test_expired_or_malformed_restart_marker_does_not_block_relaunch(tmp_path, deadline):
+    _write_pending(tmp_path, deadline)
+    world = _World([False], pid_alive=False)
+    world.run(1, data_root=tmp_path)
+    assert len(world.launch_envs) == 1
+
+
+def test_unreadable_restart_marker_does_not_block_relaunch(tmp_path):
+    marker = tmp_path / ".moto_restart" / "pending.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("{not json", encoding="utf-8")
+    assert not moto_cli.save_restart_in_progress(tmp_path)

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { chatLogsAPI } from '../services/api';
 
 function formatBytes(bytes) {
@@ -26,18 +26,35 @@ const EMPTY_EXPORT = {
  */
 export default function ChatLogSettingsSection({ capabilities }) {
   const available = capabilities?.chatLogCaptureAvailable === true;
-  const [enabled, setEnabled] = useState(false);
+  // null until the backend says what is saved: never show the box unchecked
+  // while the saved choice is still loading.
+  const [enabled, setEnabled] = useState(null);
+  const [saving, setSaving] = useState(false);
   const [runs, setRuns] = useState([]);
   const [selected, setSelected] = useState([]);
   const [form, setForm] = useState(EMPTY_EXPORT);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
+  // Bumped by every toggle, so a settings read that started earlier cannot
+  // overwrite the choice the user just saved.
+  const settingVersion = useRef(0);
 
+  const loadSetting = useCallback(async () => {
+    const version = settingVersion.current;
+    try {
+      const data = await chatLogsAPI.getSettings();
+      if (version === settingVersion.current) setEnabled(Boolean(data.capture_enabled));
+    } catch (err) {
+      if (version === settingVersion.current) setError(err?.message || 'Could not load the Save chat logs setting.');
+    }
+  }, []);
+
+  // The run list reads every saved log and can take a while; the checkbox never
+  // depends on it.
   const refresh = useCallback(async () => {
     try {
       const data = await chatLogsAPI.listRuns();
-      setEnabled(Boolean(data.capture_enabled));
       setRuns(Array.isArray(data.runs) ? data.runs : []);
     } catch (err) {
       setError(err?.message || 'Could not load saved chat logs.');
@@ -45,18 +62,25 @@ export default function ChatLogSettingsSection({ capabilities }) {
   }, []);
 
   useEffect(() => {
-    if (available) refresh();
-  }, [available, refresh]);
+    if (!available) return;
+    loadSetting();
+    refresh();
+  }, [available, loadSetting, refresh]);
 
   if (!available) return null;
 
   const toggle = async (next) => {
+    settingVersion.current += 1;
+    const version = settingVersion.current;
     setError('');
+    setSaving(true);
     try {
       const data = await chatLogsAPI.setCaptureEnabled(next);
-      setEnabled(Boolean(data.capture_enabled));
+      if (version === settingVersion.current) setEnabled(Boolean(data.capture_enabled));
     } catch (err) {
-      setError(err?.message || 'Could not save the setting.');
+      if (version === settingVersion.current) setError(err?.message || 'Could not save the setting.');
+    } finally {
+      if (version === settingVersion.current) setSaving(false);
     }
   };
 
@@ -103,14 +127,20 @@ export default function ChatLogSettingsSection({ capabilities }) {
       </div>
 
       <label className="settings-checkbox-label settings-checkbox-label--stacked">
-        <input type="checkbox" checked={enabled} onChange={(event) => toggle(event.target.checked)} />
+        <input
+          type="checkbox"
+          checked={enabled === true}
+          disabled={enabled === null || saving}
+          onChange={(event) => toggle(event.target.checked)}
+        />
         Save chat logs
+        {enabled === null && <span className="settings-subsection-description"> (loading…)</span>}
       </label>
 
       <div style={{ marginTop: '1rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <strong>Saved runs</strong>
-          <button type="button" className="secondary-button" onClick={refresh}>Refresh</button>
+          <button type="button" className="secondary-button" onClick={() => { loadSetting(); refresh(); }}>Refresh</button>
         </div>
         {runs.length === 0 ? (
           <p className="settings-subsection-description">No saved runs yet.</p>

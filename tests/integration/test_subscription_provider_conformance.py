@@ -277,7 +277,7 @@ class SubscriptionProviderConformanceTests(IsolatedAsyncioTestCase):
                 self.assertEqual(lm_studio.await_args.kwargs["model"], "local-fallback")
                 self.assertTrue(manager.is_provider_cooling_down(provider_id))
 
-                manager._oauth_provider_cooldowns[provider_id]["cooldown_until"] = int(time.time()) - 1
+                manager._provider_cooldowns[provider_id]["cooldown_until"] = int(time.time()) - 1
                 success = {"choices": [{"message": {"content": "back"}}], "usage": {}}
                 with (
                     mock.patch.object(client, "generate_completion", mock.AsyncMock(return_value=success)),

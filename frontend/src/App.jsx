@@ -12,6 +12,7 @@ import {
   AutonomousResearchInterface,
   BrainstormList,
   PaperLibrary,
+  Stage1BrainstormHistory,
   Stage2PaperHistory,
   AutonomousResearchSettings,
   AutonomousResearchLogs,
@@ -62,13 +63,14 @@ import OpenRouterPrivacyWarningModal from './components/OpenRouterPrivacyWarning
 import CritiqueNotificationStack from './components/CritiqueNotificationStack';
 import ProofNotificationStack from './components/autonomous/ProofNotificationStack';
 import DirectorSolvedNotificationStack, { directorSolvedKey } from './components/autonomous/DirectorSolvedNotificationStack';
-import DirectorEpisodeHistory from './components/autonomous/DirectorEpisodeHistory';
+import DirectorEpisodeHistory, { earlierSessionOfSelection } from './components/autonomous/DirectorEpisodeHistory';
 import DirectorSolutionModal from './components/autonomous/DirectorSolutionModal';
 import CreditExhaustionNotificationStack from './components/CreditExhaustionNotificationStack';
 import CodexOAuthNotificationStack from './components/CodexOAuthNotificationStack';
 import ModelErrorNotificationStack from './components/ModelErrorNotificationStack';
 import UpdateNotificationBanner from './components/UpdateNotificationBanner';
 import WhatsNewModal from './components/WhatsNewModal';
+import SaveRestartControl from './components/SaveRestartControl';
 import useWhatsNew from './hooks/useWhatsNew';
 import PaperCritiqueModal from './components/PaperCritiqueModal';
 import intrafereLogoMark from './assets/brand/intrafere-logo-no-text.png';
@@ -92,6 +94,8 @@ import {
   STARTUP_PROVIDER_CHOICE_STORAGE_KEY,
   mergeAutonomousConfig,
   validateAutonomousConfig,
+  getAutonomousConfigIssues,
+  AUTONOMOUS_SETTINGS_INVALID,
   applyLmStudioStartupDefaults,
   applyVllmStartupDefaults,
   getStoredAutonomousSettings,
@@ -104,6 +108,7 @@ import {
   getStoredLeanOJSettings,
   persistLeanOJSettings,
 } from './utils/leanojProfiles';
+import { normalizeProofSelection, proofSelectionStartRole } from './utils/proofRunOverrides';
 import { normalizeFeaturesPayload } from './utils/featureCapabilities';
 import {
   DEFAULT_CONTEXT_WINDOW,
@@ -144,6 +149,7 @@ import {
   formatHungConnectionMessage,
   withRouteIdentity,
   masterProofCountNote,
+  proofCandidatesFoundText,
   MASTER_PROOF_EXPANSION_EVENT,
   formatMasterProofExpansionMessage,
   MODEL_OUTPUT_NORMALIZED_EVENT,
@@ -219,6 +225,7 @@ const DEFAULT_CAPABILITIES = Object.freeze({
   lmStudioEnabled: true,
   pdfDownloadAvailable: true,
   autonomousDirectorAvailable: true,
+  saveRestartAvailable: false,
   ...Object.fromEntries(CLOUD_ACCESS_PROVIDERS.map((provider) => [provider.capabilityKey, true])),
   syntheticLibProductState: undefined,
   version: '',
@@ -438,17 +445,27 @@ export function buildTerminalModelErrorNotification(data = {}) {
   if (data.reason === LEAN_WORKSPACE_REPAIR_REASON) {
     return buildLeanWorkspaceRepairNotification(data);
   }
+  const provider = data.effective_provider || data.configured_provider || 'model_provider';
+  const model = data.effective_model || data.configured_model || '';
+  const isProviderRepair = data.notification_kind === 'model_error'
+    && !['proof_output_truncation_recovery_exhausted', 'context_overflow'].includes(data.reason);
   return {
     ...data,
+    // The backend stores a provider-repair stop under this exact key (raw model ID,
+    // colons kept), so a stop recovered from status matches the stored popup and
+    // its dismissal instead of showing twice.
+    ...(isProviderRepair && !data.notification_key ? {
+      notification_key: `${provider}:${data.role_id || 'autonomous'}:${data.reason}:${model || '*'}`,
+    } : {}),
     notification_kind: 'model_error',
-    provider: data.effective_provider || data.configured_provider || 'model_provider',
-    model: data.effective_model || data.configured_model || '',
+    provider,
+    model,
     title: data.reason === 'proof_output_truncation_recovery_exhausted'
       ? 'Proof model output repeatedly truncated'
       : (
         data.reason === 'context_overflow'
           ? 'Proof context limit reached'
-          : 'Model configuration requires repair'
+          : (data.title || 'Model configuration requires repair')
       ),
   };
 }
@@ -999,6 +1016,10 @@ function App() {
   // Autonomous mode state
   const [autonomousRunning, setAutonomousRunning] = useState(false);
   const [autonomousStarting, setAutonomousStarting] = useState(false);
+  // Set when Start is refused for invalid role settings: Settings then marks
+  // the roles to fix until every one of them is corrected.
+  const [autonomousSettingsIssuesShown, setAutonomousSettingsIssuesShown] = useState(false);
+  const [autonomousSettingsIssueRequest, setAutonomousSettingsIssueRequest] = useState(0);
   const [autonomousStopping, setAutonomousStopping] = useState(false);
   const [autonomousStatus, setAutonomousStatus] = useState(null);
   const [autonomousActivity, setAutonomousActivity] = useState(() => (
@@ -1051,6 +1072,10 @@ function App() {
   const [proofNotifications, setProofNotifications] = useState([]);
   const [selectedProofId, setSelectedProofId] = useState(null);
   const [selectedProofScope, setSelectedProofScope] = useState('autonomous');
+  // The earlier Autonomous session (24/7 Director episode) a selected proof belongs
+  // to; '' is the active session. Proof IDs restart per session.
+  const [selectedProofSessionId, setSelectedProofSessionId] = useState('');
+  const proofSelectionRequestRef = useRef(0);
   const [selectedHistoryProof, setSelectedHistoryProof] = useState(null);
   const [proofRefreshToken, setProofRefreshToken] = useState(0);
   const [latestProofDependencyEvent, setLatestProofDependencyEvent] = useState(null);
@@ -1291,6 +1316,7 @@ function App() {
         high_param_temperature: autonomousConfig.high_param_temperature ?? null,
         high_param_max_call_seconds: autonomousConfig.high_param_max_call_seconds ?? null,
         proof_competition: autonomousConfig.proof_competition || { enabled: false, secondaries: [] },
+        proof_selection: normalizeProofSelection(autonomousConfig.proof_selection),
         critique_submitter_provider: autonomousConfig.high_param_provider,
         critique_submitter_model: autonomousConfig.high_param_model,
         critique_submitter_openrouter_provider: autonomousConfig.high_param_openrouter_provider,
@@ -1956,11 +1982,9 @@ function App() {
       return `Proof round ${round}/${maxRounds}`;
     };
     const formatProofCandidatesFoundMessage = (data = {}) => {
-      const count = Number(data.count || 0);
       const roundLabel = proofRoundLabel(data);
-      const subject = count === 1 ? 'proof candidate' : 'proof candidates';
       const prefix = roundLabel ? `${roundLabel} discovery` : 'Proof discovery';
-      return `${prefix} found ${count} ${subject}; ${count} will be attempted${masterProofCountNote(data)}`;
+      return proofCandidatesFoundText(data, prefix);
     };
     const proofLeanResponse = (data = {}) => formatProofLeanResponse(data, {
       formatError: (text) => formatReason(text, 960),
@@ -2637,6 +2661,7 @@ function App() {
             id: `proof_${data.proof_id}_${Date.now()}`,
             proof_id: data.proof_id,
             proof_scope: proofScope,
+            session_id: data.session_id || '',
             theorem_statement: data.theorem_statement,
             source_type: data.source_type,
             source_id: data.source_id,
@@ -2792,10 +2817,13 @@ function App() {
             notification => notification.notification_key !== data.notification_key
           ));
         }
-        void addModelErrorNotification(setModelErrorNotifications, data);
+        void addModelErrorNotification(
+          setModelErrorNotifications,
+          buildTerminalModelErrorNotification(data) || data,
+        );
       }
     }));
-    
+
     // Tier 3 events
     unsubscribers.push(websocket.on('tier3_started', (data) => {
       autonomousTierRef.current = 'tier3_final_answer';
@@ -3178,6 +3206,15 @@ function App() {
       const provider = data.provider;
       setCodexOAuthNotifications(previous => previous.filter(notification => (
         notification.provider !== provider || notification.reason !== 'usage_limit_reached'
+      )));
+    }));
+
+    unsubscribers.push(websocket.on('provider_cooldowns_cleared', (data) => {
+      // A user's Start, Stop or Clear forgets every provider limit: the next
+      // call tries the provider again, so no usage-limit popup stays up.
+      console.info('Provider cooldowns cleared:', data);
+      setCodexOAuthNotifications(previous => previous.filter(notification => (
+        notification.reason !== 'usage_limit_reached'
       )));
     }));
 
@@ -3774,11 +3811,27 @@ function App() {
   }, []);
 
   // Autonomous handlers
+  const autonomousAssistantValidated = connectivityStatus?.skills?.agent_conversation_memory?.enabled !== false
+    && autonomousConfig.allow_mathematical_proofs !== false;
+  const autonomousValidationOptions = { assistantEnabled: autonomousAssistantValidated };
+  const autonomousSettingsIssues = useMemo(() => (
+    autonomousSettingsIssuesShown
+      ? getAutonomousConfigIssues(autonomousConfig, { assistantEnabled: autonomousAssistantValidated })
+      : null
+  ), [autonomousSettingsIssuesShown, autonomousConfig, autonomousAssistantValidated]);
+
+  useEffect(() => {
+    if (autonomousSettingsIssues && autonomousSettingsIssues.errors.length === 0) {
+      setAutonomousSettingsIssuesShown(false);
+    }
+  }, [autonomousSettingsIssues]);
+
   const handleAutonomousStart = async (researchPrompt) => {
     const startGeneration = autonomousLifecycleGenerationRef.current;
     const assistantMemoryEnabled = connectivityStatus?.skills?.agent_conversation_memory?.enabled !== false;
     try {
-      validateAutonomousConfig(autonomousConfig, { assistantEnabled: assistantMemoryEnabled && autonomousConfig.allow_mathematical_proofs !== false });
+      validateAutonomousConfig(autonomousConfig, autonomousValidationOptions);
+      setAutonomousSettingsIssuesShown(false);
       const lmStudioEnabled = capabilities.lmStudioEnabled;
 
       // Convert frontend camelCase to backend snake_case for submitter_configs (includes OpenRouter fields)
@@ -3865,6 +3918,7 @@ function App() {
             max_call_seconds: normalizeRoleMaxCallSeconds(route.max_call_seconds),
           })),
         },
+        proof_selection: proofSelectionStartRole(autonomousConfig.proof_selection, { lmStudioEnabled }),
         // Deprecated critique fields mirror Rigor & Proofs for compatibility.
         critique_submitter_provider: normalizeRuntimeProvider(
           autonomousConfig.high_param_provider,
@@ -3932,6 +3986,12 @@ function App() {
       return true;
     } catch (error) {
       setAutonomousStarting(false);
+      if (error.code === AUTONOMOUS_SETTINGS_INVALID) {
+        setAutonomousSettingsIssuesShown(true);
+        setAutonomousSettingsIssueRequest((request) => request + 1);
+        setAutonomousActiveTab('auto-settings');
+        return false;
+      }
       alert(`Failed to start autonomous research: ${error.details || error.message}`);
       return false;
     }
@@ -4210,13 +4270,51 @@ function App() {
       : { proof_id: notificationOrProofId };
     const proofId = notification.proof_id;
     const proofScope = notification.proof_scope || notification.scope || 'autonomous';
-    setSelectedProofId(proofId);
-    setSelectedProofScope(proofScope);
     if (proofScope === 'manual') {
+      proofSelectionRequestRef.current += 1;
+      setSelectedProofId(proofId);
+      setSelectedProofScope(proofScope);
+      setSelectedProofSessionId('');
       handleManualTabSelect('compiler-proofs');
       return;
     }
-    handleAutonomousTabSelect('auto-proofs');
+    selectAutonomousProof(proofId, notification.session_id, { openTab: true });
+  };
+
+  // Whether an earlier session is one the Director's episode views show.
+  const isDirectorEpisodeSession = async (sessionId) => {
+    if (!capabilities.autonomousDirectorAvailable) return false;
+    try {
+      const listing = await autonomousAPI.getDirectorEpisodes();
+      return (listing?.episodes || []).some((entry) => entry.session_id === sessionId);
+    } catch {
+      return false;
+    }
+  };
+
+  // Select an Autonomous proof in the view of the session it belongs to: the current
+  // view for the active session, the matching Director episode for an earlier
+  // episode, and the Proof Library for any other earlier session.
+  const selectAutonomousProof = (proofId, sessionId, { openTab = false } = {}) => {
+    const request = ++proofSelectionRequestRef.current;
+    earlierSessionOfSelection(sessionId, autonomousAPI).then(async (earlierSessionId) => {
+      const inEpisodeView = !earlierSessionId || await isDirectorEpisodeSession(earlierSessionId);
+      if (request !== proofSelectionRequestRef.current) return;
+      if (!inEpisodeView) {
+        setSelectedProofId(null);
+        setSelectedProofSessionId('');
+        if (openTab) {
+          setSelectedHistoryProof({ corpus: 'moto', proofId, sessionId: earlierSessionId, runId: '' });
+          handleAutonomousTabSelect('auto-completed-works');
+          setCompletedWorksSubTab('proof-library');
+        }
+        return;
+      }
+      setSelectedProofId(proofId);
+      setSelectedProofScope('autonomous');
+      setSelectedProofSessionId(earlierSessionId);
+      if (openTab) handleAutonomousTabSelect('auto-proofs');
+    });
   };
 
   const handleOpenAssistantProof = (support = {}) => {
@@ -4229,9 +4327,13 @@ function App() {
       runId: support.run_id || '',
     };
     setSelectedHistoryProof(nextSelection);
-    if (proofId) {
+    if (proofId && corpus === 'manual') {
+      proofSelectionRequestRef.current += 1;
       setSelectedProofId(proofId);
-      setSelectedProofScope(corpus === 'manual' ? 'manual' : 'autonomous');
+      setSelectedProofScope('manual');
+      setSelectedProofSessionId('');
+    } else if (proofId) {
+      selectAutonomousProof(proofId, nextSelection.sessionId);
     }
     if (corpus === 'manual') {
       handleManualTabSelect('compiler-proof-history');
@@ -4693,7 +4795,7 @@ function App() {
   const autonomousSettingsTabs = [
     { id: 'auto-completed-works', label: 'Completed Works Library', group: 'autonomous-settings' },
     { id: 'auto-logs', label: 'API Call Logs', group: 'autonomous-settings' },
-    { id: 'auto-settings', label: 'Autonomous Model Selection & Settings', group: 'autonomous-settings' },
+    { id: 'auto-settings', label: 'Select Your Models: Settings', group: 'autonomous-settings' },
   ];
 
   const manualTabs = [
@@ -4804,14 +4906,17 @@ function App() {
       )}
       
       <div className={`app-header ${workflowPanelCollapsed ? 'panel-collapsed' : ''}`}>
-        <button
-          className="moto-version-button"
-          onClick={openWhatsNew}
-          aria-label={`What's New with MOTO v${currentVersion}`}
-          aria-haspopup="dialog"
-        >
-          MOTO v{currentVersion}
-        </button>
+        <div className="app-header-actions">
+          <button
+            className="moto-version-button"
+            onClick={openWhatsNew}
+            aria-label={`What's New with MOTO v${currentVersion}`}
+            aria-haspopup="dialog"
+          >
+            MOTO v{currentVersion}
+          </button>
+          {capabilities.saveRestartAvailable && <SaveRestartControl />}
+        </div>
         <ConnectivityPanel
           appMode={appMode}
           developerModeEnabled={developerModeEnabled}
@@ -4989,7 +5094,12 @@ function App() {
                 api={autonomousAPI}
               />
               {capabilities.autonomousDirectorAvailable && (
-                <DirectorEpisodeHistory kind="brainstorms" api={autonomousAPI} episode={autonomousStatus?.director?.episode} />
+                <DirectorEpisodeHistory
+                  kind="brainstorms"
+                  api={autonomousAPI}
+                  episode={autonomousStatus?.director?.episode}
+                  capabilities={capabilities}
+                />
               )}
             </>
           )}
@@ -5010,18 +5120,31 @@ function App() {
             />
           )}
           {activeTab === 'auto-papers' && capabilities.autonomousDirectorAvailable && (
-            <DirectorEpisodeHistory kind="papers" api={autonomousAPI} episode={autonomousStatus?.director?.episode} />
+            <DirectorEpisodeHistory
+              kind="papers"
+              api={autonomousAPI}
+              episode={autonomousStatus?.director?.episode}
+              capabilities={capabilities}
+            />
           )}
           {activeTab === 'auto-proofs' && (
             <MathematicalProofs
               api={autonomousAPI}
               refreshToken={proofRefreshToken}
-              selectedProofId={selectedProofScope === 'autonomous' ? selectedProofId : null}
+              selectedProofId={selectedProofScope === 'autonomous' && !selectedProofSessionId ? selectedProofId : null}
               latestDependencyEvent={latestProofDependencyEvent}
             />
           )}
           {activeTab === 'auto-proofs' && capabilities.autonomousDirectorAvailable && (
-            <DirectorEpisodeHistory kind="proofs" api={autonomousAPI} episode={autonomousStatus?.director?.episode} />
+            <DirectorEpisodeHistory
+              kind="proofs"
+              api={autonomousAPI}
+              episode={autonomousStatus?.director?.episode}
+              capabilities={capabilities}
+              latestDependencyEvent={latestProofDependencyEvent}
+              selectedProofId={selectedProofScope === 'autonomous' && selectedProofSessionId ? selectedProofId : null}
+              selectedProofSessionId={selectedProofSessionId}
+            />
           )}
           {activeTab === 'auto-final-answer' && (
             <FinalAnswerView
@@ -5036,10 +5159,16 @@ function App() {
               <div className="completed-works-header">
                 <h2 className="completed-works-title">Completed Works Library</h2>
                 <p className="completed-works-subtitle">
-                  Browse all research outputs across every session — papers, final answers, and verified proofs.
+                  Browse all research outputs across every session — brainstorms, papers, final answers, and verified proofs.
                 </p>
               </div>
               <div className="completed-works-sub-tabs">
+                <button
+                  className={`completed-works-sub-tab ${completedWorksSubTab === 'stage1-history' ? 'active' : ''}`}
+                  onClick={() => setCompletedWorksSubTab('stage1-history')}
+                >
+                  Stage 1 Brainstorm History
+                </button>
                 <button
                   className={`completed-works-sub-tab ${completedWorksSubTab === 'stage2-history' ? 'active' : ''}`}
                   onClick={() => setCompletedWorksSubTab('stage2-history')}
@@ -5067,6 +5196,9 @@ function App() {
               </div>
               <div className="completed-works-content">
                 {completedWorksSubTab === 'benchmarks' && <ProofCompetitionBenchmarkReport />}
+                {completedWorksSubTab === 'stage1-history' && (
+                  <Stage1BrainstormHistory onCurrentSessionDataChanged={refreshBrainstorms} />
+                )}
                 {completedWorksSubTab === 'stage2-history' && (
                   <Stage2PaperHistory
                     capabilities={capabilities}
@@ -5232,6 +5364,8 @@ function App() {
             credentialStatusRefreshToken={credentialStatusRefreshToken}
             isRunning={autonomousRunning || autonomousStarting || autonomousStopping}
             developerModeEnabled={developerModeEnabled}
+            settingsIssues={autonomousSettingsIssues}
+            settingsIssueRequest={autonomousSettingsIssueRequest}
           />
         </div>
       )}

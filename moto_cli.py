@@ -5,6 +5,8 @@ Humans and AI agents (OpenClaw, Claude Code, shell scripts) use this to launch
 MOTO, start/stop workflows, read results, and stream live activity. It talks to
 the running desktop backend over the same authenticated REST/WebSocket routes the
 browser uses, discovering the backend through ``<data root>/.moto_control.json``.
+``moto restart --yes`` saves progress, restarts only the backend, and resumes the
+running workflow and manual proof checks (``--dry-run`` shows what would resume).
 
 Agent contract: every command accepts ``--json`` (one JSON document on stdout;
 ``events`` prints one JSON object per line), never prompts, and exits with:
@@ -45,6 +47,12 @@ DEFAULT_DATA_ROOT = REPO_ROOT / "backend" / "data"
 SKILL_SOURCE = REPO_ROOT / "agent-skills" / "moto" / "SKILL.md"
 TOKEN_HEADER = "X-Moto-Desktop-Token"
 USER_AGENT = "moto-cli"
+CLIENT_PROCESS_HEADER = "X-Moto-Client-Process"
+
+
+def client_process_label() -> str:
+    """This CLI process and its parent, for the backend's control-request log."""
+    return f"pid {os.getpid()}, parent pid {os.getppid()}"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -260,7 +268,13 @@ class MotoClient:
                 [(key, value) for key, value in pairs if value is not None]
             )
         data = None
-        headers = {TOKEN_HEADER: self.instance.token, "User-Agent": USER_AGENT, "Accept": "application/json"}
+        headers = {
+            TOKEN_HEADER: self.instance.token,
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            # Lets the backend log name the process that sent a start or stop.
+            CLIENT_PROCESS_HEADER: client_process_label(),
+        }
         if files:
             data, headers["Content-Type"] = encode_multipart(files)
         elif body is not None:
@@ -1655,6 +1669,22 @@ def supervised_data_root(explicit: Optional[str]) -> Path:
     return Path(chosen).expanduser().resolve() if chosen else DEFAULT_DATA_ROOT
 
 
+def save_restart_in_progress(data_root: Path) -> bool:
+    """Whether a Save & Restart for ``data_root`` is still restarting the backend.
+
+    The launcher's restart helper removes the marker when it finishes; a marker
+    past its deadline (a helper that never finished) no longer counts.
+    """
+    try:
+        marker = json.loads((Path(data_root) / ".moto_restart" / "pending.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    deadline = marker.get("deadline_epoch") if isinstance(marker, dict) else None
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        return False
+    return time.time() < deadline
+
+
 def supervise(
     data_root: Path,
     *,
@@ -1677,12 +1707,14 @@ def supervise(
     relaunches = 0
     launched_at: Optional[float] = None
     healthy_since: Optional[float] = None
+    restart_noted = False
     cycle = 0
     while max_cycles is None or cycle < max_cycles:
         cycle += 1
         instance = hooks.read_instance(data_root)
         if instance is not None and hooks.healthy(instance):
             failures = 0
+            restart_noted = False
             if healthy_since is None:
                 healthy_since = hooks.now()
             if relaunches and hooks.now() - healthy_since >= SUPERVISE_HEALTHY_SECONDS:
@@ -1690,6 +1722,15 @@ def supervise(
             hooks.sleep(interval)
             continue
         healthy_since = None
+        if save_restart_in_progress(data_root):
+            # The Save & Restart helper is relaunching this backend; never race it.
+            if not restart_noted:
+                report("restart_in_progress", {"data_root": str(data_root)})
+                restart_noted = True
+            failures = 0
+            hooks.sleep(interval)
+            continue
+        restart_noted = False
         failures += 1
         alive = (
             instance is not None
@@ -2597,6 +2638,10 @@ def cmd_proofs(args: argparse.Namespace) -> int:
             if not args.loop:
                 raise CliError("--empty-rounds applies only with --loop.", EXIT_USAGE)
             body["no_discovery_round_limit"] = args.empty_rounds
+        if args.concurrent is not None:
+            if args.concurrent < 0:
+                raise CliError("--concurrent must be 0 or more.", EXIT_USAGE)
+            body["max_parallel_candidates"] = args.concurrent
         result = client.post("/api/proofs/check", body)
         emit(args, result, lambda r: f"Proof check {r.get('proof_run_id')} queued. Follow it with "
              f"`{PRIMARY_COMMAND} proofs run {r.get('proof_run_id')}` or `{PRIMARY_COMMAND} wait --proof-run {r.get('proof_run_id')}`.")
@@ -2740,7 +2785,182 @@ def cmd_update(args: argparse.Namespace) -> int:
     payload = {**state, "restart_required": ok}
     if not ok:
         raise CliError("The update failed. " + _short("\n".join(state.get("output_lines") or [])[-600:]), EXIT_ERROR, payload)
-    emit(args, payload, lambda r: f"Update applied. Restart MOTO to use it: `{PRIMARY_COMMAND} shutdown` then `{PRIMARY_COMMAND} launch`.")
+    emit(args, payload, lambda r: (
+        f"Update applied. Restart MOTO to use it: `{PRIMARY_COMMAND} restart --yes` saves and resumes the running work; "
+        f"after an update that changes the app's packages use `{PRIMARY_COMMAND} shutdown` then `{PRIMARY_COMMAND} launch`."
+    ))
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Save & Restart
+# ---------------------------------------------------------------------------
+
+RESTART_DIR_NAME = ".moto_restart"
+RESTART_HELPER_LOG_NAME = "restart_helper.log"
+RESTART_POLL_SECONDS = 2.0
+
+
+def restart_helper_log_path(instance: Instance) -> Optional[str]:
+    """Where the restart helper writes its log, as named in the backend's restart request."""
+    if instance.data_root is None:
+        return None
+    request = _read_json_file(instance.data_root / RESTART_DIR_NAME / "restart_request.json")
+    if isinstance(request, dict) and request.get("log_root"):
+        return str(Path(str(request["log_root"])) / RESTART_HELPER_LOG_NAME)
+    return None
+
+
+def read_local_helper_result(instance: Instance) -> Optional[dict]:
+    if instance.data_root is None:
+        return None
+    payload = _read_json_file(instance.data_root / RESTART_DIR_NAME / "last_restart.json")
+    return payload if isinstance(payload, dict) else None
+
+
+def _restart_plan_has_work(plan: Any) -> bool:
+    return isinstance(plan, dict) and bool(plan.get("workflow") or plan.get("proof_runs"))
+
+
+def restart_plan_lines(plan: Any) -> list[str]:
+    """Plain lines saying what a Save & Restart would resume."""
+    if not isinstance(plan, dict):
+        return ["What would resume is not known right now."]
+    lines: list[str] = []
+    workflow = plan.get("workflow")
+    if isinstance(workflow, dict):
+        text = f"Resume {workflow.get('label') or workflow.get('mode')}"
+        remaining = workflow.get("remaining_runtime_seconds")
+        if isinstance(remaining, (int, float)):
+            text += f" (about {int(remaining) // 60} min of its runtime limit left)"
+        lines.append(text + ".")
+    for run in plan.get("proof_runs") or []:
+        if not isinstance(run, dict):
+            continue
+        text = f"Continue the proof check on {run.get('source_title') or run.get('source_id')}"
+        details = [str(run.get("run_mode_label") or run.get("run_mode") or "").strip()]
+        if run.get("last_completed_round"):
+            details.append(f"after round {run['last_completed_round']}")
+        details = [item for item in details if item]
+        lines.append(text + (f" ({', '.join(details)})" if details else "") + ".")
+    if not lines:
+        lines.append("Nothing is running, so MOTO simply restarts.")
+    lines.extend(str(note) for note in plan.get("notes") or [] if note)
+    return lines
+
+
+def cmd_restart(args: argparse.Namespace) -> int:
+    instance = resolve_instance(args)
+    client = MotoClient(instance, timeout=30)
+    status = client.get("/api/system/restart")
+    if not isinstance(status, dict):
+        raise CliError("MOTO gave an unexpected answer about Save & Restart.", EXIT_ERROR, status)
+    plan = status.get("plan")
+    summary = "\n".join(f"  - {line}" for line in restart_plan_lines(plan))
+    if args.dry_run:
+        def human(p: dict) -> str:
+            if p.get("restart_pending"):
+                return "A restart is already in progress."
+            text = "Save & Restart would:\n" + summary
+            if not p.get("available"):
+                text += f"\nIt cannot run now: {p.get('unavailable_reason') or 'unavailable'}"
+            return text
+
+        emit(args, status, human)
+        return EXIT_OK
+    if status.get("restart_pending"):
+        raise CliError("A restart is already in progress; check on it with "
+                       f"`{PRIMARY_COMMAND} restart --dry-run` or `{PRIMARY_COMMAND} status`.", EXIT_REJECTED, status)
+    if not status.get("available"):
+        raise CliError(f"Save & Restart is unavailable: {status.get('unavailable_reason') or 'unknown reason'}",
+                       EXIT_REJECTED, status)
+    if not args.yes:
+        raise CliError(
+            "Save & Restart closes MOTO's backend and opens it again, then resumes:\n" + summary
+            + "\nModel calls in progress are sent again (a call that was cut off may still be billed)."
+            + "\nRe-run with --yes to restart.",
+            EXIT_USAGE, status,
+        )
+    try:
+        started = client.post("/api/system/restart", {"confirm": True})
+    except CliError as exc:
+        if isinstance(exc.detail, dict) and "status" in exc.detail:
+            raise  # MOTO answered and refused (409 carries the reason)
+        started = None  # The backend may close before its answer arrives; the restart has probably begun.
+    started = started if isinstance(started, dict) else {}
+    restart_id = started.get("restart_id")
+    old_boot = started.get("boot_id") or status.get("boot_id")
+    if isinstance(started.get("plan"), dict):
+        plan = started["plan"]
+    helper_log = restart_helper_log_path(instance)
+    payload: dict = {
+        "restart_id": restart_id,
+        "old_boot_id": old_boot,
+        "plan": plan,
+        "helper_log": helper_log,
+    }
+    if args.no_wait:
+        payload["waited"] = False
+        emit(args, payload, lambda p: "MOTO is restarting. Check progress with "
+             f"`{PRIMARY_COMMAND} restart --dry-run` or `{PRIMARY_COMMAND} status`.")
+        return EXIT_OK
+
+    poller = MotoClient(instance, timeout=5)
+    latest: dict = {}
+
+    def back_and_resumed() -> bool:
+        nonlocal latest
+        try:
+            current = poller.get("/api/system/restart")
+        except CliError:
+            return False  # not back yet
+        if not isinstance(current, dict) or current.get("boot_id") in (None, old_boot):
+            return False
+        latest = current
+        return (current.get("restore") or {}).get("state") in ("done", "none")
+
+    if not _wait_until(back_and_resumed, args.timeout, RESTART_POLL_SECONDS):
+        helper = (latest.get("last_helper_result") if latest else None) or read_local_helper_result(instance)
+        message = f"MOTO did not come back and finish resuming within {args.timeout:g} seconds."
+        if isinstance(helper, dict) and helper.get("error") and (restart_id is None or helper.get("restart_id") == restart_id):
+            message += f" The restart helper reported: {_short(helper['error'], 300)}."
+        message += " Check the MOTO backend window"
+        message += f" and {helper_log}." if helper_log else " and restart_helper.log in MOTO's log folder."
+        raise CliError(message, EXIT_ERROR, {**payload, "last_status": latest or None, "last_helper_result": helper})
+
+    restore = latest.get("restore") or {}
+    items = [item for item in restore.get("items") or [] if isinstance(item, dict)]
+    failed = [item for item in items if item.get("status") == "failed"]
+    payload.update({
+        "waited": True,
+        "boot_id": latest.get("boot_id"),
+        "restore": restore,
+        "last_helper_result": latest.get("last_helper_result"),
+    })
+    if restore.get("state") == "none" and _restart_plan_has_work(plan):
+        raise CliError("MOTO restarted but did not resume the saved work; start it again yourself "
+                       f"(see `{PRIMARY_COMMAND} status`).", EXIT_ERROR, payload)
+    if failed:
+        lines = "; ".join(f"{item.get('label')}: {_short(item.get('detail'), 200) or 'failed'}" for item in failed)
+        raise CliError(f"MOTO restarted, but some work did not resume: {lines}", EXIT_ERROR, payload)
+
+    def human(p: dict) -> str:
+        resumed = [item for item in items if item.get("status") == "resumed"]
+        # Work kept waiting on purpose rather than resumed or failed.
+        waiting = [item for item in items if item.get("status") not in ("resumed", "failed")]
+        lines: list[str] = []
+        if resumed:
+            lines.append("MOTO restarted and resumed:")
+            lines.extend(f"  - {item.get('label')}" for item in resumed)
+        if waiting:
+            lines.append("Still waiting for you:" if resumed else "MOTO restarted. Still waiting for you:")
+            lines.extend(
+                f"  - {item.get('label')}: {_short(item.get('detail'), 200) or item.get('status')}"
+                for item in waiting
+            )
+        return "\n".join(lines) or "MOTO restarted. Nothing needed resuming."
+
+    emit(args, payload, human)
     return EXIT_OK
 
 
@@ -3008,6 +3228,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  moto autonomous papers --json\n"
             "  moto routes proofs --schema\n"
             "  moto api PATCH /api/proofs/ID/live-context --data @body.json\n"
+            "  moto restart --dry-run --json\n"
+            "  moto restart --yes --json\n"
             "Exit codes: 0 ok, 1 error, 2 usage, 3 not running, 4 rejected by MOTO."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -3032,6 +3254,15 @@ def build_parser() -> argparse.ArgumentParser:
                    "Stop the running workflow (progress is kept), then close MOTO cleanly (backend and app windows).")
     shutdown.add_argument("--wait", type=float, default=120.0, help="Seconds to let workflows finish stopping (default 120).")
     shutdown.add_argument("--force", action="store_true", help="Close immediately without stopping workflows first.")
+    restart = add(
+        "restart", cmd_restart,
+        "Save progress, restart MOTO's backend, and resume the running workflow and proof checks (needs --yes).",
+    )
+    restart.add_argument("--yes", action="store_true", help="Confirm the restart.")
+    restart.add_argument("--dry-run", action="store_true", help="Only show what would resume.")
+    restart.add_argument("--no-wait", action="store_true", help="Return once the restart has started.")
+    restart.add_argument("--timeout", type=float, default=600.0,
+                         help="Seconds to wait for MOTO to come back and resume (default 600).")
     supervise_parser = add(
         "supervise", cmd_supervise,
         "Keep MOTO running unattended: relaunch the backend when it stops or stops answering (needs --yes).",
@@ -3286,6 +3517,8 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Keep running rounds until 10 in a row find nothing (default: one round).")
     proof_check.add_argument("--empty-rounds", type=int, metavar="N",
                              help="With --loop: stop after N rounds in a row find nothing (default 10; 0 = never stop on its own).")
+    proof_check.add_argument("--concurrent", type=int, metavar="N",
+                             help="Proof attempts at once for this check only (default: the saved setting; 0 = no limit).")
     proof_runs = proof_actions.add_parser("runs", parents=[common], help="List recent proof checks.")
     proof_runs.add_argument("--scope", choices=["autonomous", "manual"])
     proof_run = proof_actions.add_parser("run", parents=[common], help="Show one proof check.")

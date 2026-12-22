@@ -23,6 +23,17 @@ vi.mock('../../services/api', () => ({
   },
 }));
 
+vi.mock('../../hooks/useProofCheckRuntime', () => ({
+  isProofRunBusy: () => false,
+  useProofCheckRuntime: () => ({
+    getSourceState: () => null,
+    manualCheckEnabled: false,
+    manualCheckReason: '',
+    queueManualProofCheck: vi.fn(),
+    stopProofRun: vi.fn(),
+  }),
+}));
+
 vi.mock('../../utils/researchRunHistory', () => ({
   buildResearchRunGroups: vi.fn(() => []),
   formatRunPromptPreview: vi.fn((value) => value || 'Unknown run'),

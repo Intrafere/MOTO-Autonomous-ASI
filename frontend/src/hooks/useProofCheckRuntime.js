@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   API_ERROR_KINDS,
   autonomousAPI,
@@ -20,12 +20,75 @@ import { normalizeRoleTemperature } from '../utils/roleTemperature';
 import { normalizeRoleMaxCallSeconds } from '../utils/roleMaxCallTime';
 import { normalizeSuperchargeAcceptanceDepth } from '../utils/superchargeDepth';
 import { isReplayedProofRunActivity } from '../utils/proofRunActivityRecovery';
+import { proofSelectionStartRole } from '../utils/proofRunOverrides';
 
 export {
   MANUAL_AGGREGATOR_PROOF_SOURCE_ID,
   MANUAL_COMPILER_CURRENT_PROOF_SOURCE_ID,
 };
 const PROOF_STATUS_STARTUP_POLL_MS = 30000;
+const SESSION_REFRESH_MIN_INTERVAL_MS = 5000;
+// Events after which the current Autonomous session may be a different one.
+const SESSION_CHANGE_EVENTS = [
+  'auto_research_started',
+  'auto_research_resumed',
+  'director_episode_started',
+];
+
+/**
+ * The current Autonomous session, shared by every proof-check controller on the
+ * page so they agree and ask the backend once. `known` is false until the first
+ * answer; plain cards then claim no run that names a session.
+ */
+const sharedSession = {
+  id: '',
+  known: false,
+  lastRefresh: 0,
+  pending: null,
+  // Bumped by every request; a forced refresh starts its own request, and answers
+  // to requests older than the latest forced one are never published.
+  generation: 0,
+  forcedGeneration: 0,
+  listeners: new Set(),
+};
+
+function publishSharedSession(id) {
+  sharedSession.id = id;
+  sharedSession.known = true;
+  sharedSession.listeners.forEach((listener) => listener({ id, known: true }));
+}
+
+export function refreshSharedSession({ force = false } = {}) {
+  if (typeof autonomousAPI.getCurrentSession !== 'function') {
+    if (!sharedSession.known) publishSharedSession('');
+    return Promise.resolve(sharedSession.id);
+  }
+  // A forced refresh follows a possible session switch, so an answer already on its
+  // way may name the previous session: it never reuses that request.
+  if (sharedSession.pending && !force) return sharedSession.pending;
+  const now = Date.now();
+  if (!force && sharedSession.known && now - sharedSession.lastRefresh < SESSION_REFRESH_MIN_INTERVAL_MS) {
+    return Promise.resolve(sharedSession.id);
+  }
+  sharedSession.lastRefresh = now;
+  const generation = ++sharedSession.generation;
+  if (force) sharedSession.forcedGeneration = generation;
+  const isCurrent = () => generation >= sharedSession.forcedGeneration;
+  const pending = Promise.resolve()
+    .then(() => autonomousAPI.getCurrentSession())
+    .then((session) => {
+      const id = session?.is_active && session?.session_id ? String(session.session_id) : '';
+      if (!isCurrent()) return sharedSession.pending || sharedSession.id;
+      publishSharedSession(id);
+      return id;
+    })
+    .catch(() => (isCurrent() ? sharedSession.id : (sharedSession.pending || sharedSession.id)))
+    .finally(() => {
+      if (sharedSession.pending === pending) sharedSession.pending = null;
+    });
+  sharedSession.pending = pending;
+  return pending;
+}
 
 function inferProofScope(sourceType, sourceId, requestedScope = null) {
   if (requestedScope) return requestedScope;
@@ -116,9 +179,63 @@ export function isProofRunBusy(run) {
   return Boolean(run && !NON_BUSY_PROOF_RUN_STATUSES.has(String(run.status || 'unknown')));
 }
 
-export function selectSourceProofRun(runs, sourceKey, preferredProofRunId = null) {
+/**
+ * Split an Autonomous `{session_id}:{item_id}` source ID (a brainstorm or paper of
+ * one particular session, such as an earlier 24/7 Director episode), or null.
+ */
+export function splitSessionSourceId(sourceId) {
+  const text = String(sourceId || '');
+  const separator = text.indexOf(':');
+  if (separator <= 0 || separator === text.length - 1) return null;
+  return { sessionId: text.slice(0, separator), itemId: text.slice(separator + 1) };
+}
+
+/**
+ * Which proof runs belong to one source card.
+ *
+ * Every Autonomous session numbers its brainstorms and papers from 1, so a plain
+ * ID such as `topic_001` names a different brainstorm in each session. A check
+ * started on a current-session card is queued under the plain ID and reports its
+ * session as its `run_id`. So:
+ * - a plain Autonomous card shows only runs of the current session (when known);
+ * - a `{session_id}:{item_id}` card also shows plain-ID runs started while that
+ *   session was current.
+ */
+export function proofRunSourceMatcher({
+  scope,
+  sourceType,
+  sourceId,
+  currentSessionId = '',
+  currentSessionKnown = true,
+}) {
+  const resolvedScope = inferProofScope(sourceType, sourceId, scope);
+  const sourceKey = buildProofSourceKey(resolvedScope, sourceType, sourceId);
+  if (resolvedScope !== 'autonomous') {
+    return (run) => run?.source_key === sourceKey;
+  }
+  const sessionSource = splitSessionSourceId(sourceId);
+  if (sessionSource) {
+    const plainKey = buildProofSourceKey(resolvedScope, sourceType, sessionSource.itemId);
+    return (run) => run?.source_key === sourceKey
+      || (run?.source_key === plainKey && run.run_id === sessionSource.sessionId);
+  }
+  if (!currentSessionKnown) {
+    // Until the current session is known, a run naming a session may be another one's.
+    return (run) => run?.source_key === sourceKey && !run.run_id;
+  }
+  if (!currentSessionId) {
+    return (run) => run?.source_key === sourceKey;
+  }
+  return (run) => run?.source_key === sourceKey
+    && (!run.run_id || run.run_id === currentSessionId);
+}
+
+export function selectSourceProofRun(runs, sourceKeyOrMatcher, preferredProofRunId = null) {
+  const matches = typeof sourceKeyOrMatcher === 'function'
+    ? sourceKeyOrMatcher
+    : (run) => run?.source_key === sourceKeyOrMatcher;
   const matchingRuns = Object.values(runs || {})
-    .filter((run) => run?.source_key === sourceKey)
+    .filter((run) => matches(run))
     .sort((a, b) => (
       Number(b.lifecycle_generation || 0) - Number(a.lifecycle_generation || 0)
       || String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
@@ -320,6 +437,10 @@ export function buildCurrentProofRuntimeConfig() {
       validator,
       assistant,
       proof_competition: competitionFromAutonomousConfig(config),
+      // Saved model that selects proofs; blank lets Rigor & Proofs select them.
+      ...(proofSelectionStartRole(config.proof_selection) ? {
+        selection: proofSelectionStartRole(config.proof_selection),
+      } : {}),
     };
   } catch (error) {
     console.warn('Failed to build current proof runtime config:', error);
@@ -434,6 +555,35 @@ export function useProofCheckRuntime() {
   const [queuedChecks, setQueuedChecks] = useState({});
   const [proofRuns, setProofRuns] = useState({});
   const [runDiscoveryError, setRunDiscoveryError] = useState('');
+  // The Autonomous session current cards belong to ('' when none).
+  const [currentSession, setCurrentSession] = useState(() => ({
+    id: sharedSession.id,
+    known: sharedSession.known,
+  }));
+  const currentSessionRef = useRef(currentSession);
+  currentSessionRef.current = currentSession;
+
+  useEffect(() => {
+    const listener = (next) => setCurrentSession(next);
+    sharedSession.listeners.add(listener);
+    setCurrentSession({ id: sharedSession.id, known: sharedSession.known });
+    return () => {
+      sharedSession.listeners.delete(listener);
+    };
+  }, []);
+
+  const refreshCurrentSession = useCallback(
+    (options) => refreshSharedSession(options),
+    [],
+  );
+
+  useEffect(() => {
+    const handleSessionChange = () => refreshSharedSession({ force: true });
+    SESSION_CHANGE_EVENTS.forEach((eventName) => websocket.on(eventName, handleSessionChange));
+    return () => {
+      SESSION_CHANGE_EVENTS.forEach((eventName) => websocket.off(eventName, handleSessionChange));
+    };
+  }, []);
 
   const rememberRun = useCallback((runLike, fallback = {}) => {
     let incoming;
@@ -477,16 +627,30 @@ export function useProofCheckRuntime() {
       sourceType,
       sourceId,
     });
-    response.runs.forEach((run) => rememberRun(run));
-    if (response.ambiguous && !response.preferred_proof_run_id) {
+    const remembered = response.runs.map((run) => rememberRun(run)).filter(Boolean);
+    // A plain ID names a different source in each Autonomous session: only this
+    // card's runs may be adopted.
+    const session = currentSessionRef.current;
+    const matches = proofRunSourceMatcher({
+      scope: resolvedScope,
+      sourceType,
+      sourceId,
+      currentSessionId: session.id,
+      currentSessionKnown: session.known,
+    });
+    const ownRuns = remembered.filter((run) => matches(run));
+    const preferredRun = response.preferred_proof_run_id
+      ? ownRuns.find((run) => run.proof_run_id === response.preferred_proof_run_id)
+      : null;
+    if (!preferredRun && response.ambiguous && ownRuns.length > 1) {
       throw new Error(
         'Multiple proof runs match this source and no authoritative run could be selected. Refresh proof runs before starting another.',
       );
     }
-    const preferred = response.preferred_proof_run_id
-      ? response.runs.find((run) => run.proof_run_id === response.preferred_proof_run_id)
-      : response.runs[0];
-    return preferred || null;
+    return preferredRun || selectSourceProofRun(
+      Object.fromEntries(ownRuns.map((run) => [run.proof_run_id, run])),
+      matches,
+    );
   }, [rememberRun]);
 
   const refreshProofStatus = useCallback(async () => {
@@ -504,12 +668,14 @@ export function useProofCheckRuntime() {
   useEffect(() => {
     refreshProofStatus();
     discoverProofRuns();
-  }, [discoverProofRuns, refreshProofStatus]);
+    refreshCurrentSession();
+  }, [discoverProofRuns, refreshCurrentSession, refreshProofStatus]);
 
   useEffect(() => {
     const handleRefresh = () => {
       refreshProofStatus();
       discoverProofRuns();
+      refreshCurrentSession();
     };
     const handleOnline = () => discoverProofRuns();
 
@@ -522,7 +688,7 @@ export function useProofCheckRuntime() {
       window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleRefresh);
     };
-  }, [discoverProofRuns, refreshProofStatus]);
+  }, [discoverProofRuns, refreshCurrentSession, refreshProofStatus]);
 
   useEffect(() => {
     const shouldPollProofStatus = (
@@ -543,6 +709,15 @@ export function useProofCheckRuntime() {
       if (isReplayedProofRunActivity(data)) return;
       const proofRunId = data.proof_run_id;
       if (!proofRunId) return;
+      if (
+        data.scope === 'autonomous'
+        && data.run_id
+        && data.run_id !== currentSessionRef.current.id
+      ) {
+        // A run of another session: the current session may have changed, so look
+        // again (shared and throttled: old-episode runs keep sending events).
+        refreshCurrentSession();
+      }
       if (data.source_type && data.source_id) {
         const sourceKey = buildSourceKey(data.source_type, data.source_id, data.scope);
         if (data.status && data.status !== 'queued') {
@@ -575,6 +750,13 @@ export function useProofCheckRuntime() {
         const next = mergeProofRun(current, {
           ...(current || {}),
           ...data,
+          // Proof-stage events name the source as stored in its session's proof
+          // store (a plain topic ID); the run keeps the identity it was queued with.
+          ...(current?.source_key ? {
+            source_type: current.source_type,
+            source_id: current.source_id,
+            source_key: current.source_key,
+          } : {}),
           proof_run_id: proofRunId,
           lifecycle_generation: eventGeneration || current?.lifecycle_generation || 1,
           status: data.status || current?.status || 'running',
@@ -591,11 +773,14 @@ export function useProofCheckRuntime() {
     return () => {
       PROOF_RUN_EVENTS.forEach((eventName) => websocket.off(eventName, reconcileRunEvent));
     };
-  }, [rememberRun]);
+  }, [refreshCurrentSession, rememberRun]);
 
   useEffect(() => {
+    // Events of a registered proof run update that run (above), keyed by the source
+    // it was queued with; these source-keyed states cover only unregistered checks.
+    const isRegisteredRunEvent = (data) => Boolean(data?.proof_run_id);
     const unsubscribeStarted = websocket.on('proof_check_started', (data) => {
-      if (isReplayedProofRunActivity(data)) return;
+      if (isReplayedProofRunActivity(data) || isRegisteredRunEvent(data)) return;
       const sourceKey = buildSourceKey(data.source_type, data.source_id, data.scope);
       setActiveChecks((prev) => ({
         ...prev,
@@ -615,7 +800,7 @@ export function useProofCheckRuntime() {
     });
 
     const unsubscribeCandidates = websocket.on('proof_check_candidates_found', (data) => {
-      if (isReplayedProofRunActivity(data)) return;
+      if (isReplayedProofRunActivity(data) || isRegisteredRunEvent(data)) return;
       const sourceKey = buildSourceKey(data.source_type, data.source_id, data.scope);
       setActiveChecks((prev) => ({
         ...prev,
@@ -627,7 +812,7 @@ export function useProofCheckRuntime() {
     });
 
     const unsubscribeNoCandidates = websocket.on('proof_check_no_candidates', (data) => {
-      if (isReplayedProofRunActivity(data)) return;
+      if (isReplayedProofRunActivity(data) || isRegisteredRunEvent(data)) return;
       const sourceKey = buildSourceKey(data.source_type, data.source_id, data.scope);
       setActiveChecks((prev) => ({
         ...prev,
@@ -678,8 +863,11 @@ export function useProofCheckRuntime() {
     scope = null,
     runMode = 'one_round',
     proofModelOverride = null,
+    selectionModelOverride = null,
     validatorModelOverride = null,
+    restartMasterProofs = false,
     noDiscoveryRoundLimit = null,
+    maxParallelCandidates = null,
   }) => {
     const resolvedScope = inferProofScope(sourceType, sourceId, scope);
     const sourceKey = buildSourceKey(sourceType, sourceId, resolvedScope);
@@ -699,8 +887,11 @@ export function useProofCheckRuntime() {
         runMode,
         proofRuntimeConfig: isProofRuntimeConfigComplete(proofRuntimeConfig) ? proofRuntimeConfig : null,
         proofModelOverride,
+        selectionModelOverride,
         validatorModelOverride,
+        restartMasterProofs,
         noDiscoveryRoundLimit,
+        maxParallelCandidates,
       });
       rememberRun(run);
       return run;
@@ -724,7 +915,13 @@ export function useProofCheckRuntime() {
 
   const getSourceState = useCallback((sourceType, sourceId, scope = null) => {
     const sourceKey = buildSourceKey(sourceType, sourceId, scope);
-    const run = selectSourceProofRun(proofRuns, sourceKey);
+    const run = selectSourceProofRun(proofRuns, proofRunSourceMatcher({
+      scope,
+      sourceType,
+      sourceId,
+      currentSessionId: currentSession.id,
+      currentSessionKnown: currentSession.known,
+    }));
     if (run) {
       return {
         ...run,
@@ -742,7 +939,7 @@ export function useProofCheckRuntime() {
       };
     }
     return null;
-  }, [activeChecks, proofRuns, queuedChecks]);
+  }, [activeChecks, currentSession, proofRuns, queuedChecks]);
 
   const isSourceBusy = useCallback((sourceType, sourceId) => {
     const state = getSourceState(sourceType, sourceId);

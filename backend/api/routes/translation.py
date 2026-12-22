@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
+from backend.api.provider_failure_reset import defer_provider_failure_reset
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.runtime_settings import RuntimeSettingsError
 from backend.shared.translation.discovery import TITLE_MAX_CHARS
@@ -496,6 +497,8 @@ async def put_translation_settings(settings: AutoTranslateSettings) -> Dict[str,
 @router.post("/control", response_model=TranslationStatusEnvelope)
 async def post_translation_control(request: TranslationControlRequest) -> Dict[str, Any]:
     """Apply a control action; ``translate_all`` is 422 while translation is off."""
+    if request.action in {"enable", "resume", "retry"}:
+        defer_provider_failure_reset(f"translation_{request.action}")
     try:
         status = await translation_service.control(request.action)
     except ValueError as exc:

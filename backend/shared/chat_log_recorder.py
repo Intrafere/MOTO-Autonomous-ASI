@@ -24,6 +24,7 @@ import inspect
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import uuid
@@ -222,6 +223,22 @@ def request_snapshot(call_kwargs: Dict[str, Any]) -> Dict[str, Any]:
     return request
 
 
+def _folder_size(folder: Path) -> int:
+    """Total size of the files in a run folder.
+
+    A running run keeps writing (artifact temp files appear and are renamed), so
+    a file that disappears between listing and measuring is skipped, never an error.
+    """
+    total = 0
+    for directory, _subfolders, files in os.walk(folder):
+        for name in files:
+            try:
+                total += os.stat(os.path.join(directory, name)).st_size
+            except OSError:
+                continue
+    return total
+
+
 class ChatLogRecorder:
     """Append-only per-run records under ``<data root>/chat_logs``."""
 
@@ -410,17 +427,20 @@ class ChatLogRecorder:
                     info = {}
                 model_calls = lean_checks = 0
                 first = last = None
-                with events.open("r", encoding="utf-8") as handle:
-                    for line in handle:
-                        if '"kind": "model_call"' in line:
-                            model_calls += 1
-                        elif '"kind": "lean_check"' in line:
-                            lean_checks += 1
-                        match = re.search(r'"started_at": "([^"]+)"', line)
-                        if match:
-                            first = first or match.group(1)
-                            last = match.group(1)
-                size = sum(path.stat().st_size for path in run_dir.rglob("*") if path.is_file())
+                try:
+                    with events.open("r", encoding="utf-8", errors="replace") as handle:
+                        for line in handle:
+                            if '"kind": "model_call"' in line:
+                                model_calls += 1
+                            elif '"kind": "lean_check"' in line:
+                                lean_checks += 1
+                            match = re.search(r'"started_at": "([^"]+)"', line)
+                            if match:
+                                first = first or match.group(1)
+                                last = match.group(1)
+                except OSError:
+                    continue
+                size = _folder_size(run_dir)
                 runs.append(
                     {
                         "workflow_mode": str(info.get("workflow_mode") or mode_dir.name),
@@ -534,6 +554,15 @@ def axiom_audit_argument(client, arguments):
     return source, (
         "Lean ran an audit copy of this source: `import Lean` first (unless the file starts with "
         "`module`/`prelude`) and Lean's axiom report command appended, with a one-time marker."
+    )
+
+
+def hypothesis_probe_argument(client, arguments):
+    source, _ = lean_code_argument(client, arguments)
+    return source, (
+        "Lean ran a probe copy of this source: `import Lean` first (unless the file starts with "
+        "`module`/`prelude`) and a command appended that tries to prove the hypotheses of "
+        f"`{arguments.get('theorem_name') or ''}` contradictory, with a one-time marker."
     )
 
 

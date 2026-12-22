@@ -49,6 +49,7 @@ Schema version: 2.
 | `proof_framing.allowed_outputs_gate` | passed | uncovered | uncovered | uncovered |
 | `proof_loop.automatic_round_policy_preserved` | passed | uncovered | passed | uncovered |
 | `proof_loop.continuous_explicit_ownership` | passed | passed | uncovered | uncovered |
+| `proof_novelty.collapsed_hypotheses_stored_not_novel` | passed | uncovered | uncovered | uncovered |
 | `proof_novelty.group_atomic_same_run` | passed | uncovered | uncovered | uncovered |
 | `proof_pruning.artifacts_and_future_memory_preserved` | passed | uncovered | uncovered | uncovered |
 | `proof_pruning.commit_lifecycle_fenced` | passed | uncovered | passed | uncovered |

@@ -136,6 +136,7 @@ PLAN2_INVARIANT_IDS = {
     "leanoj.parent_control_generation_fences_children",
     "model_output.contract_failure_not_semantic",
     "model_output.normalizations_visible_and_guarded",
+    "proof_novelty.collapsed_hypotheses_stored_not_novel",
     "live_activity.provider_retry_each_wait_visible",
     "live_activity.provider_retry_identity_stable",
     "live_activity.provider_retry_secret_safe",
@@ -353,6 +354,7 @@ SCENARIOS_BY_INVARIANT = {
             "leanoj.parent_control_generation_fences_children",
             "model_output.contract_failure_not_semantic",
             "model_output.normalizations_visible_and_guarded",
+            "proof_novelty.collapsed_hypotheses_stored_not_novel",
         )
     },
 }
@@ -545,6 +547,7 @@ def _make_invariant_violation(model: WorkflowModel, invariant_id: str) -> None:
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
         "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel",
     }:
         model.law_observations.add(invariant_id)
         model.law_violations.add(invariant_id)

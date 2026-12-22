@@ -31,7 +31,7 @@ class SystemMemoryTests(unittest.TestCase):
             with mock.patch.object(system_memory, "_is_windows", return_value=False):
                 snapshot = system_memory_snapshot(meminfo_path=meminfo)
 
-        self.assertEqual(snapshot, MemorySnapshot(4096000 * 1024, 16384000 * 1024, "physical"))
+        self.assertEqual(snapshot, MemorySnapshot(4096000 * 1024, 16384000 * 1024, "physical", 4096000 * 1024))
         self.assertIn("available", describe_memory_snapshot(snapshot))
 
     def test_unreadable_platform_data_returns_none(self) -> None:

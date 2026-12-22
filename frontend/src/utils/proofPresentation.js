@@ -101,6 +101,31 @@ export function formatMasterProofBadge(proof = {}) {
   return count > 0 ? `Master proof · ${count} ${count === 1 ? 'step' : 'steps'}` : 'Master proof';
 }
 
+// Whether a conditional proof's hypotheses can actually hold, from the post-Lean
+// novelty review (and the Lean contradiction probe). Unconditional, missing, or
+// unclassified statuses return null: those proofs get no label.
+const HYPOTHESIS_STATUS_PRESENTATION = Object.freeze({
+  shown_live: { label: 'Conditional: hypotheses shown to hold', tone: 'live' },
+  unverified: { label: 'Conditional: hypotheses not shown to hold', tone: 'unverified' },
+  reduces_to_solved: { label: 'Hypotheses reduce to a solved case', tone: 'collapsed' },
+  contradictory: { label: 'Hypotheses contradict each other', tone: 'collapsed' },
+});
+
+export function classifyProofHypothesisStatus(proof = {}) {
+  const status = String(proof?.hypothesis_status || '').trim().toLowerCase();
+  const presentation = HYPOTHESIS_STATUS_PRESENTATION[status];
+  if (!presentation) return null;
+  const provedByLean = status === 'contradictory'
+    && String(proof?.hypothesis_probe || '').trim().toLowerCase() === 'contradictory';
+  return {
+    status,
+    label: provedByLean ? `${presentation.label} (proved by Lean)` : presentation.label,
+    tone: presentation.tone,
+    provedByLean,
+    reason: String(proof?.hypothesis_status_reason || '').trim(),
+  };
+}
+
 export function classifyProofNovelty(proof = {}) {
   const category = String(proof.novelty_tier || '').trim().toLowerCase();
   return {
@@ -237,6 +262,7 @@ export const PROOF_TRANSLATION_FIELDS = Object.freeze([
   'formal_sketch',
   'novelty_reasoning',
   'novelty_group_claim',
+  'hypothesis_status_reason',
 ]);
 
 export function getProofTranslationParts(proof = {}, fields = PROOF_TRANSLATION_FIELDS) {

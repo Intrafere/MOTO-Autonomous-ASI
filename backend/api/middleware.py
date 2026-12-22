@@ -23,6 +23,8 @@ from backend.api.proxy_auth import (
     validate_proxy_headers,
 )
 from backend.shared.config import system_config
+from backend.api.provider_failure_reset import run_deferred_resets
+from backend.shared.user_action_scope import begin_user_request, end_user_request
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,54 @@ def _origin_from_url(value: str) -> str:
     if not parsed.scheme or not parsed.netloc:
         return ""
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+# Requests that start, stop, clear or restart work.  Each one is logged with the
+# client that sent it, so an unexpected stop or start can be traced afterwards.
+CONTROL_REQUEST_RE = re.compile(
+    r"^/api/(?:"
+    r"(?:aggregator|compiler|auto-research|leanoj)/(?:start|stop|clear|force-[a-z-]+|skip-brainstorm)"
+    r"|auto-research/director/(?:control|options)"
+    r"|auto-research/direct-answer/finish"
+    r"|proofs/check"
+    r"|proofs/runs/[^/]+/stop"
+    r"|system/restart"
+    r")$"
+)
+CLIENT_PROCESS_HEADER = "X-Moto-Client-Process"
+_CLIENT_TEXT_LIMIT = 160
+_UNSAFE_CLIENT_TEXT_RE = re.compile(r"[^\x20-\x7e]")
+
+
+def _client_text(value: str) -> str:
+    """Printable, bounded copy of a client-supplied header for the log."""
+    return _UNSAFE_CLIENT_TEXT_RE.sub("?", value or "")[:_CLIENT_TEXT_LIMIT]
+
+
+def describe_request_client(headers, client_host: str = "") -> str:
+    """Name the kind of client behind a request: moto CLI, browser tab or other program."""
+    user_agent = _client_text(headers.get("user-agent", ""))
+    process = _client_text(headers.get(CLIENT_PROCESS_HEADER, ""))
+    referer = urlparse(headers.get("referer", "") or "")
+    if user_agent.startswith("moto-cli"):
+        kind = "moto CLI"
+    elif user_agent.startswith("Mozilla/"):
+        kind = "browser tab"
+    else:
+        kind = "other program"
+    parts = [kind]
+    if process:
+        parts.append(process)
+    if kind == "browser tab" and referer.netloc:
+        parts.append(f"page {_client_text(referer.netloc + referer.path)}")
+    if client_host:
+        parts.append(f"from {_client_text(client_host)}")
+    parts.append(f"user agent {user_agent or '(none)'}")
+    return ", ".join(parts)
+
+
+def _is_control_request(method: str, path: str) -> bool:
+    return (method or "").upper() == "POST" and bool(CONTROL_REQUEST_RE.fullmatch(path or ""))
 
 
 def _log_desktop_auth_rejection(request: Request, exc: ProxyAuthError) -> None:
@@ -247,7 +297,33 @@ def setup_middleware(app: FastAPI) -> None:
                 _log_desktop_auth_rejection(request, exc)
                 return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
-        return await call_next(request)
+        path = routed_path(request.scope)
+        user_request = begin_user_request()
+        try:
+            if not _is_control_request(request.method, path):
+                response = await call_next(request)
+                await run_deferred_resets(user_request[0].after_success, response.status_code)
+                return response
+            client = describe_request_client(
+                request.headers,
+                request.client.host if request.client else "",
+            )
+            try:
+                response = await call_next(request)
+            except Exception:
+                logger.info("Control request %s %s from %s failed", request.method, path, client)
+                raise
+            await run_deferred_resets(user_request[0].after_success, response.status_code)
+        finally:
+            end_user_request(user_request)
+        logger.info(
+            "Control request %s %s from %s answered %s",
+            request.method,
+            path,
+            client,
+            response.status_code,
+        )
+        return response
 
     @app.exception_handler(Exception)
     async def uncaught_error_response(request: Request, exc: Exception):

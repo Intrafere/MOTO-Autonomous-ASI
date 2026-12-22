@@ -281,7 +281,7 @@ export default function StartupProviderSetupModal({
         )}
 
         <p style={{ color: '#aaa', lineHeight: '1.55', marginTop: '1rem', marginBottom: 0 }}>
-          After setup, open <strong>Autonomous Model Selection &amp; Settings</strong> to pick your saved team
+          After setup, open <strong>Select Your Models: Settings</strong> to pick your saved team
           profile or switch to any built-in default profile.
         </p>
             </div>

@@ -14,7 +14,6 @@ const STATUS_LABELS = {
   running: 'Researching',
   consulting: 'Reviewing progress',
   waiting: 'Next episode starting soon',
-  repair_wait: 'Waiting for a provider or setup fix',
   solved: 'Goal solved',
   stopped: 'Stopped',
 };
@@ -98,7 +97,7 @@ export default function DirectorCard({ director, onOpenSolution }) {
 
   const state = latest || director;
   const waitingUntil = state?.waiting_until;
-  const waiting = state?.status === 'waiting' || state?.status === 'repair_wait';
+  const waiting = state?.status === 'waiting';
 
   useEffect(() => {
     if (!waiting || !waitingUntil) {
@@ -110,7 +109,9 @@ export default function DirectorCard({ director, onOpenSolution }) {
     return () => clearInterval(timer);
   }, [waiting, waitingUntil]);
 
-  if (!state || (!state.enabled && !state.solved)) return null;
+  // A Director that stopped for the user's repair stays visible so its next step is clear.
+  const stoppedForRepair = state?.status === 'stopped' && state?.stopped_reason === 'repair_required';
+  if (!state || (!state.enabled && !state.solved && !stoppedForRepair)) return null;
 
   const solved = Boolean(state.solved);
   const controllable = state.enabled && !solved && state.status !== 'stopped';
@@ -194,8 +195,13 @@ export default function DirectorCard({ director, onOpenSolution }) {
       )}
       {remaining !== null && (
         <div className="director-card__line" role="timer">
-          {state.status === 'repair_wait' ? 'Trying again in ' : 'Next episode in '}
-          {formatCountdown(remaining)}
+          Next episode in {formatCountdown(remaining)}
+        </div>
+      )}
+      {stoppedForRepair && (
+        <div className="director-card__line" role="status">
+          Stopped for your repair: fix the failing model or setting in Settings, then press
+          Start with the 24/7 Director on to continue this episode.
         </div>
       )}
       {state.stop_after_episode && controllable && (

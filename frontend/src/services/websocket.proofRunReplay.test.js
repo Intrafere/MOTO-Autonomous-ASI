@@ -47,6 +47,7 @@ describe('WebSocket proof-run activity replay', () => {
     const socket = FakeWebSocket.instances[0];
     socket.receive('proof_candidate_list_review_rejected', rejection(1));
     socket.receive('proof_candidate_list_review_rejected', rejection(1));
+    websocket.flushMessages();
     expect(received.map((data) => data.list_attempt)).toEqual([1]);
 
     const api = {
@@ -79,6 +80,7 @@ describe('WebSocket proof-run activity replay', () => {
     // A late live copy of a replayed event is not shown twice.
     socket.receive('proof_candidate_list_review_rejected', rejection(3));
     socket.receive('proof_candidate_list_review_rejected', rejection(4));
+    websocket.flushMessages();
     expect(received.map((data) => data.list_attempt)).toEqual([1, 2, 3, 4]);
     uninstall();
   });
@@ -87,6 +89,7 @@ describe('WebSocket proof-run activity replay', () => {
     const first = await import('./websocket');
     await first.websocket.connect();
     FakeWebSocket.instances[0].receive('proof_candidate_list_review_rejected', rejection(1));
+    first.websocket.flushMessages();
 
     // A new tab: fresh modules and no session storage, same browser storage.
     vi.resetModules();

@@ -346,5 +346,48 @@ class ProofRoundDriverTests(unittest.IsolatedAsyncioTestCase):
             ["Round 3:", "Round 4:", "Round 5:", "Round 6:", "Round 7:"],
         )
 
+    async def test_round_memory_observer_sees_each_change(self):
+        observed = []
+
+        async def reserve(*_args):
+            return "owner-token"
+
+        async def release(*_args):
+            return None
+
+        async def execute(index, _trigger, _prior_results, _token):
+            if index == 3:
+                return "stopped", None
+            return "completed", SimpleNamespace(
+                verified_count=0,
+                total_candidates=1,
+                novel_count=0,
+                results=[
+                    SimpleNamespace(success=False, theorem_statement=f"Target {index}")
+                ],
+                had_error=False,
+            )
+
+        driver = ProofRoundDriver(
+            policy=ContinuousPruningPolicy(),
+            source_type="brainstorm",
+            source_id="topic-1",
+            base_trigger="manual",
+            execute_round=execute,
+            should_stop=lambda: False,
+            reserve_source=reserve,
+            release_source=release,
+            initial_round_memory=["Round 0: restored"],
+            round_memory_observer=observed.append,
+        )
+
+        self.assertEqual(await driver.run(), "stopped")
+        self.assertEqual(len(observed), 2)
+        self.assertEqual(observed[0][0], "Round 0: restored")
+        self.assertTrue(observed[0][1].startswith("Round 1:"))
+        self.assertEqual(len(observed[1]), 3)
+        self.assertTrue(observed[1][2].startswith("Round 2:"))
+        self.assertTrue(all(isinstance(entry, tuple) for entry in observed))
+
 if __name__ == "__main__":
     unittest.main()

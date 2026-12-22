@@ -6,6 +6,10 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
 
+from backend.api.provider_failure_reset import (
+    defer_provider_failure_reset,
+    reset_provider_failures_for_user_action,
+)
 from backend.aggregator.core.coordinator import coordinator
 from backend.autonomous.core.autonomous_coordinator import autonomous_coordinator
 from backend.autonomous.memory.proof_database import proof_database
@@ -229,6 +233,8 @@ def _sort_leanoj_proofs(proofs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _get_start_conflict() -> Optional[str]:
+    if workflow_start_guard.start_block_reason:
+        return workflow_start_guard.start_block_reason
     if workflow_start_guard.active_owner:
         if workflow_start_guard.active_owner == LEANOJ_WORKFLOW_OWNER:
             return "Proof Solver is already running"
@@ -292,6 +298,7 @@ async def start_leanoj(request: LeanOJStartRequest):
             _validate_start_role_limits(request)
             await require_embedding_provider_ready()
             resumed = await leanoj_coordinator.resume_or_initialize(request)
+            await reset_provider_failures_for_user_action("leanoj_start")
             try:
                 commit_leanoj_workflow_lease()
                 if not leanoj_coordinator.start_in_background():
@@ -326,6 +333,7 @@ async def start_leanoj(request: LeanOJStartRequest):
 async def stop_leanoj():
     """Stop the active Proof Solver run."""
     async with workflow_start_guard.reserve():
+        defer_provider_failure_reset("leanoj_stop")
         try:
             await leanoj_coordinator.stop()
             await assistant_proof_search_coordinator.stop_all(
@@ -351,6 +359,7 @@ async def clear_leanoj(confirm: bool = False):
     if not confirm:
         raise HTTPException(status_code=400, detail="Confirmation required. Use ?confirm=true to clear Proof Solver progress.")
     async with workflow_start_guard.reserve():
+        defer_provider_failure_reset("leanoj_clear")
         try:
             await leanoj_coordinator.clear()
             await assistant_proof_search_coordinator.stop_all(

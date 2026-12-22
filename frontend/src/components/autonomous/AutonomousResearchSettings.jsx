@@ -59,7 +59,10 @@ import {
   subscribeToProofSettings,
 } from '../../utils/proofRuntimeSettings';
 import RawSettingsEditor from '../RawSettingsEditor';
+import ProofSelectionSettings from './ProofSelectionSettings';
+import { normalizeProofSelection } from '../../utils/proofRunOverrides';
 import { readBooleanStorage } from '../../utils/safeStorage';
+import { migrateStoredRecommendedModels } from '../../utils/recommendedModelMigration';
 import './AutonomousResearch.css';
 import '../settings-common.css';
 
@@ -87,6 +90,7 @@ const ModelSelector = ({
   temperatureVariant = 0,
   section = 'main',
   roleName = '',
+  modelInvalid = false,
   lmStudioModels,
   openRouterModels,
   cloudProviders,
@@ -235,6 +239,8 @@ const ModelSelector = ({
           value={modelId || ''}
           onChange={(e) => onModelChange(e.target.value)}
           disabled={isRunning}
+          className={modelInvalid ? 'settings-field--invalid' : undefined}
+          aria-invalid={modelInvalid || undefined}
         >
           <option value="">Select model...</option>
           {selectedModelMissing && (
@@ -321,7 +327,10 @@ const RoleConfig = ({
   lmStudioEnabled,
   showProofStrengthBadge = false,
   disabled = false,
+  issueFields = null,
 }) => {
+  const modelInvalid = Boolean(issueFields?.has('model'));
+  const limitsInvalid = Boolean(issueFields?.has('limits'));
   const storedProvider = localConfig[`${rolePrefix}_provider`] || '';
   const provider = lmStudioEnabled ? storedProvider : 'openrouter';
   const modelId = localConfig[`${rolePrefix}_model`] || '';
@@ -337,7 +346,7 @@ const RoleConfig = ({
 
   return (
     <div
-      className={`submitter-config-section${provider === 'openrouter' ? ' role-config-card--openrouter-orange' : ''}`}
+      className={`submitter-config-section${provider === 'openrouter' ? ' role-config-card--openrouter-orange' : ''}${issueFields ? ' role-config-card--invalid' : ''}`}
       aria-disabled={disabled}
       style={disabled ? { opacity: 0.55, pointerEvents: 'none' } : undefined}
     >
@@ -359,6 +368,7 @@ const RoleConfig = ({
         selector={(
           <ModelSelector
             roleName={typeof title === 'string' ? title : ''}
+            modelInvalid={modelInvalid}
             provider={provider}
             modelId={modelId}
             openrouterProv={openrouterProv}
@@ -392,6 +402,8 @@ const RoleConfig = ({
             onChange={(e) => handleChange(`${rolePrefix}_context_window`, e.target.value)}
             onBlur={(e) => handleNumericBlur(`${rolePrefix}_context_window`, e.target.value)}
             disabled={isRunning || disabled}
+            className={limitsInvalid ? 'settings-field--invalid' : undefined}
+            aria-invalid={limitsInvalid || undefined}
             min={4096}
             max={50000000}
             step={1024}
@@ -407,6 +419,8 @@ const RoleConfig = ({
             onChange={(e) => handleChange(`${rolePrefix}_max_tokens`, e.target.value)}
             onBlur={(e) => handleNumericBlur(`${rolePrefix}_max_tokens`, e.target.value)}
             disabled={isRunning || disabled}
+            className={limitsInvalid ? 'settings-field--invalid' : undefined}
+            aria-invalid={limitsInvalid || undefined}
             min={1000}
             max={50000000}
             step={1000}
@@ -540,7 +554,22 @@ const AutonomousResearchSettings = ({
   credentialStatusRefreshToken = 0,
   isRunning,
   developerModeEnabled = false,
+  settingsIssues = null,
+  settingsIssueRequest = 0,
 }) => {
+  // Roles Start refused, by settings role key -> fields to fix (model, limits).
+  const issueFieldsByRole = new Map();
+  (settingsIssues?.roleIssues || []).forEach(({ role, field }) => {
+    if (!issueFieldsByRole.has(role)) issueFieldsByRole.set(role, new Set());
+    issueFieldsByRole.get(role).add(field);
+  });
+  const settingsRootRef = useRef(null);
+  useEffect(() => {
+    if (!settingsIssueRequest) return;
+    const root = settingsRootRef.current;
+    const target = root?.querySelector('.role-config-card--invalid') || root?.querySelector('.settings-issues-banner');
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+  }, [settingsIssueRequest]);
   // Models and OpenRouter state
   const [lmStudioModels, setLmStudioModels] = useState(models || []);
   const [openRouterModels, setOpenRouterModels] = useState([]);
@@ -696,7 +725,8 @@ const AutonomousResearchSettings = ({
   // Check OpenRouter key status and fetch models on mount
   useEffect(() => {
     const init = async () => {
-      // Load user profiles from localStorage
+      // Load user profiles from localStorage (after moving them off retired models)
+      migrateStoredRecommendedModels();
       const savedProfiles = localStorage.getItem(AUTONOMOUS_PROFILES_STORAGE_KEY);
       if (savedProfiles) {
         try {
@@ -942,6 +972,11 @@ const AutonomousResearchSettings = ({
     if (!isLoadedFromStorage) return;
     onConfigChange({ proof_competition: normalizeProofCompetition(localConfig.proof_competition) });
   }, [isLoadedFromStorage, localConfig.proof_competition]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!isLoadedFromStorage) return;
+    onConfigChange({ proof_selection: normalizeProofSelection(localConfig.proof_selection) });
+  }, [isLoadedFromStorage, localConfig.proof_selection]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Update LM Studio models when prop changes
   useEffect(() => {
@@ -1842,7 +1877,15 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
       <HighlightedModelsSidebar />
 
       {/* Main Content Area */}
-      <div className="autonomous-settings">
+      <div className="autonomous-settings" ref={settingsRootRef}>
+      {settingsIssues?.errors?.length > 0 && (
+        <div className="settings-issues-banner" role="alert">
+          <strong>Autonomous Research could not start. Fix the roles marked in red:</strong>
+          <ul>
+            {settingsIssues.errors.map((message) => <li key={message}>{message}</li>)}
+          </ul>
+        </div>
+      )}
       {/* Profile Selection Section */}
       <div className="settings-group" style={{ marginBottom: '1.5rem' }}>
         <h4>Profile Selection</h4>
@@ -2081,10 +2124,12 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
         {submitterConfigs.slice(0, numSubmitters).map((cfg, idx) => (
           (() => {
             const effectiveProvider = lmStudioEnabled ? cfg.provider : 'openrouter';
+            const issueFields = issueFieldsByRole.get(`submitter_${idx + 1}`) || null;
+            const limitsInvalid = Boolean(issueFields?.has('limits'));
             return (
           <div 
             key={cfg.submitterId}
-            className={`submitter-config-section${effectiveProvider === 'openrouter' ? ' role-config-card--openrouter-orange' : ''}`}
+            className={`submitter-config-section${effectiveProvider === 'openrouter' ? ' role-config-card--openrouter-orange' : ''}${issueFields ? ' role-config-card--invalid' : ''}`}
           >
             <h5 className={effectiveProvider === 'openrouter' ? 'card-title--orange' : ''}>
               <span className="role-title-with-badges">
@@ -2097,6 +2142,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
               selector={(
                 <ModelSelector
                   roleName={`Submitter ${idx + 1}`}
+                  modelInvalid={Boolean(issueFields?.has('model'))}
                   provider={cfg.provider}
                   modelId={cfg.modelId}
                   openrouterProv={cfg.openrouterProvider}
@@ -2132,6 +2178,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
                   onChange={(e) => handleSubmitterConfigChange(idx, 'contextWindow', e.target.value)}
                   onBlur={(e) => handleSubmitterNumericBlur(idx, 'contextWindow', e.target.value)}
                   disabled={isRunning}
+                  className={limitsInvalid ? 'settings-field--invalid' : undefined}
+                  aria-invalid={limitsInvalid || undefined}
                   min={4096}
                   max={50000000}
                   step={1024}
@@ -2147,6 +2195,8 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
                   onChange={(e) => handleSubmitterConfigChange(idx, 'maxOutputTokens', e.target.value)}
                   onBlur={(e) => handleSubmitterNumericBlur(idx, 'maxOutputTokens', e.target.value)}
                   disabled={isRunning}
+                  className={limitsInvalid ? 'settings-field--invalid' : undefined}
+                  aria-invalid={limitsInvalid || undefined}
                   min={1000}
                   max={50000000}
                   step={1000}
@@ -2178,6 +2228,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           title="Validator"
           rolePrefix="validator"
           localConfig={localConfig}
+          issueFields={issueFieldsByRole.get('validator') || null}
           handleProviderChange={handleProviderChange}
           handleModelChange={handleModelChange}
           handleOpenRouterProviderChange={handleOpenRouterProviderChange}
@@ -2197,6 +2248,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           hint="Runs in parallel during brainstorming, writing, proof work, and final-answer work to retrieve up to 7 relevant verified proof-memory supports from Session History Memory and SyntheticLib4 when enabled. Validators and critique phases do not receive Assistant context."
           rolePrefix="assistant"
           localConfig={localConfig}
+          issueFields={issueFieldsByRole.get('assistant') || null}
           handleProviderChange={handleProviderChange}
           handleModelChange={handleModelChange}
           handleOpenRouterProviderChange={handleOpenRouterProviderChange}
@@ -2225,6 +2277,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           hint="Handles outline, construction, and review modes."
           rolePrefix="writer"
           localConfig={localConfig}
+          issueFields={issueFieldsByRole.get('writer') || null}
           handleProviderChange={handleProviderChange}
           handleModelChange={handleModelChange}
           handleOpenRouterProviderChange={handleOpenRouterProviderChange}
@@ -2244,6 +2297,7 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           hint="Handles Lean/proof work, rigor theorem discovery, and critique generation."
           rolePrefix="high_param"
           localConfig={localConfig}
+          issueFields={issueFieldsByRole.get('high_param') || null}
           handleProviderChange={handleProviderChange}
           handleModelChange={handleModelChange}
           handleOpenRouterProviderChange={handleOpenRouterProviderChange}
@@ -2257,6 +2311,26 @@ Be honest and constructive. Identify both strengths and weaknesses.`;
           hasOpenRouterKey={hasOpenRouterKey}
           lmStudioEnabled={lmStudioEnabled}
           showProofStrengthBadge
+        />
+        <ProofSelectionSettings
+          value={localConfig.proof_selection}
+          onChange={(next) => {
+            markProfileAsCustom();
+            setLocalConfig(current => ({ ...current, proof_selection: normalizeProofSelection(next) }));
+          }}
+          capabilities={capabilities}
+          fallbackRole={{
+            provider: localConfig.high_param_provider,
+            model_id: localConfig.high_param_model || '',
+            openrouter_provider: localConfig.high_param_openrouter_provider ?? null,
+            openrouter_reasoning_effort: localConfig.high_param_openrouter_reasoning_effort ?? 'auto',
+            lm_studio_fallback_id: localConfig.high_param_lm_studio_fallback ?? null,
+            context_window: localConfig.high_param_context_window,
+            max_output_tokens: localConfig.high_param_max_tokens,
+            temperature: localConfig.high_param_temperature ?? null,
+            max_call_seconds: localConfig.high_param_max_call_seconds ?? null,
+          }}
+          isRunning={isRunning}
         />
         <ProofCompetitionSettings
           localConfig={localConfig}

@@ -1,0 +1,26 @@
+.proof-hypothesis-badge {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-default, #374151);
+  border-radius: 999px;
+  padding: 0.1rem 0.55rem;
+  font-weight: 600;
+}
+
+.proof-hypothesis-badge--live {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.08);
+}
+
+.proof-hypothesis-badge--unverified {
+  color: #fcd34d;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.proof-hypothesis-badge--collapsed {
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.08);
+}

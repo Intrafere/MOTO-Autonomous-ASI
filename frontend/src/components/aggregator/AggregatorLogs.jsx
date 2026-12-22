@@ -23,6 +23,7 @@ import {
   hasRecentProofActivityDuplicate,
   shouldAddRejectionFeedbackNotice,
   masterProofCountNote,
+  proofCandidatesFoundText,
   MASTER_PROOF_EXPANSION_EVENT,
   formatMasterProofExpansionMessage,
   formatProofCheckCompleteText,
@@ -586,9 +587,7 @@ export default function AggregatorLogs({ providerActivity = [] }) {
       case 'proof_candidate_list_regeneration_started':
         return `Regenerating proof candidates after Validator rejection (attempt ${data.list_attempt || 1})`;
       case 'proof_check_candidates_found': {
-        const count = Number(data.count || 0);
-        const subject = count === 1 ? 'proof candidate' : 'proof candidates';
-        return `${proofRoundPrefix(data)} found ${count} ${subject}; ${count} will be attempted${masterProofCountNote(data)}`;
+        return proofCandidatesFoundText(data, proofRoundPrefix(data));
       }
       case 'proof_attempt_started':
         return `Lean proof attempt started: ${proofTargetLabel(data)}`;

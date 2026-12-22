@@ -86,10 +86,6 @@ class _FakeActiveProofDatabase:
     def inject_into_prompt(self, prompt):
         return f"ACTIVE_DB::{prompt}"
 
-    def stores_in(self, _directory):
-        # The fake active store is never a history session's store.
-        return False
-
 
 class ProofContextRegressionTests(unittest.IsolatedAsyncioTestCase):
     def test_inline_brainstorm_proof_projection_is_owner_run_scoped(self):

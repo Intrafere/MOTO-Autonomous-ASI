@@ -11,6 +11,8 @@
   that drives one without a stop condition would otherwise never finish.
 * Warm-up: the token-counting encoding loads once before the first test, so a
   cold-cache download never lands inside one test's time budget.
+* Background saves: the process-wide spend meter never schedules its own writes,
+  which could land in a finished test's temporary data root.
 * Evidence ledger: a test that a coverage record names as proof of a product law
   must pass cleanly in every run that includes it (``workflow_harness.law_evidence``).
 
@@ -201,6 +203,24 @@ def _block_real_openrouter_http():
     httpx.AsyncHTTPTransport.handle_async_request = real_handle
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _no_background_spend_meter_saves():
+    """Keep the shared spend meter from writing after a test has ended.
+
+    Any completed model call may start a background save of the process-wide
+    meter, at most once every 15 seconds, so an arbitrary test's temporary data
+    root could be written to while its teardown deletes it. Tests of saving use
+    their own ``SpendMeter``.
+    """
+    module = _import_runtime_module("backend.shared.spend_meter")
+    if module is None:
+        yield
+        return
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module.spend_meter, "_schedule_save", lambda: None)
+        yield
+
+
 @pytest.fixture(autouse=True)
 def _isolate_installation_identity_store(monkeypatch):
     """Keep the installation-global identity out of the developer's OS keyring.
@@ -232,6 +252,18 @@ def _isolate_installation_identity_store(monkeypatch):
         lambda: stored.__setitem__("value", None),
     )
     yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_save_and_restart_block():
+    """A Save & Restart test that blocks new starts never leaks that block into later tests."""
+    yield
+    guard_module = _import_runtime_module("backend.shared.workflow_start_guard")
+    if guard_module is not None:
+        guard_module.workflow_start_guard.start_block_reason = ""
+    restart_module = _import_runtime_module("backend.api.save_and_restart")
+    if restart_module is not None:
+        restart_module.save_and_restart._pending_restart_id = None
 
 
 def _test_timeout_seconds() -> int:

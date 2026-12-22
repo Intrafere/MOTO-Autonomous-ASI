@@ -28,7 +28,7 @@ test('recommended profiles do not carry a standalone critique role', () => {
   }
 });
 
-test('recommended autonomous profiles use MiniMax M3 instead of Kimi K2.6', () => {
+test('recommended autonomous profiles use MiniMax M4 instead of Kimi K2.6', () => {
   const recommendedRoles = RECOMMENDED_PROFILE_KEYS.flatMap((profileKey) => {
     const profile = RECOMMENDED_PROFILES[profileKey];
     return [
@@ -39,13 +39,13 @@ test('recommended autonomous profiles use MiniMax M3 instead of Kimi K2.6', () =
       profile.highParam,
     ].filter(Boolean);
   });
-  const minimaxRoles = recommendedRoles.filter((role) => role.modelId === 'minimax/minimax-m3');
+  const minimaxRoles = recommendedRoles.filter((role) => role.modelId === 'minimax/minimax-m4');
 
   expect(recommendedRoles.map((role) => role.modelId)).not.toContain('moonshotai/kimi-k2.6');
   expect(minimaxRoles.length).toBeGreaterThan(0);
   minimaxRoles.forEach((role) => {
     expect(role.provider).toBe('openrouter');
-    expect(role.contextWindow).toBe(1048576);
+    expect(role.contextWindow).toBe(1000000);
     expect(role.maxOutputTokens).toBe(131072);
   });
 });

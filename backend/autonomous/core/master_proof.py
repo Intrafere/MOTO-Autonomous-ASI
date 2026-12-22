@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Optional
@@ -82,6 +83,14 @@ class MasterProofState(BaseModel):
     nodes: dict[str, MasterProofNode] = Field(default_factory=dict)
     total_attempts: int = 0
     failure_reason: str = ""
+    # The proof check that last worked on it (its first run's ID, carried
+    # through Save & Restart). Blank for states saved before this was recorded.
+    owner_run_id: str = ""
+
+
+# Owner stamped on master proofs a proof check works on; set by the check around
+# its rounds, so every task the round starts sees it.
+master_proof_owner: ContextVar[str] = ContextVar("master_proof_owner", default="")
 
 
 def master_proof_key(*, run_id: str, source_type: str, source_id: str, statement: str) -> str:
@@ -138,6 +147,75 @@ class MasterProofStore:
             logger.warning("Ignoring unreadable master proof state %s: %s", key, type(exc).__name__)
             return None
         return upgrade_master_proof_state(state) if state is not None else None
+
+    async def list_unfinished(
+        self,
+        *,
+        run_id: str,
+        source_type: str,
+        source_id: str,
+    ) -> list[MasterProofState]:
+        """Saved master proofs of one source that are neither verified nor failed.
+
+        A state belongs to the source when its key is the one this run, source,
+        and statement give, so other sources and runs are never picked up.
+        Oldest saved first.
+        """
+        if self._directory is None:
+            return []
+        directory = self._directory
+
+        def read_all() -> list[tuple[float, str]]:
+            if not directory.is_dir():
+                return []
+            found = []
+            for path in directory.glob("master_proof_*.json"):
+                try:
+                    found.append((path.stat().st_mtime, path.read_text(encoding="utf-8")))
+                except OSError:
+                    continue
+            return sorted(found)
+
+        unfinished: list[MasterProofState] = []
+        for _mtime, raw in await asyncio.to_thread(read_all):
+            try:
+                state = upgrade_master_proof_state(MasterProofState.model_validate_json(raw))
+            except Exception:
+                continue
+            if state.status not in ("scaffolding", "solving") or not state.statement.strip():
+                continue
+            expected = master_proof_key(
+                run_id=run_id,
+                source_type=source_type,
+                source_id=source_id,
+                statement=state.statement,
+            )
+            if state.master_key == expected:
+                unfinished.append(state)
+        return unfinished
+
+    async def close_unfinished(
+        self,
+        *,
+        run_id: str,
+        source_type: str,
+        source_id: str,
+        reason: str,
+    ) -> int:
+        """Mark this source's unfinished master proofs failed so none is continued.
+
+        Their files stay on disk. A later check proposing the same theorem
+        starts it again from a fresh scaffold, as for any failed master proof.
+        """
+        closed = 0
+        for state in await self.list_unfinished(
+            run_id=run_id, source_type=source_type, source_id=source_id
+        ):
+            state.status = "failed"
+            state.failure_reason = reason
+            await self.save(state)
+            closed += 1
+        return closed
 
     async def save(self, state: MasterProofState) -> None:
         if self._directory is None:

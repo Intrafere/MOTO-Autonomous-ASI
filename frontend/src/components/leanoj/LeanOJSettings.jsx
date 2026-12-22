@@ -25,6 +25,7 @@ import RawSettingsEditor from '../RawSettingsEditor';
 import { RoleModelEditor } from '../RoleModelEditor';
 import { normalizeSuperchargeAcceptanceDepth } from '../../utils/superchargeDepth';
 import { duplicateTemperatureVariants } from '../../utils/roleTemperature';
+import { migrateStoredRecommendedModels } from '../../utils/recommendedModelMigration';
 import '../settings-common.css';
 
 const RAW_VIEW_EXIT_WARNING = 'Switching back to the GUI view will restore your last GUI settings/profile and discard raw-only changes. Continue?';
@@ -140,6 +141,7 @@ export default function LeanOJSettings({
       }
 
       try {
+        migrateStoredRecommendedModels();
         setUserProfiles(JSON.parse(localStorage.getItem(LEANOJ_PROFILES_STORAGE_KEY) || '{}'));
       } catch {
         setUserProfiles({});

@@ -18,6 +18,10 @@ from backend.shared.lean4_client import (
     raise_for_lean_workspace_failure,
     require_lean_workspace,
 )
+from backend.shared.lean_proof_integrity import (
+    audit_lean_proof_axioms,
+    validate_lean_proof_integrity,
+)
 from backend.shared.model_error_utils import (
     format_transient_provider_error,
     is_non_retryable_model_error,
@@ -47,6 +51,23 @@ logger = logging.getLogger(__name__)
 AttemptCallback = Callable[[ProofAttemptFeedback], Awaitable[None]]
 AttemptStartCallback = Callable[[int, str], Awaitable[None]]
 ShouldStopFn = Optional[Callable[[], bool]]
+
+
+async def _reject_unsound_accepted_attempt(feedback: ProofAttemptFeedback, audited_code: str) -> None:
+    """Kernel axiom audit of a Lean-accepted attempt.
+
+    A rejection turns the attempt into a failed one whose feedback the next
+    attempt sees, instead of ending the candidate after the loop.
+    """
+    if not feedback.success:
+        return
+    audit = await audit_lean_proof_axioms(lean_code=audited_code)
+    if audit.valid:
+        return
+    feedback.success = False
+    feedback.failure_kind = "integrity_rejected"
+    feedback.error_output = audit.reason
+    feedback.compile_receipt = None
 
 _JSON_PARSE_ERROR_MARKERS = (
     "empty or whitespace-only response",
@@ -698,6 +719,26 @@ class ProofFormalizationAgent:
                 raise _FormalizationContractError("Formalization model did not return Lean 4 code.")
             lean_code = lean_code.strip()
 
+            pre_lean = validate_lean_proof_integrity(lean_code=lean_code)
+            if not pre_lean.valid:
+                return theorem_name, source_excerpt, ProofAttemptFeedback(
+                    attempt=attempt_number,
+                    theorem_id=theorem_candidate.theorem_id,
+                    reasoning=reasoning,
+                    lean_code=lean_code,
+                    error_output=pre_lean.reason,
+                    strategy="full_script",
+                    success=False,
+                    failure_kind="integrity_rejected",
+                    recovery_step=attempt_number,
+                    recovery_mode=recovery_mode,
+                    reasoning_effort=reasoning_effort,
+                    requested_output_tokens=self.max_output_tokens,
+                    response_mode=response_mode,
+                    supercharge_disabled=recovering_from_truncation,
+                    lean_was_run=False,
+                )
+
             lean_was_invoked = True
             lean_result = await get_lean4_client().check_proof(
                 lean_code,
@@ -723,6 +764,7 @@ class ProofFormalizationAgent:
                     supercharge_disabled=recovering_from_truncation,
                     lean_was_run=True,
             )
+            await _reject_unsound_accepted_attempt(feedback, feedback.lean_code)
             return theorem_name, source_excerpt, feedback
         except FreeModelExhaustedError:
             raise
@@ -1136,6 +1178,32 @@ class ProofFormalizationAgent:
                     continue
 
                 lean_code = self._compose_tactic_script_code(theorem_header, tactic_commands)
+                pre_lean = validate_lean_proof_integrity(lean_code=lean_code)
+                if not pre_lean.valid:
+                    feedback = ProofAttemptFeedback(
+                        attempt=attempt_number,
+                        theorem_id=theorem_candidate.theorem_id,
+                        reasoning=reasoning,
+                        lean_code=lean_code,
+                        error_output=pre_lean.reason,
+                        strategy="tactic_script",
+                        tactic_trace=tactic_trace,
+                        success=False,
+                        failure_kind="integrity_rejected",
+                        recovery_step=attempt_number,
+                        recovery_mode=recovery_mode,
+                        reasoning_effort=reasoning_effort,
+                        requested_output_tokens=self.max_output_tokens,
+                        response_mode=response_mode,
+                        supercharge_disabled=recovering_from_truncation,
+                        lean_was_run=False,
+                    )
+                    malformed_output_retries = 0
+                    attempts.append(feedback)
+                    if attempt_callback:
+                        await attempt_callback(feedback)
+                    attempt_offset += 1
+                    continue
                 lean_was_invoked = True
                 lean_result = await get_lean4_client().check_tactic_script(
                     theorem_header,
@@ -1163,12 +1231,13 @@ class ProofFormalizationAgent:
                     supercharge_disabled=recovering_from_truncation,
                     lean_was_run=True,
                 )
+                await _reject_unsound_accepted_attempt(feedback, feedback.lean_code)
                 malformed_output_retries = 0
                 attempts.append(feedback)
                 if attempt_callback:
                     await attempt_callback(feedback)
 
-                if lean_result.success:
+                if feedback.success:
                     await self._record_syntheticlib4_context_exposure(
                         retrieved_proof_records,
                         theorem_candidate=theorem_candidate,

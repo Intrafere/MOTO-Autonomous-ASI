@@ -31,6 +31,9 @@ def _manager(role_id, *, supercharge_enabled=False):
         context_window=4096, max_output_tokens=512,
         supercharge_enabled=supercharge_enabled,
     ))
+    # Hand a cut-off reply straight back to its caller, which is what these tests
+    # check; by default it is resent with the answer-sooner note until an answer arrives.
+    manager.OUTPUT_CUT_OFF_NOTE_RETRIES = 0
     return manager
 
 

@@ -917,8 +917,9 @@ describe('Autonomous Director activity', () => {
       .toBe('Director: episode 4 resumes in 30 s');
     expect(formatDirectorEventMessage('director_episode_started', { episode: 4, resumed: true }))
       .toBe('Director: episode 4 resumed');
-    expect(formatDirectorEventMessage('director_waiting', { delay_seconds: 30, repair: true }))
-      .toBe('Director: waiting for a provider or setup fix; trying again in 30 s');
+    expect(formatDirectorEventMessage('director_stopped', { reason: 'repair_required', episode: 4 }))
+      .toBe('Director stopped: the research needs your repair. Fix the failing model or setting '
+        + 'in Settings, then press Start with the 24/7 Director on to continue episode 4.');
     expect(formatDirectorEventMessage('director_verification_failed', { first_reason: 'Requirement 2 lacks a proof.' }))
       .toBe('Director: the solution did not pass verification yet - Requirement 2 lacks a proof. Research continues.');
     expect(formatDirectorEventMessage('director_goal_solved', {}))

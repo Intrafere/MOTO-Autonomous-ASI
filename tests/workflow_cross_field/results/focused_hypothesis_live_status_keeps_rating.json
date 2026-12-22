@@ -1,0 +1,39 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "tier_unchanged"
+  ],
+  "faked_dependencies": [
+    "novelty assessments supplied by the test"
+  ],
+  "fields": [
+    "hypothesis_novelty",
+    "proof_scope_isolation",
+    "prompt_context"
+  ],
+  "invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "observed_transition": "unverified, live, unconditional, or unclassified statuses keep the independent rating",
+  "real_components": [
+    "backend/autonomous/core/proof_novelty.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_hypothesis_live_status_keeps_rating",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:489fbe7517d6fa55ab736054145aba393b2ce4db767033e0e5b11fd9f314fea1",
+  "test_file": "tests/unit/test_proof_hypothesis_status.py",
+  "test_selectors": [
+    "tests/unit/test_proof_hypothesis_status.py::test_non_collapsed_status_keeps_the_rating"
+  ]
+}

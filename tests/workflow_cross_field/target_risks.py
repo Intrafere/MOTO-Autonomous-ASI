@@ -225,6 +225,19 @@ _EXPLICIT_TARGET_RISKS: tuple[TargetRisk, ...] = (
     TargetRisk("risk.sleep_owner_leak", "Sleep inhibition owner leaks", "medium", ("sleep_ownership", "runtime_exclusivity"), ("sleep.unique_owner_released",), ("model",), "A workflow or manual proof sleep owner collides or survives terminal cleanup."),
     TargetRisk("risk.answer_wrapper_semantic_mix", "Answer wrappers alter routing semantics", "high", ("answer_wrappers", "provider_pause_resume"), ("supercharge_creativity.routing_separation",), ("model",), "Supercharge or creativity steering changes workflow concurrency, scheduling, routing, or the workflow validator's own decisions."),
     TargetRisk("risk.group_novelty_partial_context", "Group novelty becomes partial or cross-run", "critical", ("group_novelty", "proof_scope_isolation"), ("proof_novelty.group_atomic_same_run",), ("model",), "A group rank is applied to an incomplete or cross-run member set."),
+    TargetRisk(
+        "risk.conditional_proof_novelty_inflated",
+        "Conditional proof with dead hypotheses is rated novel or lost",
+        "high",
+        ("hypothesis_novelty", "proof_scope_isolation", "prompt_context"),
+        ("proof_novelty.collapsed_hypotheses_stored_not_novel",),
+        ("model", "focused_production"),
+        (
+            "A Lean-verified theorem whose hypotheses contradict or only cover an already-solved "
+            "case keeps a novel rating or is discarded instead of stored as not novel, or a "
+            "malformed hypothesis status fails or rewrites the primary novelty decision."
+        ),
+    ),
     TargetRisk("risk.leanoj_parent_control_stale_commit", "LeanOJ child overrides parent control", "critical", ("leanoj_parent_control", "runtime_exclusivity"), ("leanoj.parent_control_generation_fences_children",), ("model",), "Stale child work commits after Skip or Force advances parent control generation."),
     TargetRisk(
         "risk.model_output_contract_mislabeled",

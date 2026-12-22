@@ -4,6 +4,7 @@ Lean 4 clients for formal proof verification.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import shutil
 import stat
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,6 +22,7 @@ from typing import Any, Literal, Optional
 
 from backend.shared.chat_log_recorder import (
     axiom_audit_argument,
+    hypothesis_probe_argument,
     lean_code_argument,
     recorded_lean_check,
     tactic_script_argument,
@@ -47,6 +50,11 @@ from backend.shared.lean_workspace_paths import (
 )
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.models import LeanCompileReceipt, LeanImportEvidence
+from backend.shared.lean_execution_gate import (
+    LEAN_PRIORITY_WORKFLOW,
+    LeanExecutionGate,
+    current_lean_check_priority,
+)
 from backend.shared.system_memory import describe_memory_snapshot, system_memory_snapshot
 
 logger = logging.getLogger(__name__)
@@ -148,6 +156,229 @@ def _parse_axiom_audit_output(returncode: int, output: str, marker: str) -> Lean
     prefix = f"{marker} AXIOM "
     axioms = sorted({line[len(prefix):].strip() for line in lines if line.startswith(prefix)})
     return LeanAxiomAudit(status="reported", axioms=tuple(name for name in axioms if name))
+
+
+_AXIOM_AUDIT_CACHE_LIMIT = 256
+
+
+@dataclass(frozen=True)
+class LeanHypothesisProbe:
+    """Result of trying to prove a verified theorem's hypotheses contradictory.
+
+    ``contradictory``: Lean proved, and the kernel checked, that the hypotheses
+    cannot all hold. ``not_shown``: neither the accepted proof nor a few automatic
+    tactics prove that; it says nothing about whether the hypotheses can hold.
+    ``not_applicable``: the theorem has no hypotheses (counting those bundled in
+    the file's own structures), or its conclusion is itself ``False`` (an
+    impossibility result). ``unavailable``: the check could not be run or read.
+    """
+    status: Literal["contradictory", "not_shown", "not_applicable", "unavailable"]
+    detail: str = ""
+
+
+# Appended to a probe copy of an accepted source. It checks the file's theorem
+# named exactly the target name, or else the one theorem whose name ends with
+# `.target` (several such theorems are ambiguous, so none is checked: a vacuous
+# helper must never stand in for the real theorem). It moves every binder of the
+# theorem's type (explicit hypotheses and leading `∀`/`→` premises alike) into
+# a goal `∀ binders, False`, tries to prove it, and has the kernel check any
+# proof found. A hypothesis is a Prop binder, or a structure declared in the
+# file that carries Prop fields (assumptions bundled in a context object). A
+# theorem with neither has nothing to test, and one whose conclusion is `False`,
+# or false on its own (such as `0 = 1`), is an impossibility result, not a
+# vacuous one, so both are skipped.
+# The goal is tried two ways: first from the accepted proof itself (`vacuous`
+# looks for a proof of `False` that uses only the theorem's own hypotheses, also
+# inside the file's lemmas it applies; a `False` under any further assumption,
+# as in a proof by contradiction, does not count), then with automatic tactics.
+# Every attempt has its own step limit, so one that runs out never ends the
+# check. The tactics are parsed at run time, so a file without Mathlib still
+# gets the core ones instead of failing to parse.
+_HYPOTHESIS_PROBE_COMMAND = """
+
+set_option maxHeartbeats 0 in
+set_option maxRecDepth 4000 in
+open Lean Meta Elab Term Tactic Command in
+#eval show CommandElabM Unit from do
+  let env ← getEnv
+  let target := "__TARGET__"
+  let names := env.constants.foldStage2 (fun acc n _ => acc.push n) (#[] : Array Name)
+  let exact := names.filter fun n => n.toString == target
+  let suffixed := names.filter fun n => n.toString.endsWith ("." ++ target)
+  let targets := if !exact.isEmpty then exact else if suffixed.size == 1 then suffixed else #[]
+  let inFile (n : Name) : Bool := (env.getModuleIdxFor? n).isNone
+  let scripts := #["(intros; omega)", "(intros; linarith)", "(intros; simp_all)",
+    "(intros; exfalso; aesop)", "(intros; decide)"]
+  let tactics := scripts.filterMap fun s => (Parser.runParserCategory env `tactic s).toOption
+  -- Runs one attempt under its own step limit; any failure, also that limit, is `none`.
+  let attempt (steps : Nat) (act : TermElabM (Option Expr)) : TermElabM (Option Expr) :=
+    tryCatchRuntimeEx
+      (withTheReader Core.Context (fun c => { c with maxHeartbeats := steps * 1000 }) <|
+        withCurrHeartbeats act)
+      (fun _ => pure none)
+  -- Closes `goal` with the automatic tactics; returns the kernel-checkable proof.
+  let close (goal : Expr) : TermElabM (Option Expr) := do
+    for tac in tactics do
+      let found ← attempt 100000 do
+        let mvar ← mkFreshExprMVar goal
+        let rest ← Term.withoutErrToSorry <| Tactic.run mvar.mvarId! (Tactic.evalTactic tac)
+        if !rest.isEmpty then return none
+        let v ← instantiateMVars mvar
+        if v.hasSorry || v.hasMVar || v.hasFVar then return none
+        return some v
+      if found.isSome then return found
+    return none
+  -- A proof of `∀ binders, False` read off the accepted proof of theorem `n`.
+  let rec vacuous (n : Name) (fuel : Nat) (memo : IO.Ref (Std.HashMap Name (Option Expr))) :
+      MetaM (Option Expr) := do
+    match fuel with
+    | 0 => return none
+    | fuel + 1 =>
+      if let some known := (← memo.get)[n]? then return known
+      let some (.thmInfo info) := (← getEnv).find? n | return none
+      let found ← forallTelescope info.type fun xs _ => do
+        let mut stack := #[info.value.beta xs]
+        let mut seen : Std.HashSet Expr := {}
+        while !stack.isEmpty do
+          let e := stack.back!
+          stack := stack.pop
+          if seen.contains e then continue
+          if seen.size > 200000 then return none
+          seen := seen.insert e
+          match e with
+          | .mdata _ b => stack := stack.push b
+          | .proj _ _ b => stack := stack.push b
+          | .lam _ _ b _ => stack := stack.push b
+          | .letE _ _ v b _ =>
+            stack := (stack.push v).push (b.instantiate1 v)
+          | .app .. =>
+            let fn := e.getAppFn
+            let args := e.getAppArgs
+            stack := stack ++ args
+            if fn.isLambda then
+              stack := stack.push e.headBeta
+              continue
+            if !fn.isConst && !fn.isFVar then stack := stack.push fn
+            -- A term with loose bound variables depends on a further assumption.
+            if e.hasLooseBVars then continue
+            let type := (← inferType e).consumeMData
+            if type.isConstOf ``False then
+              return some (← mkLambdaFVars xs e)
+            if type.isConstOf ``Empty then
+              return some (← mkLambdaFVars xs (mkApp2 (mkConst ``Empty.elim [levelZero]) (mkConst ``False) e))
+            -- `absurd ha hna` closes any goal without stating `False`.
+            if fn.isConstOf ``absurd && args.size ≥ 4 then
+              return some (← mkLambdaFVars xs (mkApp args[3]! args[2]!))
+            if let .const c us := fn then
+              if c != n && inFile c then
+                if let some pf ← vacuous c fuel memo then
+                  let some cinfo := (← getEnv).find? c | continue
+                  let applied := (pf.instantiateLevelParams cinfo.levelParams us).beta args
+                  if (← inferType applied).consumeMData.isConstOf ``False then
+                    return some (← mkLambdaFVars xs applied)
+          | _ => pure ()
+        return none
+      memo.modify (·.insert n found)
+      return found
+  -- Whether a binder type is a structure of this file that carries assumptions.
+  let rec bundles (type : Expr) (fuel : Nat) : MetaM Bool := do
+    match fuel with
+    | 0 => return false
+    | fuel + 1 => forallTelescopeReducing type fun _ result => do
+      let .const s _ := result.getAppFn | return false
+      if !inFile s || !isStructure (← getEnv) s then return false
+      let some (.inductInfo si) := (← getEnv).find? s | return false
+      let some ctor := (← getEnv).find? si.ctors.head! | return false
+      forallTelescope ctor.type fun ys _ => do
+        (ys.extract si.numParams ys.size).anyM fun y => do
+          let fieldType ← inferType y
+          if ← Meta.isProp fieldType then return !fieldType.isConstOf ``True
+          bundles fieldType fuel
+  let mut results : Array String := #[]
+  for nm in targets do
+    let r ← liftTermElabM do
+      let some info := (← getEnv).find? nm | return "not_applicable"
+      if !info.isTheorem then return "not_applicable"
+      let shape ← forallTelescope info.type fun xs body => do
+        if body.isConstOf ``False then return none
+        let props ← xs.filterM fun x => do Meta.isProp (← inferType x)
+        let others := xs.filter fun x => !props.contains x
+        let bundled ← others.anyM fun x => do bundles (← inferType x) 4
+        if props.isEmpty && !bundled then return none
+        let goal ← mkForallFVars xs (mkConst ``False)
+        -- A conclusion false on its own (such as `0 = 1`) makes the theorem an
+        -- impossibility result about its hypotheses, not a vacuous one.
+        let refute ← if props.any (fun p => body.containsFVar p.fvarId!) then pure none
+          else
+            try pure (some (← mkForallFVars others (mkNot body)))
+            catch _ => pure none
+        -- Bundled assumptions that contradict each other refute any conclusion.
+        let dataOnly ← if bundled then
+            try pure (some (← mkForallFVars others (mkConst ``False)))
+            catch _ => pure none
+          else pure none
+        return some (goal, refute, dataOnly)
+      let some (goal, refute, dataOnly) := shape | return "not_applicable"
+      let memo ← IO.mkRef {}
+      let mut proof ← attempt 400000 (vacuous nm 32 memo)
+      if let some refuteGoal := refute then
+        if (← close refuteGoal).isSome then
+          let some dataGoal := dataOnly | return "not_applicable"
+          -- With no Prop binder the two goals are the same one.
+          let known := dataGoal == goal && proof.isSome
+          if !known && (← close dataGoal).isNone then return "not_applicable"
+      if proof.isNone then proof ← close goal
+      let some v := proof | return "not_shown"
+      try
+        addDecl (Declaration.thmDecl
+          { name := nm ++ `_moto_hypothesis_probe, levelParams := info.levelParams,
+            type := goal, value := v })
+        return "contradictory"
+      catch _ => return "not_shown"
+    results := results.push r
+  IO.println "__MARKER__ BEGIN"
+  for r in results do
+    IO.println s!"__MARKER__ RESULT {r}"
+  IO.println "__MARKER__ END"
+"""
+
+# A Lean name with no whitespace, quotes, or backslashes, safe inside the probe's string literal.
+_LEAN_NAME_PATTERN = re.compile(r'^[^\s"\\]+$')
+_HYPOTHESIS_PROBE_CACHE_LIMIT = 256
+# A Lean error diagnostic line ("file:line:col: error..."), not user text that merely says "error:".
+_LEAN_ERROR_DIAGNOSTIC = re.compile(r"(?m)^\S[^\n]*:\d+:\d+: error")
+
+
+def _build_hypothesis_probe_source(prepared_code: str, theorem_name: str, marker: str) -> str:
+    """Return ``prepared_code`` followed by the hypothesis probe command."""
+    first_token = _strip_lean_comments_and_strings(prepared_code).split(maxsplit=1)[:1]
+    header = "" if first_token and first_token[0] in {"module", "prelude"} else "import Lean\n"
+    command = _HYPOTHESIS_PROBE_COMMAND.replace("__MARKER__", marker).replace(
+        "__TARGET__", theorem_name
+    )
+    return f"{header}{prepared_code}{command}"
+
+
+def _parse_hypothesis_probe_output(returncode: int, output: str, marker: str) -> LeanHypothesisProbe:
+    text = output or ""
+    if returncode != 0 or _LEAN_ERROR_DIAGNOSTIC.search(text):
+        return LeanHypothesisProbe(
+            status="unavailable",
+            detail=f"Lean did not complete the hypothesis check (exit code {returncode}).",
+        )
+    lines = [line.strip() for line in text.splitlines()]
+    if f"{marker} BEGIN" not in lines or f"{marker} END" not in lines:
+        return LeanHypothesisProbe(
+            status="unavailable", detail="Lean finished without reaching the end of the file."
+        )
+    prefix = f"{marker} RESULT "
+    results = {line[len(prefix):].strip() for line in lines if line.startswith(prefix)}
+    if not results:
+        return LeanHypothesisProbe(status="unavailable", detail="The theorem was not found.")
+    for status in ("contradictory", "not_shown", "not_applicable"):
+        if status in results:
+            return LeanHypothesisProbe(status=status)
+    return LeanHypothesisProbe(status="unavailable", detail="The check gave no readable result.")
 
 
 def _strip_lean_comments_and_strings(code: str) -> str:
@@ -503,10 +734,37 @@ def _format_placeholder_rejection(token_name: str, *, from_lean_diagnostic: bool
     )
 
 
+# A further Lean check runs beside others only with this much free commit and RAM
+# (each Lean process loading Mathlib holds about 8 GB).
+_EXTRA_LEAN_CHECK_COMMIT_BYTES = 10 * 1024 ** 3
+_EXTRA_LEAN_CHECK_PHYSICAL_BYTES = 9 * 1024 ** 3
+
+
+def _memory_allows_another_lean_check(pending_loads: int = 0) -> bool:
+    """True when memory is free for one more Mathlib load beyond ``pending_loads``
+    checks that were just started and have not allocated their memory yet."""
+    snapshot = system_memory_snapshot()
+    if snapshot is None:
+        return False
+    loads = max(int(pending_loads), 0) + 1
+    if snapshot.available_bytes < loads * _EXTRA_LEAN_CHECK_COMMIT_BYTES:
+        return False
+    physical = snapshot.physical_available_bytes
+    return physical is None or physical >= loads * _EXTRA_LEAN_CHECK_PHYSICAL_BYTES
+
+
+def _max_parallel_lean_checks() -> int:
+    return max(int(system_config.lean4_max_parallel_checks or 1), 1)
+
+
 class Lean4Client:
     """Subprocess wrapper around the Lean 4 toolchain."""
 
-    _lean_execution_lock: Optional[asyncio.Lock] = None
+    _lean_execution_gate: Optional[LeanExecutionGate] = None
+    # Counts finished workspace repairs, so checks that failed together on the
+    # same broken workspace repair it once and the rest just check again.
+    _workspace_repair_generation = 0
+    _last_workspace_repair_succeeded = False
 
     def __init__(self, lean_path: str, workspace_dir: str) -> None:
         self.lean_path = str(lean_path or "").strip()
@@ -525,12 +783,38 @@ class Lean4Client:
         self._workspace_path_problem: Optional[WorkspacePathProblem] = None
         self._lean_version = ""
         self._shared_cache_noted = False
+        # Definitive axiom audits by exact source: a proof audited inside its
+        # attempt loop is not run through Lean again by the later integrity check.
+        self._axiom_audit_cache: OrderedDict[str, LeanAxiomAudit] = OrderedDict()
+        self._hypothesis_probe_cache: OrderedDict[str, LeanHypothesisProbe] = OrderedDict()
 
     @classmethod
-    def _get_lean_execution_lock(cls) -> asyncio.Lock:
-        if Lean4Client._lean_execution_lock is None:
-            Lean4Client._lean_execution_lock = asyncio.Lock()
-        return Lean4Client._lean_execution_lock
+    def lean_execution_gate(cls) -> LeanExecutionGate:
+        """The process-wide gate every subprocess Lean check passes through."""
+        if Lean4Client._lean_execution_gate is None:
+            Lean4Client._lean_execution_gate = LeanExecutionGate(
+                max_parallel=lambda: _max_parallel_lean_checks(),
+                memory_allows_another=lambda pending: _memory_allows_another_lean_check(pending),
+            )
+        return Lean4Client._lean_execution_gate
+
+    async def _repair_once_since(self, repair_generation: int, combined_output: str) -> bool:
+        """Repair the workspace unless a repair already finished after this check ran.
+
+        Called while holding the exclusive gate slot. When another check has
+        repaired the workspace in the meantime, this check just runs again.
+        """
+        if Lean4Client._workspace_repair_generation != repair_generation:
+            # Run again only on a repaired workspace; after a failed repair this
+            # check reports the workspace error instead of wiping it again.
+            return Lean4Client._last_workspace_repair_succeeded
+        repaired = False
+        try:
+            repaired = await self._repair_workspace_after_infrastructure_error(combined_output)
+            return repaired
+        finally:
+            Lean4Client._last_workspace_repair_succeeded = bool(repaired)
+            Lean4Client._workspace_repair_generation += 1
 
     def _resolve_executable(self, name: str) -> str:
         if self.lean_path:
@@ -1744,20 +2028,23 @@ class Lean4Client:
             return self._workspace_unavailable_result()
 
         temp_filename = f"MOTOProofCheck_{uuid.uuid4().hex}.lean"
-        async with self._get_lean_execution_lock():
+        async with self.lean_execution_gate().slot():
             workspace_ready = await self.ensure_workspace()
             if not workspace_ready:
                 return self._workspace_unavailable_result()
+            repair_generation = Lean4Client._workspace_repair_generation
             returncode, stdout, stderr = await self._run_lean_file_once(
                 temp_filename=temp_filename,
                 prepared_code=prepared_code,
                 timeout=timeout,
             )
-            combined_output = self._combined_process_output(stdout, stderr)
-            if returncode != 0 and is_lean_memory_failure_output(combined_output):
-                return self._out_of_memory_result(combined_output, raw_stderr=stderr.strip())
-            if self._is_workspace_infrastructure_error(combined_output):
-                repaired = await self._repair_workspace_after_infrastructure_error(combined_output)
+        combined_output = self._combined_process_output(stdout, stderr)
+        if returncode != 0 and is_lean_memory_failure_output(combined_output):
+            return self._out_of_memory_result(combined_output, raw_stderr=stderr.strip())
+        if self._is_workspace_infrastructure_error(combined_output):
+            # Repair rewrites the shared workspace, so it runs alone.
+            async with self.lean_execution_gate().slot(exclusive=True):
+                repaired = await self._repair_once_since(repair_generation, combined_output)
                 if repaired:
                     returncode, stdout, stderr = await self._run_lean_file_once(
                         temp_filename=temp_filename,
@@ -1856,17 +2143,74 @@ class Lean4Client:
         if not self.get_workspace_status()["ready"]:
             return LeanAxiomAudit(status="unavailable", detail="The Lean 4 workspace is not ready.")
 
+        cache_key = hashlib.sha256(prepared_code.encode("utf-8")).hexdigest()
+        cached = self._axiom_audit_cache.get(cache_key)
+        if cached is not None:
+            self._axiom_audit_cache.move_to_end(cache_key)
+            return cached
         marker = f"MOTO_AXIOM_AUDIT_{uuid.uuid4().hex}"
         audit_source = _build_axiom_audit_source(prepared_code, marker)
         temp_filename = f"MOTOAxiomAudit_{uuid.uuid4().hex}.lean"
-        async with self._get_lean_execution_lock():
+        async with self.lean_execution_gate().slot():
             returncode, stdout, stderr = await self._run_lean_file_once(
                 temp_filename=temp_filename,
                 prepared_code=audit_source,
                 timeout=timeout,
             )
         combined_output = self._combined_process_output(stdout, stderr)
-        return _parse_axiom_audit_output(returncode, combined_output, marker)
+        audit = _parse_axiom_audit_output(returncode, combined_output, marker)
+        if audit.status in {"reported", "blocked"}:
+            self._axiom_audit_cache[cache_key] = audit
+            while len(self._axiom_audit_cache) > _AXIOM_AUDIT_CACHE_LIMIT:
+                self._axiom_audit_cache.popitem(last=False)
+        return audit
+
+    @recorded_lean_check("probe_hypotheses", hypothesis_probe_argument)
+    async def probe_hypothesis_vacuity(
+        self, lean_code: str, theorem_name: str, timeout: int = 600
+    ) -> LeanHypothesisProbe:
+        """Try to prove that the hypotheses of an accepted theorem contradict each other.
+
+        Like ``audit_axioms``, this runs a second subprocess check of a copy of
+        an already accepted source. It never starts workspace setup, repairs the
+        workspace, or produces a compile receipt. Only ``contradictory`` carries
+        evidence; every other result says nothing about whether the hypotheses
+        can hold.
+        """
+        name = str(theorem_name or "").strip()
+        if not system_config.lean4_enabled:
+            return LeanHypothesisProbe(status="unavailable", detail="Lean 4 is disabled.")
+        if not name or not _LEAN_NAME_PATTERN.match(name):
+            return LeanHypothesisProbe(status="unavailable", detail="No usable theorem name.")
+        prepared_code = self._prepare_lean_code(lean_code)
+        if not prepared_code:
+            return LeanHypothesisProbe(status="unavailable", detail="No Lean 4 code was provided.")
+        if not self.get_workspace_status()["ready"]:
+            return LeanHypothesisProbe(
+                status="unavailable", detail="The Lean 4 workspace is not ready."
+            )
+
+        cache_key = hashlib.sha256(f"{name}\n{prepared_code}".encode("utf-8")).hexdigest()
+        cached = self._hypothesis_probe_cache.get(cache_key)
+        if cached is not None:
+            self._hypothesis_probe_cache.move_to_end(cache_key)
+            return cached
+        marker = f"MOTO_HYPOTHESIS_PROBE_{uuid.uuid4().hex}"
+        probe_source = _build_hypothesis_probe_source(prepared_code, name, marker)
+        temp_filename = f"MOTOHypothesisProbe_{uuid.uuid4().hex}.lean"
+        async with self.lean_execution_gate().slot():
+            returncode, stdout, stderr = await self._run_lean_file_once(
+                temp_filename=temp_filename,
+                prepared_code=probe_source,
+                timeout=timeout,
+            )
+        combined_output = self._combined_process_output(stdout, stderr)
+        probe = _parse_hypothesis_probe_output(returncode, combined_output, marker)
+        if probe.status != "unavailable":
+            self._hypothesis_probe_cache[cache_key] = probe
+            while len(self._hypothesis_probe_cache) > _HYPOTHESIS_PROBE_CACHE_LIMIT:
+                self._hypothesis_probe_cache.popitem(last=False)
+        return probe
 
     @recorded_lean_check("check_tactic_script", tactic_script_argument)
     async def check_tactic_script(
@@ -1955,22 +2299,25 @@ class Lean4Client:
             return self._workspace_unavailable_result(tactic_script=True)
 
         temp_filename = f"MOTOProofTacticCheck_{uuid.uuid4().hex}.lean"
-        async with self._get_lean_execution_lock():
+        async with self.lean_execution_gate().slot():
             workspace_ready = await self.ensure_workspace()
             if not workspace_ready:
                 return self._workspace_unavailable_result(tactic_script=True)
+            repair_generation = Lean4Client._workspace_repair_generation
             returncode, stdout, stderr = await self._run_lean_file_once(
                 temp_filename=temp_filename,
                 prepared_code=prepared_code,
                 timeout=timeout,
             )
-            combined_output = self._combined_process_output(stdout, stderr)
-            if returncode != 0 and is_lean_memory_failure_output(combined_output):
-                return self._out_of_memory_result(
-                    combined_output, raw_stderr=stderr.strip(), tactic_script=True
-                )
-            if self._is_workspace_infrastructure_error(combined_output):
-                repaired = await self._repair_workspace_after_infrastructure_error(combined_output)
+        combined_output = self._combined_process_output(stdout, stderr)
+        if returncode != 0 and is_lean_memory_failure_output(combined_output):
+            return self._out_of_memory_result(
+                combined_output, raw_stderr=stderr.strip(), tactic_script=True
+            )
+        if self._is_workspace_infrastructure_error(combined_output):
+            # Repair rewrites the shared workspace, so it runs alone.
+            async with self.lean_execution_gate().slot(exclusive=True):
+                repaired = await self._repair_once_since(repair_generation, combined_output)
                 if repaired:
                     returncode, stdout, stderr = await self._run_lean_file_once(
                         temp_filename=temp_filename,
@@ -2082,7 +2429,8 @@ class Lean4LspClient(Lean4Client):
         self._reader_task: Optional[asyncio.Task[None]] = None
         self._stderr_task: Optional[asyncio.Task[None]] = None
         self._startup_lock = asyncio.Lock()
-        self._operation_lock = asyncio.Lock()
+        # One check at a time on the server; waiting workflow checks go first.
+        self._operation_gate = LeanExecutionGate()
         self._pending_responses: dict[int, asyncio.Future[Any]] = {}
         self._diagnostics_by_uri: dict[str, dict[str, Any]] = {}
         self._file_progress_by_uri: dict[str, dict[str, Any]] = {}
@@ -2092,8 +2440,18 @@ class Lean4LspClient(Lean4Client):
         self._next_document_version = 0
         self._initialized = False
         self._lsp_healthy = True
+        # After a server failure LSP is retried once this monotonic time passes;
+        # the wait doubles with each failure in a row and resets on a success.
+        self._lsp_retry_at = 0.0
+        self._lsp_failure_backoff = 0.0
         self._idle_handle: Optional[asyncio.TimerHandle] = None
         self._expected_shutdown = False
+        self._server_mathlib_loading_noted = False
+        self._room_task: Optional[asyncio.Task[None]] = None
+        # True while the running server holds its slot in the shared Lean gate.
+        self._server_slot_held = False
+        self._closed = False
+        self.lean_execution_gate().set_resident_release_hook(self._make_room_for_queued_work)
 
     def uses_persistent_server(self) -> bool:
         return True
@@ -2103,6 +2461,8 @@ class Lean4LspClient(Lean4Client):
             self._server_process
             and self._server_process.returncode is None
             and self._initialized
+            and self._reader_task is not None
+            and not self._reader_task.done()
         )
 
     async def warm_start(self) -> None:
@@ -2114,7 +2474,7 @@ class Lean4LspClient(Lean4Client):
         self._subprocess_fallback._workspace_bootstrap_state = "ready"
         self._subprocess_fallback._workspace_unhealthy_error = ""
         self._subprocess_fallback._workspace_bootstrap_error = ""
-        if not system_config.lean4_lsp_enabled or not self._lsp_healthy:
+        if not system_config.lean4_lsp_enabled or not self._lsp_usable():
             return
         try:
             await self._ensure_server_started()
@@ -2122,6 +2482,9 @@ class Lean4LspClient(Lean4Client):
             await self._mark_unhealthy(f"warm start failed: {exc}")
 
     async def close(self) -> None:
+        # A closed client never starts another server (a check already waiting
+        # on it falls back to subprocess).
+        self._closed = True
         await super().close()
         await self._subprocess_fallback.close()
         await self._shutdown_server(mark_unhealthy=False)
@@ -2142,10 +2505,30 @@ class Lean4LspClient(Lean4Client):
         )
 
     async def _shutdown_if_idle(self) -> None:
-        if self._operation_lock.locked():
+        if self._operation_gate.busy() or self._operation_gate.has_waiters():
             self._schedule_idle_shutdown()
             return
-        await self._shutdown_server(mark_unhealthy=False)
+        # Hold the server's gate so no check starts a new server mid-shutdown.
+        await self._operation_gate.acquire(priority=LEAN_PRIORITY_WORKFLOW)
+        try:
+            await self._shutdown_server(mark_unhealthy=False)
+        finally:
+            self._operation_gate.release()
+
+    def _make_room_for_queued_work(self) -> None:
+        """Stop the idle server when queued Lean work needs its memory or a repair is due."""
+        if self._room_task is not None and not self._room_task.done():
+            return
+        if self._server_process is None:
+            return
+        if self._operation_gate.busy() or self._operation_gate.has_waiters():
+            return  # it stops taking new work (see _lsp_usable) and is stopped once idle
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        logger.info("Stopping the idle Lean 4 LSP server so queued Lean work can run.")
+        self._room_task = loop.create_task(self._shutdown_if_idle())
 
     async def _shutdown_server(self, *, mark_unhealthy: bool) -> None:
         self._cancel_idle_shutdown()
@@ -2160,6 +2543,13 @@ class Lean4LspClient(Lean4Client):
         process = self._server_process
         self._server_process = None
         self._initialized = False
+        # Take this server's reader tasks now: awaiting the exit below can let a
+        # new server start, and its tasks must not be cancelled here.
+        server_tasks = [self._reader_task, self._stderr_task]
+        self._reader_task = None
+        self._stderr_task = None
+        slot_held = self._server_slot_held
+        self._server_slot_held = False
 
         pending = list(self._pending_responses.values())
         self._pending_responses.clear()
@@ -2167,26 +2557,38 @@ class Lean4LspClient(Lean4Client):
             if not future.done():
                 future.set_exception(RuntimeError("Lean 4 LSP server stopped before replying."))
 
-        if process is not None:
-            if process.stdin is not None and not process.stdin.is_closing():
-                process.stdin.close()
-                with suppress(Exception):
-                    await process.stdin.wait_closed()
-            if process.returncode is None:
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    process.kill()
+        try:
+            if process is not None:
+                if process.stdin is not None and not process.stdin.is_closing():
+                    process.stdin.close()
                     with suppress(Exception):
-                        await process.wait()
+                        await process.stdin.wait_closed()
+                if process.returncode is None:
+                    process.terminate()
+                    try:
+                        await asyncio.wait_for(process.wait(), timeout=5)
+                    except asyncio.TimeoutError:
+                        process.kill()
+                        with suppress(Exception):
+                            await process.wait()
 
-        for task_name in ("_reader_task", "_stderr_task"):
-            task = getattr(self, task_name)
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                setattr(self, task_name, None)
+            for task in server_tasks:
+                if task is not None:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        finally:
+            # Also when this shutdown is cancelled midway: never orphan the
+            # server process or keep its gate slot.
+            if process is not None and process.returncode is None:
+                with suppress(Exception):
+                    process.kill()
+            for task in server_tasks:
+                if task is not None and not task.done():
+                    task.cancel()
+            self._server_mathlib_loading_noted = False
+            if slot_held:
+                # Only now has this server's memory been given back.
+                self.lean_execution_gate().release_resident()
 
         self._diagnostics_by_uri.clear()
         self._file_progress_by_uri.clear()
@@ -2348,9 +2750,15 @@ class Lean4LspClient(Lean4Client):
             if self.is_server_active():
                 return True
 
-            if self._server_process is not None and self._server_process.returncode is not None:
+            if self._server_process is not None:
+                # Exited, or its reader stopped: replace it with a fresh server.
                 await self._shutdown_server(mark_unhealthy=False)
 
+            if self._closed or not self.lean_execution_gate().try_acquire_resident():
+                # No room for another Mathlib load now (or a repair is due):
+                # this check runs as a queued subprocess instead.
+                return False
+            self._server_slot_held = True
             try:
                 process = await asyncio.create_subprocess_exec(
                     self.lake_path,
@@ -2385,16 +2793,124 @@ class Lean4LspClient(Lean4Client):
                 )
                 await self._send_notification("initialized", {})
                 self._initialized = True
+                if self._closed:
+                    # The client was closed while this server started.
+                    await self._shutdown_server(mark_unhealthy=False)
+                    return False
                 self._schedule_idle_shutdown()
                 logger.info("Lean 4 LSP server started for workspace %s", self.workspace_dir)
                 return True
+            except asyncio.CancelledError:
+                # Stopped while starting: stop the half-started server and give
+                # back its gate slot before passing the cancellation on.
+                await asyncio.shield(self._shutdown_server(mark_unhealthy=False))
+                raise
             except Exception as exc:
-                await self._mark_unhealthy(f"startup failed: {exc}")
+                await self._mark_unhealthy(f"startup failed: {type(exc).__name__}: {exc}")
                 return False
 
     async def _mark_unhealthy(self, reason: str) -> None:
-        logger.warning("Lean 4 LSP unhealthy; falling back to subprocess mode: %s", reason)
+        self._lsp_failure_backoff = min(
+            max(self._lsp_failure_backoff * 2, _LSP_RETRY_BACKOFF_MIN_SECONDS),
+            _LSP_RETRY_BACKOFF_MAX_SECONDS,
+        )
+        self._lsp_retry_at = time.monotonic() + self._lsp_failure_backoff
+        logger.warning(
+            "Lean 4 LSP unhealthy; using subprocess mode and retrying LSP in %.0f s: %s",
+            self._lsp_failure_backoff,
+            reason or "(no detail)",
+        )
         await self._shutdown_server(mark_unhealthy=True)
+
+    def _lsp_usable(self) -> bool:
+        """True when LSP may be used now, re-enabling it once its retry time passes."""
+        if self._closed:
+            return False
+        gate = self.lean_execution_gate()
+        if gate.exclusive_held_or_waiting() or gate.resident_blocking():
+            # A repair is due, or queued Lean work needs the server's memory:
+            # take no new work so the server can be stopped once idle.
+            return False
+        if not self._subprocess_fallback._workspace_ready:
+            return False  # a failed repair left the shared workspace unusable
+        if self._lsp_healthy:
+            return True
+        if self._lsp_retry_at and time.monotonic() >= self._lsp_retry_at:
+            logger.info("Retrying the Lean 4 LSP server after its failure wait.")
+            self._lsp_healthy = True
+            return True
+        return False
+
+    def _note_lsp_success(self) -> None:
+        self._lsp_failure_backoff = 0.0
+
+    def _should_overflow_to_subprocess(self) -> bool:
+        """Run beside the busy LSP server when memory allows another Lean process."""
+        if not (self._operation_gate.busy() or self._operation_gate.has_waiters()):
+            return False
+        if current_lean_check_priority() > LEAN_PRIORITY_WORKFLOW and self._operation_gate.has_waiters(
+            max_priority=LEAN_PRIORITY_WORKFLOW
+        ):
+            # Workflow checks waiting for the server go first.
+            return False
+        return self.lean_execution_gate().can_admit_now(require_memory=True)
+
+    async def _acquire_server_or_overflow(self) -> bool:
+        """Wait for the LSP server; False means run as a subprocess instead.
+
+        The check keeps its place in the queue while it waits; the choice is
+        looked at again periodically so a check queued while memory was short
+        can still run beside the server later.
+        """
+        acquire = asyncio.ensure_future(self._operation_gate.acquire())
+        try:
+            while True:
+                done, _ = await asyncio.wait({acquire}, timeout=_LSP_OVERFLOW_RECHECK_SECONDS)
+                if done:
+                    acquire.result()
+                    return True
+                if not self._lsp_usable() or self._should_overflow_to_subprocess():
+                    break
+        except BaseException:
+            await self._abandon_server_acquire(acquire)
+            raise
+        await self._abandon_server_acquire(acquire)
+        return False
+
+    async def _abandon_server_acquire(self, acquire: asyncio.Future) -> None:
+        acquire.cancel()
+        try:
+            await acquire
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+        # It was granted just as it was abandoned: give the slot back.
+        self._release_server()
+
+    def _release_server(self) -> None:
+        self._operation_gate.release()
+        # The server may now be idle; queued subprocess work may need it stopped.
+        self.lean_execution_gate().poke()
+
+    def _lsp_connection_broken(self) -> bool:
+        process = self._server_process
+        reader = self._reader_task
+        return bool(
+            process is None
+            or process.returncode is not None
+            or reader is None
+            or reader.done()
+        )
+
+    async def _restart_after_timeout(self, timeout: int) -> None:
+        # The server may still be elaborating the timed-out file; start fresh for
+        # the next check instead of queueing behind it. LSP stays enabled.
+        logger.warning(
+            "Lean 4 LSP check timed out after %s s; restarting the LSP server for the next check.",
+            timeout,
+        )
+        await self._shutdown_server(mark_unhealthy=False)
 
     @staticmethod
     def _diagnostic_is_error(diagnostic: dict[str, Any]) -> bool:
@@ -2507,7 +3023,7 @@ class Lean4LspClient(Lean4Client):
         tactic_ranges: Optional[list[tuple[int, int, str]]] = None,
     ) -> Lean4Result:
         if not await self._ensure_server_started():
-            raise RuntimeError("Lean 4 LSP server is unavailable.")
+            raise _LspUnavailableError("Lean 4 LSP server is unavailable.")
 
         temp_path = self.workspace_dir / temp_filename
         uri = temp_path.resolve().as_uri()
@@ -2518,6 +3034,10 @@ class Lean4LspClient(Lean4Client):
 
         try:
             await asyncio.to_thread(temp_path.write_bytes, prepared_code.encode("utf-8"))
+            if not self._server_mathlib_loading_noted:
+                # The first file opened makes this server load Mathlib.
+                self._server_mathlib_loading_noted = True
+                self.lean_execution_gate().note_resident_load()
             await self._send_notification(
                 "textDocument/didOpen",
                 {
@@ -2594,48 +3114,75 @@ class Lean4LspClient(Lean4Client):
         if not workspace_ready:
             return self._workspace_unavailable_result()
 
-        if not self._lsp_healthy:
+        if not self._lsp_usable() or self._should_overflow_to_subprocess():
             return await self._subprocess_fallback.check_proof(lean_code, timeout=timeout)
 
-        async with self._operation_lock:
-            self._cancel_idle_shutdown()
+        result: Optional[Lean4Result] = None
+        if await self._acquire_server_or_overflow():
             try:
-                result = await self._check_via_lsp(
-                    prepared_code,
-                    temp_filename=f"MOTOProofCheck_{uuid.uuid4().hex}.lean",
-                    timeout=timeout,
-                )
-                if not result.success and is_lean_memory_failure_output(result.error_output):
-                    return self._out_of_memory_result(result.error_output)
-                if self._is_workspace_infrastructure_error(result.error_output):
-                    await self._mark_unhealthy(result.error_output)
-                    return await self._subprocess_fallback.check_proof(lean_code, timeout=timeout)
-                if result.success:
-                    try:
-                        return await self._attach_success_evidence(
-                            result,
-                            original_source=lean_code,
-                            checked_source=prepared_code,
-                            checker_mode="lsp",
-                            timeout=timeout,
-                            verification_profile="full_proof",
-                        )
-                    except Exception as exc:
-                        logger.error("Lean LSP evidence capture failed after acceptance: %s", exc)
-                        return Lean4Result(
-                            success=False,
-                            error_output=(
-                                "LEAN 4 EVIDENCE ERROR: Lean accepted the source, but immutable "
-                                "proof-time evidence could not be captured. The proof was not registered."
-                            ),
-                        )
-                return result
-            except Exception as exc:
-                await self._mark_unhealthy(str(exc))
-                return await self._subprocess_fallback.check_proof(lean_code, timeout=timeout)
+                if self._lsp_usable():
+                    result = await self._lsp_check_proof_locked(lean_code, prepared_code, timeout)
             finally:
-                if self._lsp_healthy:
-                    self._schedule_idle_shutdown()
+                self._release_server()
+        if result is None:
+            return await self._subprocess_fallback.check_proof(lean_code, timeout=timeout)
+        return result
+
+    async def _lsp_check_proof_locked(
+        self, lean_code: str, prepared_code: str, timeout: int
+    ) -> Optional[Lean4Result]:
+        """Run one proof check on the LSP server; None means use subprocess instead."""
+        self._cancel_idle_shutdown()
+        try:
+            result = await self._check_via_lsp(
+                prepared_code,
+                temp_filename=f"MOTOProofCheck_{uuid.uuid4().hex}.lean",
+                timeout=timeout,
+            )
+            if not result.success and is_lean_memory_failure_output(result.error_output):
+                return self._out_of_memory_result(result.error_output)
+            if self._is_workspace_infrastructure_error(result.error_output):
+                await self._mark_unhealthy(result.error_output)
+                return None
+            self._note_lsp_success()
+            if result.success:
+                try:
+                    return await self._attach_success_evidence(
+                        result,
+                        original_source=lean_code,
+                        checked_source=prepared_code,
+                        checker_mode="lsp",
+                        timeout=timeout,
+                        verification_profile="full_proof",
+                    )
+                except Exception as exc:
+                    logger.error("Lean LSP evidence capture failed after acceptance: %s", exc)
+                    return Lean4Result(
+                        success=False,
+                        error_output=(
+                            "LEAN 4 EVIDENCE ERROR: Lean accepted the source, but immutable "
+                            "proof-time evidence could not be captured. The proof was not registered."
+                        ),
+                    )
+            return result
+        except asyncio.TimeoutError:
+            if self._lsp_connection_broken():
+                # The server or its reader died, so no verdict was coming.
+                await self._mark_unhealthy("TimeoutError: the LSP server stopped answering")
+                return None
+            await self._restart_after_timeout(timeout)
+            return Lean4Result(
+                success=False,
+                error_output=f"Lean 4 process timed out after {timeout} seconds.",
+            )
+        except _LspUnavailableError:
+            return None
+        except Exception as exc:
+            await self._mark_unhealthy(f"{type(exc).__name__}: {exc}")
+            return None
+        finally:
+            if self._lsp_healthy:
+                self._schedule_idle_shutdown()
 
     @recorded_lean_check("check_tactic_script", tactic_script_argument)
     async def check_tactic_script(
@@ -2722,64 +3269,105 @@ class Lean4LspClient(Lean4Client):
         if not workspace_ready:
             return self._workspace_unavailable_result(tactic_script=True)
 
-        if not self._lsp_healthy:
+        if not self._lsp_usable() or self._should_overflow_to_subprocess():
             return await self._subprocess_fallback._run_tactic_script_once(
                 theorem_header=theorem_header,
                 tactic_list=tactic_list,
                 timeout=timeout,
             )
 
-        async with self._operation_lock:
-            self._cancel_idle_shutdown()
+        result: Optional[Lean4Result] = None
+        if await self._acquire_server_or_overflow():
             try:
-                result = await self._check_via_lsp(
-                    prepared_code,
-                    temp_filename=f"MOTOProofTacticCheck_{uuid.uuid4().hex}.lean",
-                    timeout=timeout,
-                    tactic_ranges=tactic_ranges,
-                )
-                if not result.success and is_lean_memory_failure_output(result.error_output):
-                    return self._out_of_memory_result(result.error_output, tactic_script=True)
-                if self._is_workspace_infrastructure_error(result.error_output):
-                    await self._mark_unhealthy(result.error_output)
-                    return await self._subprocess_fallback._run_tactic_script_once(
-                        theorem_header=theorem_header,
-                        tactic_list=tactic_list,
-                        timeout=timeout,
+                if self._lsp_usable():
+                    result = await self._lsp_tactic_script_locked(
+                        theorem_header, tactic_list, prepared_code, tactic_ranges, timeout
                     )
-                if result.success:
-                    try:
-                        return await self._attach_success_evidence(
-                            result,
-                            original_source=self._compose_tactic_source_for_evidence(
-                                theorem_header, tactic_list
-                            ),
-                            checked_source=prepared_code,
-                            checker_mode="lsp",
-                            timeout=timeout,
-                            verification_profile="tactic_script",
-                        )
-                    except Exception as exc:
-                        logger.error("Lean LSP tactic evidence capture failed after acceptance: %s", exc)
-                        return Lean4Result(
-                            success=False,
-                            error_output=(
-                                "LEAN 4 EVIDENCE ERROR: Lean accepted the tactic script, but "
-                                "immutable proof-time evidence could not be captured."
-                            ),
-                            tactic_error_slice="Immutable proof-time evidence capture failed.",
-                        )
-                return result
-            except Exception as exc:
-                await self._mark_unhealthy(str(exc))
-                return await self._subprocess_fallback._run_tactic_script_once(
-                    theorem_header=theorem_header,
-                    tactic_list=tactic_list,
-                    timeout=timeout,
-                )
             finally:
-                if self._lsp_healthy:
-                    self._schedule_idle_shutdown()
+                self._release_server()
+        if result is None:
+            return await self._subprocess_fallback._run_tactic_script_once(
+                theorem_header=theorem_header,
+                tactic_list=tactic_list,
+                timeout=timeout,
+            )
+        return result
+
+    async def _lsp_tactic_script_locked(
+        self,
+        theorem_header: str,
+        tactic_list: list[str],
+        prepared_code: str,
+        tactic_ranges: list[tuple[int, int, str]],
+        timeout: int,
+    ) -> Optional[Lean4Result]:
+        """Run one tactic-script check on the LSP server; None means use subprocess instead."""
+        self._cancel_idle_shutdown()
+        try:
+            result = await self._check_via_lsp(
+                prepared_code,
+                temp_filename=f"MOTOProofTacticCheck_{uuid.uuid4().hex}.lean",
+                timeout=timeout,
+                tactic_ranges=tactic_ranges,
+            )
+            if not result.success and is_lean_memory_failure_output(result.error_output):
+                return self._out_of_memory_result(result.error_output, tactic_script=True)
+            if self._is_workspace_infrastructure_error(result.error_output):
+                await self._mark_unhealthy(result.error_output)
+                return None
+            self._note_lsp_success()
+            if result.success:
+                try:
+                    return await self._attach_success_evidence(
+                        result,
+                        original_source=self._compose_tactic_source_for_evidence(
+                            theorem_header, tactic_list
+                        ),
+                        checked_source=prepared_code,
+                        checker_mode="lsp",
+                        timeout=timeout,
+                        verification_profile="tactic_script",
+                    )
+                except Exception as exc:
+                    logger.error("Lean LSP tactic evidence capture failed after acceptance: %s", exc)
+                    return Lean4Result(
+                        success=False,
+                        error_output=(
+                            "LEAN 4 EVIDENCE ERROR: Lean accepted the tactic script, but "
+                            "immutable proof-time evidence could not be captured."
+                        ),
+                        tactic_error_slice="Immutable proof-time evidence capture failed.",
+                    )
+            return result
+        except asyncio.TimeoutError:
+            if self._lsp_connection_broken():
+                await self._mark_unhealthy("TimeoutError: the LSP server stopped answering")
+                return None
+            await self._restart_after_timeout(timeout)
+            error_output = f"Lean 4 process timed out after {timeout} seconds."
+            return Lean4Result(
+                success=False,
+                error_output=error_output,
+                tactic_error_slice=error_output,
+                failing_tactic_index=-1,
+            )
+        except _LspUnavailableError:
+            return None
+        except Exception as exc:
+            await self._mark_unhealthy(f"{type(exc).__name__}: {exc}")
+            return None
+        finally:
+            if self._lsp_healthy:
+                self._schedule_idle_shutdown()
+
+
+_LSP_OVERFLOW_RECHECK_SECONDS = 15.0
+_LSP_RETRY_BACKOFF_MIN_SECONDS = 60.0
+_LSP_RETRY_BACKOFF_MAX_SECONDS = 1800.0
+
+
+class _LspUnavailableError(RuntimeError):
+    """The LSP server could not start; its startup failure is already recorded."""
 
 
 _lean4_client: Optional[Lean4Client] = None

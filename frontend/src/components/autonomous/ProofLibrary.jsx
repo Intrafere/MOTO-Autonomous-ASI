@@ -13,12 +13,17 @@ import {
   getProofTranslationParts,
 } from '../../utils/proofPresentation';
 import MasterProofDetails from './MasterProofDetails';
+import ProofCheckModeModal from './ProofCheckModeModal';
+import ProofRunStatusControls from './ProofRunStatusControls';
+import { ProofHypothesisBadge, ProofHypothesisDetail } from './ProofHypothesisStatus';
 import { readBooleanStorage } from '../../utils/safeStorage';
 import useTranslatedDocuments from '../../hooks/useTranslatedDocuments';
+import { isProofRunBusy, useProofCheckRuntime } from '../../hooks/useProofCheckRuntime';
 import SyntheticLibOfferPanel from './SyntheticLibOfferPanel';
 import TranslationLanguageSwitch from '../translation/TranslationLanguageSwitch';
 import TranslationPendingNotice from '../translation/TranslationPendingNotice';
 import './FinalAnswerLibrary.css';
+import './AutonomousResearch.css';
 import './ProofLibrary.css';
 
 function formatDate(isoString) {
@@ -122,6 +127,12 @@ const PROOF_SEARCH_OPTIONS = [
   { id: 'verified_only', label: 'Verified only' },
 ];
 
+const PROOF_SOURCE_LABELS = {
+  brainstorm: 'Brainstorm',
+  paper: 'Paper',
+  proof_set: 'Proof collection',
+};
+
 const PROOF_LIBRARY_FILTERS = [
   { id: 'novel', label: 'Novel Proofs' },
   { id: 'duplicate_novel', label: 'Duplicate Novel Proofs' },
@@ -168,6 +179,19 @@ export default function ProofLibrary({
   const [proofSearchLoading, setProofSearchLoading] = useState(false);
   const [proofSearchExpandedId, setProofSearchExpandedId] = useState(null);
   const [proofSearchExpandedRecord, setProofSearchExpandedRecord] = useState(null);
+  const [proofCheckTarget, setProofCheckTarget] = useState(null);
+  const [proofCheckStarting, setProofCheckStarting] = useState(false);
+  const [proofActionMessage, setProofActionMessage] = useState('');
+  const {
+    getSourceState,
+    manualCheckEnabled,
+    manualCheckReason,
+    queueManualProofCheck,
+    stopProofRun,
+  } = useProofCheckRuntime();
+  // Only Autonomous sessions keep a proof store a new check can read from.
+  const proofSetChecksAvailable = proofScope === 'autonomous';
+  const filterLabel = PROOF_LIBRARY_FILTERS.find(({ id }) => id === filterNovelty)?.label || 'Proofs';
 
   const loadProofLibrary = async () => {
     const generation = ++libraryRequestGenerationRef.current;
@@ -285,6 +309,17 @@ export default function ProofLibrary({
     }
     return map;
   }, [filteredProofs]);
+
+  // A session's proofs can span several run groups; its collection check covers the
+  // whole session, so only the session's first group offers it.
+  const proofSetGroupBySession = useMemo(() => {
+    const map = new Map();
+    for (const group of runGroups) {
+      const sessionId = proofsBySession.get(group.sessionId)?.[0]?.session_id;
+      if (sessionId && !map.has(sessionId)) map.set(sessionId, group.sessionId);
+    }
+    return map;
+  }, [runGroups, proofsBySession]);
 
   // Library proofs are translated when opened: only the expanded, fully loaded entry.
   const expandedListProof = useMemo(
@@ -423,6 +458,27 @@ export default function ProofLibrary({
     activeDetailRequestRef.current = null;
     setExpandedId(null);
     setExpandedProof(null);
+  };
+
+  const startProofCheck = async (runMode, runOptions = {}) => {
+    const target = proofCheckTarget;
+    if (!target) return;
+    try {
+      setProofCheckStarting(true);
+      await queueManualProofCheck({
+        sourceType: 'proof_set',
+        sourceId: target.sourceId,
+        scope: 'autonomous',
+        runMode,
+        ...runOptions,
+      });
+      setProofActionMessage(`Queued ${runMode === 'loop_with_pruning' ? 'continuous' : 'one-round'} proof check for ${target.title}.`);
+      setProofCheckTarget(null);
+    } catch (checkError) {
+      setProofActionMessage(`Failed to queue proof check: ${checkError.message}`);
+    } finally {
+      setProofCheckStarting(false);
+    }
   };
 
   const handleDownloadLean = async (proof, event) => {
@@ -616,6 +672,23 @@ export default function ProofLibrary({
             Dismiss
           </button>
         </div>
+      )}
+
+      {proofActionMessage && (
+        <div className={`test-result-banner ${proofActionMessage.startsWith('Failed') ? 'test-result-banner--error' : 'test-result-banner--success'}`}>
+          {proofActionMessage}
+        </div>
+      )}
+      {proofCheckTarget && (
+        <ProofCheckModeModal
+          sourceTitle={proofCheckTarget.title}
+          sourceType="proof_set"
+          sourceId={proofCheckTarget.sourceId}
+          busy={proofCheckStarting}
+          error={proofActionMessage.startsWith('Failed') ? proofActionMessage : ''}
+          onClose={() => setProofCheckTarget(null)}
+          onConfirm={startProofCheck}
+        />
       )}
 
       <SyntheticLibOfferPanel
@@ -863,6 +936,41 @@ export default function ProofLibrary({
                   aria-label={`Proofs for ${formatRunPromptPreview(group.userPrompt)}`}
                   hidden={!isRunExpanded}
                 >
+                  {isRunExpanded && proofSetChecksAvailable
+                    && proofSetGroupBySession.get(sessionProofs[0].session_id) === group.sessionId && (() => {
+                    const proofSetSourceId = `${sessionProofs[0].session_id}:${filterNovelty}`;
+                    const proofSetTitle = `${filterLabel} of ${formatRunPromptPreview(group.userPrompt)}`;
+                    const proofCheckState = getSourceState('proof_set', proofSetSourceId, 'autonomous');
+                    const proofCheckLabel = proofCheckState?.status === 'queued'
+                      ? 'Queueing Proof Check...'
+                      : proofCheckState?.status === 'running'
+                        ? `Proof Check Running${proofCheckState.candidateCount ? ` (${proofCheckState.candidateCount})` : '...'}`
+                        : 'Try to prove with Lean 4 theorem prover';
+                    const proofCheckTitle = proofCheckState?.status === 'running'
+                      ? 'A proof verification is already running for these proofs.'
+                      : manualCheckReason || `Prove new results from this session's ${filterLabel.toLowerCase()} only, without brainstorm or paper text.${searchTerm.trim() ? ' The search box does not narrow this set.' : ''}`;
+                    return (
+                      <div className="proof-library-group-actions">
+                        <button
+                          type="button"
+                          className="btn-download"
+                          onClick={() => {
+                            setProofActionMessage('');
+                            setProofCheckTarget({ sourceId: proofSetSourceId, title: proofSetTitle });
+                          }}
+                          disabled={!manualCheckEnabled || isProofRunBusy(proofCheckState)}
+                          title={proofCheckTitle}
+                        >
+                          {proofCheckLabel}
+                        </button>
+                        <ProofRunStatusControls
+                          run={proofCheckState}
+                          sourceLabel={proofSetTitle}
+                          onStop={stopProofRun}
+                        />
+                      </div>
+                    );
+                  })()}
                   {isRunExpanded && (
                   <div className="answer-list">
                     {sessionProofs.map((proof) => {
@@ -934,6 +1042,7 @@ export default function ProofLibrary({
                                   {formatMasterProofBadge(proof)}
                                 </span>
                               )}
+                              <ProofHypothesisBadge proof={proof} className="word-count" />
                               <span className="word-count">
                                 {proof.solver || 'Lean 4'}
                               </span>
@@ -941,7 +1050,7 @@ export default function ProofLibrary({
                                 {proof.attempt_count || 1} attempt{(proof.attempt_count || 1) !== 1 ? 's' : ''}
                               </span>
                               <span className="word-count">
-                                Source: {proof.source_type === 'brainstorm' ? 'Brainstorm' : 'Paper'}
+                                Source: {PROOF_SOURCE_LABELS[proof.source_type] || proof.source_type || 'Unknown'}
                               </span>
                             </div>
 
@@ -1004,6 +1113,11 @@ export default function ProofLibrary({
                                       <p>{getDisplayedProofText(proof, 'novelty_reasoning', expandedProof.novelty_reasoning)}</p>
                                     </div>
                                   )}
+                                  <ProofHypothesisDetail
+                            proof={expandedProof}
+                            variant="library"
+                            reason={getDisplayedProofText(proof, 'hypothesis_status_reason', expandedProof.hypothesis_status_reason)}
+                          />
                                   <div className="proof-detail-section">
                                     <h4>Discovery Ranking Scope</h4>
                                     <p>
@@ -1156,6 +1270,7 @@ export default function ProofLibrary({
                         {formatMasterProofBadge(proof)}
                       </span>
                     )}
+                    <ProofHypothesisBadge proof={proof} className="word-count" />
                     <span className="word-count">
                       {proof.solver || 'Lean 4'}
                     </span>
@@ -1204,6 +1319,11 @@ export default function ProofLibrary({
                             <p>{getDisplayedProofText(proof, 'novelty_reasoning', expandedProof.novelty_reasoning)}</p>
                           </div>
                         )}
+                        <ProofHypothesisDetail
+                            proof={expandedProof}
+                            variant="library"
+                            reason={getDisplayedProofText(proof, 'hypothesis_status_reason', expandedProof.hypothesis_status_reason)}
+                          />
                         <div className="proof-detail-section">
                           <h4>Discovery Ranking Scope</h4>
                           <p>

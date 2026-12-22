@@ -23,6 +23,7 @@ EXPECTED_FEATURE_FIELDS = {
     "openai_compatible_available",
     "autonomous_director_available",
     "chat_log_capture_available",
+    "save_restart_available",
     "subscription_providers",
     "syntheticlib_product_state",
 }
@@ -63,6 +64,7 @@ def test_features_response_rejects_unknown_fields() -> None:
         "openai_compatible_available": True,
         "autonomous_director_available": True,
         "chat_log_capture_available": True,
+        "save_restart_available": True,
         "subscription_providers": [],
         "syntheticlib_product_state": "coming_soon",
         "unexpected": "not part of the stable contract",
@@ -84,6 +86,7 @@ def test_features_lists_every_cloud_subscription_provider(generic_mode: bool) ->
     with mock.patch.object(features.system_config, "generic_mode", generic_mode):
         payload = asyncio.run(features.get_features())
     FeaturesResponse.model_validate(payload)
+    assert payload["save_restart_available"] is (not generic_mode)
     listed = {entry["id"]: entry for entry in payload["subscription_providers"]}
     assert set(listed) == {provider.provider_id for provider in CLOUD_PROVIDERS}
     for provider in CLOUD_PROVIDERS:

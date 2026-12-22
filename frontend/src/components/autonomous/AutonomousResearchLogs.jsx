@@ -6,6 +6,7 @@
 import React, { useRef, useEffect, useMemo, useState } from 'react';
 import { autonomousAPI } from '../../services/api';
 import ApiCallLogs from '../ApiCallLogs';
+import useScrollToNewestActivity from '../../hooks/useScrollToNewestActivity';
 import ProofCompetitionBenchmarkReport from './ProofCompetitionBenchmarkReport';
 import { getNoveltyGroupSize } from '../../utils/proofPresentation';
 import { withProofModel } from '../../utils/activityNormalization';
@@ -18,6 +19,7 @@ import {
   formatProofName,
   withRouteIdentity,
   masterProofCountNote,
+  proofCandidatesFoundText,
   formatProofCheckCompleteText,
   isProofCheckErrorEvent,
   MODEL_OUTPUT_NORMALIZED_EVENT,
@@ -34,17 +36,9 @@ import './AutonomousResearch.css';
 
 const AutonomousResearchLogs = ({ stats, events }) => {
   const eventsContainerRef = useRef(null);
-  const prevEventsLengthRef = useRef(0);
   const [expandedSubmitters, setExpandedSubmitters] = useState({});
 
-  // Auto-scroll event log only when new events are added (not on mount/tab switch)
-  useEffect(() => {
-    const currentLength = events ? events.length : 0;
-    if (currentLength > prevEventsLengthRef.current && eventsContainerRef.current) {
-      eventsContainerRef.current.scrollTop = eventsContainerRef.current.scrollHeight;
-    }
-    prevEventsLengthRef.current = currentLength;
-  }, [events]);
+  useScrollToNewestActivity(eventsContainerRef, events);
 
   // Calculate per-submitter statistics from individual events
   // These come from the aggregator's direct 'submission_accepted'/'submission_rejected' events
@@ -236,10 +230,8 @@ const AutonomousResearchLogs = ({ stats, events }) => {
           proofRoundLabel() ? `${proofRoundLabel()} discovery` : 'Proof discovery',
         );
       case 'proof_check_candidates_found': {
-        const count = Number(data.count || 0);
-        const subject = count === 1 ? 'proof candidate' : 'proof candidates';
         const prefix = proofRoundLabel() ? `${proofRoundLabel()} discovery` : 'Proof discovery';
-        return `${prefix} found ${count} ${subject}; ${count} will be attempted${masterProofCountNote(data)}`;
+        return proofCandidatesFoundText(data, prefix);
       }
       case 'proof_candidate_list_review_started':
         return `Validator review started for proof-list attempt ${data.list_attempt || 1} (${data.proposed_count || 0} proposed${masterProofCountNote(data, 'proposed')})`;

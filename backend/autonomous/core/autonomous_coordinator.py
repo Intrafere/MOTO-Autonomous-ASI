@@ -26,6 +26,7 @@ from backend.shared.models import (
     ProofStageResult,
     ProofRoleConfigSnapshot,
     ProofCompetitionConfig,
+    ProofRoleRuntimeConfig,
     ProofRuntimeConfigSnapshot,
     TopicSelectionSubmission,
     SubmitterConfig,
@@ -361,6 +362,8 @@ class AutonomousCoordinator:
         self.direct_answer_finish_callback: Optional[Callable[[str], Any]] = None
         self._direct_answer_enabled = False
         self._direct_answer_writing = False
+        # Why the direct answer now being prepared or written was asked for (empty otherwise).
+        self._direct_answer_reason = ""
         self._direct_answer_baseline_topics: set = set()
         self._direct_answer_sequence = 0
         self._api_log_callback: Optional[Callable[..., Any]] = None
@@ -494,6 +497,8 @@ class AutonomousCoordinator:
         self._allow_mathematical_proofs: bool = True
         self._allow_research_papers: bool = True
         self._proof_competition = ProofCompetitionConfig()
+        # Optional model that chooses which proofs to attempt; None: Rigor & Proofs chooses.
+        self._proof_selection: Optional[ProofRoleRuntimeConfig] = None
         self._force_tier3_after_paper: bool = False  # Force Tier 3 after current paper completes
         self._force_tier3_immediate: bool = False  # Force Tier 3 immediately (skip incomplete work)
         
@@ -962,6 +967,26 @@ class AutonomousCoordinator:
         logger.info("Research paper output disabled; skipping Tier 2 paper compilation")
         await self._save_proofs_only_next_topic_state()
 
+    def _proof_selection_model_config(self) -> Optional[ModelConfig]:
+        """Route config of the model that chooses proofs, when one is set."""
+        selection = self._proof_selection
+        if selection is None:
+            return None
+        return ModelConfig(
+            provider=selection.provider,
+            model_id=selection.model_id,
+            openrouter_model_id=selection.model_id if selection.provider == "openrouter" else None,
+            openrouter_provider=selection.openrouter_provider,
+            openrouter_reasoning_effort=selection.openrouter_reasoning_effort,
+            lm_studio_fallback_id=selection.lm_studio_fallback_id,
+            context_window=selection.context_window,
+            max_output_tokens=selection.max_output_tokens,
+            supercharge_enabled=selection.supercharge_enabled,
+            supercharge_acceptance_depth=selection.supercharge_acceptance_depth,
+            temperature=selection.temperature,
+            max_call_seconds=selection.max_call_seconds,
+        )
+
     def _build_proof_runtime_config_snapshot(self) -> Dict[str, Any]:
         """Build the persisted runtime snapshot used by proof routes/manual checks."""
         rigor_config = ProofRoleConfigSnapshot(
@@ -1011,6 +1036,11 @@ class AutonomousCoordinator:
             proof_competition=(
                 getattr(self, "_proof_competition", ProofCompetitionConfig())
                 if self._allow_mathematical_proofs else ProofCompetitionConfig()
+            ),
+            selection=(
+                ProofRoleConfigSnapshot.model_validate(self._proof_selection.model_dump())
+                if getattr(self, "_proof_selection", None) is not None
+                else ProofRoleConfigSnapshot()
             ),
         ).model_dump(mode="json")
 
@@ -1415,18 +1445,30 @@ class AutonomousCoordinator:
                 f"{automatic_role_base}_"
                 f"{proof_run_role_suffix('autonomous', self._run_id)}"
             )
-            proof_submitter_config = api_client_manager.get_role_config(
+            # Choosing proofs (identification) may use its own model; solving
+            # (lemma search, formalization) always uses the proof-solving model.
+            proof_selection_config = api_client_manager.get_role_config(
                 f"autonomous_proof_identification_{automatic_role_base}"
             )
+            proof_submitter_config = api_client_manager.get_role_config(
+                f"autonomous_proof_formalization_{automatic_role_base}"
+            ) or proof_selection_config
             proof_validator_config = api_client_manager.get_role_config(
                 f"autonomous_proof_candidate_list_validator_{automatic_role_base}"
             )
-            if proof_submitter_config is None or proof_validator_config is None:
+            if (
+                proof_selection_config is None
+                or proof_submitter_config is None
+                or proof_validator_config is None
+            ):
                 raise RuntimeError(
                     "Automatic proof roles are missing configured submitter or Validator models."
                 )
+            api_client_manager.configure_role(
+                f"autonomous_proof_identification_{automatic_role_suffix}",
+                proof_selection_config,
+            )
             for role_name in (
-                "identification",
                 "lemma_search",
                 "formalization",
             ):
@@ -1562,6 +1604,15 @@ class AutonomousCoordinator:
                         submitter_model=submitter_model,
                         submitter_context=submitter_context,
                         submitter_max_tokens=submitter_max_tokens,
+                        selection_model=(
+                            self._proof_selection.model_id if self._proof_selection else ""
+                        ),
+                        selection_context=(
+                            self._proof_selection.context_window if self._proof_selection else 0
+                        ),
+                        selection_max_tokens=(
+                            self._proof_selection.max_output_tokens if self._proof_selection else 0
+                        ),
                         validator_model=self._validator_model,
                         validator_context=self._validator_context,
                         validator_max_tokens=self._validator_max_tokens,
@@ -2118,6 +2169,7 @@ class AutonomousCoordinator:
         allow_mathematical_proofs: bool = True,
         allow_research_papers: bool = True,
         proof_competition: Optional[ProofCompetitionConfig] = None,
+        proof_selection: Optional[ProofRoleRuntimeConfig] = None,
         validator_supercharge_enabled: bool = False,
         validator_supercharge_acceptance_depth: int = DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
         validator_temperature: Optional[float] = None,
@@ -2241,6 +2293,11 @@ class AutonomousCoordinator:
         self._proof_competition = (
             ProofCompetitionConfig.model_validate(proof_competition or {}).model_copy(deep=True)
             if self._allow_mathematical_proofs else ProofCompetitionConfig()
+        )
+        self._proof_selection = (
+            ProofRoleRuntimeConfig.model_validate(proof_selection).model_copy(deep=True)
+            if proof_selection is not None and self._allow_mathematical_proofs
+            else None
         )
         if not self._allow_mathematical_proofs:
             # The coordinator is a singleton, so a new papers-only run must not
@@ -2604,7 +2661,7 @@ class AutonomousCoordinator:
 
         api_client_manager.configure_role(
             "autonomous_proof_identification_brainstorm",
-            ModelConfig(
+            self._proof_selection_model_config() or ModelConfig(
                 provider=high_param_provider,
                 model_id=self._high_param_model,
                 openrouter_model_id=self._high_param_model if high_param_provider == "openrouter" else None,
@@ -2676,7 +2733,7 @@ class AutonomousCoordinator:
 
         api_client_manager.configure_role(
             "autonomous_proof_identification_paper",
-            ModelConfig(
+            self._proof_selection_model_config() or ModelConfig(
                 provider=high_param_provider,
                 model_id=self._high_param_model,
                 openrouter_model_id=self._high_param_model if high_param_provider == "openrouter" else None,
@@ -2758,7 +2815,7 @@ class AutonomousCoordinator:
 
         api_client_manager.configure_role(
             "autonomous_proof_identification_manual_brainstorm",
-            ModelConfig(
+            self._proof_selection_model_config() or ModelConfig(
                 provider=high_param_provider,
                 model_id=self._high_param_model,
                 openrouter_model_id=self._high_param_model if high_param_provider == "openrouter" else None,
@@ -2812,7 +2869,7 @@ class AutonomousCoordinator:
 
         api_client_manager.configure_role(
             "autonomous_proof_identification_manual_paper",
-            ModelConfig(
+            self._proof_selection_model_config() or ModelConfig(
                 provider=high_param_provider,
                 model_id=self._high_param_model,
                 openrouter_model_id=self._high_param_model if high_param_provider == "openrouter" else None,
@@ -3917,6 +3974,11 @@ class AutonomousCoordinator:
     def direct_answer_writing(self) -> bool:
         return self._direct_answer_writing
 
+    @property
+    def direct_answer_reason(self) -> str:
+        """The reason of the direct answer being prepared or written, else empty."""
+        return self._direct_answer_reason
+
     async def _completed_brainstorm_ids(self) -> set:
         return {
             item.topic_id
@@ -3993,6 +4055,13 @@ class AutonomousCoordinator:
 
     async def _write_direct_answer(self, reason: str) -> Dict[str, Any]:
         """Ask Main Submitter 1 once to answer the user's question, then save the answer."""
+        self._direct_answer_reason = reason
+        try:
+            return await self._write_direct_answer_now(reason)
+        finally:
+            self._direct_answer_reason = ""
+
+    async def _write_direct_answer_now(self, reason: str) -> Dict[str, Any]:
         from backend.autonomous.memory.direct_answer_memory import direct_answer_memory
         from backend.autonomous.prompts.direct_answer_prompts import (
             build_direct_answer_messages,
@@ -4134,13 +4203,17 @@ class AutonomousCoordinator:
     async def _finish_exploration_with_direct_answer(self) -> None:
         """End a run whose exploration finished on its own: answer, then retire the session."""
         await self._write_direct_answer(DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE)
+        await self._retire_answered_session()
+        self._mark_direct_answer_stop(DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE)
+
+    async def _retire_answered_session(self) -> None:
+        """A finished exploration was answered: the session is complete, not resumable."""
         try:
             await research_metadata.clear_workflow_state()
             if session_manager.is_session_active:
                 await session_manager.update_metadata({"status": "complete"})
         except Exception:
             logger.exception("Could not mark the answered session as complete")
-        self._mark_direct_answer_stop(DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE)
 
     def start_direct_answer_in_background(self, reason: str) -> bool:
         """After a Stop, write the direct answer as the run's tracked final task."""
@@ -4164,6 +4237,9 @@ class AutonomousCoordinator:
             while not self._stop_event.is_set():
                 try:
                     await self._write_direct_answer(reason)
+                    if reason == DIRECT_ANSWER_REASON_EXPLORATION_COMPLETE:
+                        # A Save & Restart interrupted the answer to a finished exploration.
+                        await self._retire_answered_session()
                     self._mark_direct_answer_stop(reason)
                     break
                 except RetryableProviderError as error:
@@ -4288,7 +4364,7 @@ class AutonomousCoordinator:
                     )
                     provider = configured_route_provider
                     role_id = self._terminal_event.role_id
-                    title = "Model configuration requires repair"
+                    title = self._terminal_event.title or "Model configuration requires repair"
                 elif is_context_overflow:
                     notification_key = f"proof-context-overflow:{run_id}"
                     provider = configured_route_provider

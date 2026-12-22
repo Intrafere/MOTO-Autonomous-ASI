@@ -173,6 +173,45 @@ def test_newline_spam_truncation_still_raises():
         sanitize_json_response('{"a": "x",\ns  "b": "y' + "\\n" * 12)
 
 
+# A finished reply whose string value is closed with two quotes. Its quote
+# count leaves a string open, which once read as output cut off at the limit.
+DOUBLED_QUOTE_REPLY = (
+    '{\n  "submission": "Main result, with all prior errors corrected."",\n'
+    '  "reasoning": "This submission corrects the earlier derivation."\n}'
+)
+
+
+@pytest.mark.parametrize("text", [DOUBLED_QUOTE_REPLY, "[" + DOUBLED_QUOTE_REPLY + "]"])
+def test_doubled_closing_quote_is_not_reported_as_truncation(text):
+    repairs: list = []
+    with pytest.raises(ValueError) as excinfo:
+        parse_json(text, repairs=repairs)
+    message = str(excinfo.value)
+    assert message.startswith("JSON response is malformed")
+    assert "two quotes" in message
+    assert "truncated" not in message
+    assert "concise" not in message
+    # The model's text never enters the retry-facing message.
+    assert "prior errors" not in message
+    assert repairs == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Cut off mid-string: no closing brace at the end.
+        '{"submission": "Main result."",\n  "reasoning": "This submission cor',
+        # Ends with a closing brace inside an unfinished string, no doubled quote.
+        '{"submission": "Let $x = \\frac{a}{b}',
+        # Empty string values are valid and are not counted as doubled quotes.
+        '{"a": "", "b": [""], "c": "unterminated}',
+    ],
+)
+def test_cut_off_output_keeps_the_truncation_message(text):
+    with pytest.raises(ValueError, match="truncated at max_tokens"):
+        parse_json(text)
+
+
 def test_first_of_several_objects_is_used():
     assert parse_json('{"a": "first"} {"a": "second"}') == {"a": "first"}
 

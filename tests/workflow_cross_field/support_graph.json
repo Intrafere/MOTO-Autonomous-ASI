@@ -79,7 +79,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -775,7 +776,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -2576,6 +2578,460 @@
       "test_selectors": [
         "tests/workflow_real_adapters/test_cli_control_routes.py::test_real_start_template_replays_through_cli_into_the_next_real_start"
       ]
+    },
+    {
+      "adapter": "browser_smoke",
+      "asserted_invariants": [],
+      "binding_selectors": [],
+      "blocked_dependencies": [],
+      "declared": false,
+      "evidence_binding": null,
+      "faked_dependencies": [],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": false,
+      "observed_transition": null,
+      "real_components": [],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": null,
+      "scenario_id": null,
+      "source_identity": null,
+      "status": "uncovered",
+      "test_file": null,
+      "test_selectors": []
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_bad_extension_never_fails_the_main_reply"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "novelty reply supplied as a fixed string"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "a malformed hypothesis extension leaves the main novelty reply parsed and unchanged",
+      "real_components": [
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_hypothesis_bad_extension_never_fails_reply",
+      "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_bad_extension_never_fails_the_main_reply",
+      "status": "passed",
+      "test_file": "tests/unit/test_proof_hypothesis_status.py",
+      "test_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_bad_extension_never_fails_the_main_reply"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_collapsed_status_rates_not_novel_standalone"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "novelty assessments supplied by the test"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "a contradictory or reduces-to-solved status rates the theorem not_novel standalone",
+      "real_components": [
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_hypothesis_collapse_rates_not_novel_standalone",
+      "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_collapsed_status_rates_not_novel_standalone",
+      "status": "passed",
+      "test_file": "tests/unit/test_proof_hypothesis_status.py",
+      "test_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_collapsed_status_rates_not_novel_standalone"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_details_collapse_rates_not_novel"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "novelty model replies"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "the full novelty assessment applies a collapsed hypothesis status to the stored tier",
+      "real_components": [
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_hypothesis_details_collapse_not_novel",
+      "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_details_collapse_rates_not_novel",
+      "status": "passed",
+      "test_file": "tests/unit/test_proof_hypothesis_status.py",
+      "test_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_details_collapse_rates_not_novel"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_invalid_status_is_unclassified_and_drops_the_reason"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "novelty reply supplied as a fixed string"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "an unknown hypothesis status becomes unclassified and its reason is dropped",
+      "real_components": [
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_hypothesis_invalid_status_unclassified",
+      "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_invalid_status_is_unclassified_and_drops_the_reason",
+      "status": "passed",
+      "test_file": "tests/unit/test_proof_hypothesis_status.py",
+      "test_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_invalid_status_is_unclassified_and_drops_the_reason"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_lean_contradiction_overrides_a_model_unconditional"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "novelty assessment and Lean probe result supplied by the test"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "a Lean-proved contradiction overrides a review that called the theorem unconditional",
+      "real_components": [
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_hypothesis_lean_contradiction_wins",
+      "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_lean_contradiction_overrides_a_model_unconditional",
+      "status": "passed",
+      "test_file": "tests/unit/test_proof_hypothesis_status.py",
+      "test_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_lean_contradiction_overrides_a_model_unconditional"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_non_collapsed_status_keeps_the_rating"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "novelty assessments supplied by the test"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "unverified, live, unconditional, or unclassified statuses keep the independent rating",
+      "real_components": [
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_hypothesis_live_status_keeps_rating",
+      "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_non_collapsed_status_keeps_the_rating",
+      "status": "passed",
+      "test_file": "tests/unit/test_proof_hypothesis_status.py",
+      "test_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_non_collapsed_status_keeps_the_rating"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/unit/test_lean_hypothesis_probe.py::test_parse_errors_are_unavailable"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "Lean output supplied by the test"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "Lean errors in the vacuity probe report unavailable, never a contradiction",
+      "real_components": [
+        "backend/shared/lean4_client.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_hypothesis_probe_errors_unavailable",
+      "source_identity": "pytest:tests/unit/test_lean_hypothesis_probe.py::test_parse_errors_are_unavailable",
+      "status": "passed",
+      "test_file": "tests/unit/test_lean_hypothesis_probe.py",
+      "test_selectors": [
+        "tests/unit/test_lean_hypothesis_probe.py::test_parse_errors_are_unavailable"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_collapse_claim_without_a_reason_becomes_unverified"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "novelty reply supplied as a fixed string"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "a collapse claim without a reason is downgraded to unverified and cannot lower the rating",
+      "real_components": [
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_hypothesis_unreasoned_collapse_unverified",
+      "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_collapse_claim_without_a_reason_becomes_unverified",
+      "status": "passed",
+      "test_file": "tests/unit/test_proof_hypothesis_status.py",
+      "test_selectors": [
+        "tests/unit/test_proof_hypothesis_status.py::test_collapse_claim_without_a_reason_becomes_unverified"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/integration/test_proof_hypothesis_registration.py::test_lean_proved_contradiction_rates_not_novel_without_a_followup"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "proof database",
+        "novelty model replies",
+        "Lean vacuity probe",
+        "WebSocket broadcaster"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "a Lean-proved contradictory theorem is registered as a not_novel record",
+      "real_components": [
+        "backend/autonomous/core/proof_registration.py",
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_registration_lean_contradiction_stored_not_novel",
+      "source_identity": "pytest:tests/integration/test_proof_hypothesis_registration.py::test_lean_proved_contradiction_rates_not_novel_without_a_followup",
+      "status": "passed",
+      "test_file": "tests/integration/test_proof_hypothesis_registration.py",
+      "test_selectors": [
+        "tests/integration/test_proof_hypothesis_registration.py::test_lean_proved_contradiction_rates_not_novel_without_a_followup"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/integration/test_proof_hypothesis_registration.py::test_probe_exception_is_unavailable_and_registration_succeeds"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "proof database",
+        "novelty model replies",
+        "Lean vacuity probe",
+        "WebSocket broadcaster"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "a failing vacuity probe is recorded as unavailable and registration still succeeds",
+      "real_components": [
+        "backend/autonomous/core/proof_registration.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_registration_probe_failure_still_registers",
+      "source_identity": "pytest:tests/integration/test_proof_hypothesis_registration.py::test_probe_exception_is_unavailable_and_registration_succeeds",
+      "status": "passed",
+      "test_file": "tests/integration/test_proof_hypothesis_registration.py",
+      "test_selectors": [
+        "tests/integration/test_proof_hypothesis_registration.py::test_probe_exception_is_unavailable_and_registration_succeeds"
+      ]
+    },
+    {
+      "adapter": "focused_production",
+      "asserted_invariants": [
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [
+        "tests/integration/test_proof_hypothesis_registration.py::test_review_judged_collapse_on_a_brainstorm_records_one_followup"
+      ],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "direct",
+      "faked_dependencies": [
+        "proof database",
+        "novelty model replies",
+        "Lean vacuity probe",
+        "WebSocket broadcaster"
+      ],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "a review-judged collapse on a brainstorm is stored and records one prove-the-hypotheses-fail target",
+      "real_components": [
+        "backend/autonomous/core/proof_registration.py",
+        "backend/autonomous/core/proof_novelty.py"
+      ],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "focused_registration_review_collapse_records_followup",
+      "source_identity": "pytest:tests/integration/test_proof_hypothesis_registration.py::test_review_judged_collapse_on_a_brainstorm_records_one_followup",
+      "status": "passed",
+      "test_file": "tests/integration/test_proof_hypothesis_registration.py",
+      "test_selectors": [
+        "tests/integration/test_proof_hypothesis_registration.py::test_review_judged_collapse_on_a_brainstorm_records_one_followup"
+      ]
+    },
+    {
+      "adapter": "model",
+      "asserted_invariants": [
+        "solution_path.activation_review_fenced",
+        "proof_competition.secondary_after_primary_exhaustion",
+        "provider.exact_role_and_cooldown_scope",
+        "feedback_projection.newest_five_whole",
+        "bulk_mutation.atomic_revision_fenced",
+        "runtime_root.single_owner_bound_paths",
+        "proof_run.identity_generation_fenced",
+        "proof_framing.allowed_outputs_gate",
+        "sleep.unique_owner_released",
+        "supercharge_creativity.routing_separation",
+        "proof_novelty.group_atomic_same_run",
+        "leanoj.parent_control_generation_fences_children",
+        "model_output.contract_failure_not_semantic",
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      ],
+      "binding_selectors": [],
+      "blocked_dependencies": [],
+      "declared": true,
+      "evidence_binding": "model",
+      "faked_dependencies": [],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": true,
+      "observed_transition": "direct model actions preserve declared product laws",
+      "real_components": [],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": "pytest",
+      "scenario_id": "model_current_product_law_families",
+      "source_identity": "pytest:tests/workflow_scenarios/test_cross_field_analysis.py::test_model_cross_field_scenarios_preserve_invariants_and_exercise_fields",
+      "status": "passed",
+      "test_file": "tests/workflow_scenarios/test_cross_field_analysis.py",
+      "test_selectors": [
+        "tests/workflow_scenarios/test_cross_field_analysis.py::test_model_cross_field_scenarios_preserve_invariants_and_exercise_fields"
+      ]
+    },
+    {
+      "adapter": "real_coordinator",
+      "asserted_invariants": [],
+      "binding_selectors": [],
+      "blocked_dependencies": [],
+      "declared": false,
+      "evidence_binding": null,
+      "faked_dependencies": [],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": false,
+      "observed_transition": null,
+      "real_components": [],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": null,
+      "scenario_id": null,
+      "source_identity": null,
+      "status": "uncovered",
+      "test_file": null,
+      "test_selectors": []
+    },
+    {
+      "adapter": "real_route",
+      "asserted_invariants": [],
+      "binding_selectors": [],
+      "blocked_dependencies": [],
+      "declared": false,
+      "evidence_binding": null,
+      "faked_dependencies": [],
+      "field": "hypothesis_novelty",
+      "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel",
+      "observed": false,
+      "observed_transition": null,
+      "real_components": [],
+      "risk_id": "risk.conditional_proof_novelty_inflated",
+      "runner": null,
+      "scenario_id": null,
+      "source_identity": null,
+      "status": "uncovered",
+      "test_file": null,
+      "test_selectors": []
     },
     {
       "adapter": "browser_smoke",
@@ -4465,7 +4921,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -5065,7 +5522,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -8866,7 +9324,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -9294,7 +9753,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -9770,7 +10230,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -9905,7 +10366,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -10042,7 +10504,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -10176,7 +10639,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -12831,7 +13295,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -13082,7 +13547,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -13221,7 +13687,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -13357,7 +13824,8 @@
         "proof_novelty.group_atomic_same_run",
         "leanoj.parent_control_generation_fences_children",
         "model_output.contract_failure_not_semantic",
-        "model_output.normalizations_visible_and_guarded"
+        "model_output.normalizations_visible_and_guarded",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel"
       ],
       "binding_selectors": [],
       "blocked_dependencies": [],
@@ -13570,7 +14038,7 @@
       ]
     },
     "direct": {
-      "claims": 90,
+      "claims": 101,
       "invariants": [
         "assistant.disable_clears_live_pack",
         "assistant.no_validator_injection",
@@ -13603,6 +14071,7 @@
         "proof_framing.allowed_outputs_gate",
         "proof_loop.automatic_round_policy_preserved",
         "proof_loop.continuous_explicit_ownership",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel",
         "proof_novelty.group_atomic_same_run",
         "proof_pruning.artifacts_and_future_memory_preserved",
         "proof_pruning.no_prune_is_valid",
@@ -13636,7 +14105,7 @@
       ]
     },
     "model": {
-      "claims": 138,
+      "claims": 139,
       "invariants": [
         "assistant.disable_clears_live_pack",
         "assistant.no_validator_injection",
@@ -13677,6 +14146,7 @@
         "proof_framing.allowed_outputs_gate",
         "proof_loop.automatic_round_policy_preserved",
         "proof_loop.continuous_explicit_ownership",
+        "proof_novelty.collapsed_hypotheses_stored_not_novel",
         "proof_novelty.group_atomic_same_run",
         "proof_pruning.artifacts_and_future_memory_preserved",
         "proof_pruning.commit_lifecycle_fenced",
@@ -14441,6 +14911,14 @@
           "focused_production",
           "model"
         ],
+        "field": "hypothesis_novelty",
+        "invariant_id": "proof_novelty.collapsed_hypotheses_stored_not_novel"
+      },
+      {
+        "declared_adapters": [
+          "focused_production",
+          "model"
+        ],
         "field": "group_novelty",
         "invariant_id": "proof_novelty.group_atomic_same_run"
       },
@@ -14773,6 +15251,11 @@
         "priority": "critical",
         "risk_id": "risk.cli_control_surface_drift",
         "title": "Terminal/agent control drifts from the app's start, hosted, and credential rules"
+      },
+      {
+        "priority": "high",
+        "risk_id": "risk.conditional_proof_novelty_inflated",
+        "title": "Conditional proof with dead hypotheses is rated novel or lost"
       },
       {
         "priority": "critical",
@@ -15528,6 +16011,182 @@
       {
         "adapter": "focused_production",
         "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "novelty reply supplied as a fixed string"
+        ],
+        "observed_transition": "a malformed hypothesis extension leaves the main novelty reply parsed and unchanged",
+        "real_components": [
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_hypothesis_bad_extension_never_fails_reply",
+        "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_bad_extension_never_fails_the_main_reply",
+        "test_file": "tests/unit/test_proof_hypothesis_status.py",
+        "test_selectors": [
+          "tests/unit/test_proof_hypothesis_status.py::test_bad_extension_never_fails_the_main_reply"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "novelty assessments supplied by the test"
+        ],
+        "observed_transition": "a contradictory or reduces-to-solved status rates the theorem not_novel standalone",
+        "real_components": [
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_hypothesis_collapse_rates_not_novel_standalone",
+        "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_collapsed_status_rates_not_novel_standalone",
+        "test_file": "tests/unit/test_proof_hypothesis_status.py",
+        "test_selectors": [
+          "tests/unit/test_proof_hypothesis_status.py::test_collapsed_status_rates_not_novel_standalone"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "novelty model replies"
+        ],
+        "observed_transition": "the full novelty assessment applies a collapsed hypothesis status to the stored tier",
+        "real_components": [
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_hypothesis_details_collapse_not_novel",
+        "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_details_collapse_rates_not_novel",
+        "test_file": "tests/unit/test_proof_hypothesis_status.py",
+        "test_selectors": [
+          "tests/unit/test_proof_hypothesis_status.py::test_details_collapse_rates_not_novel"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "novelty reply supplied as a fixed string"
+        ],
+        "observed_transition": "an unknown hypothesis status becomes unclassified and its reason is dropped",
+        "real_components": [
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_hypothesis_invalid_status_unclassified",
+        "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_invalid_status_is_unclassified_and_drops_the_reason",
+        "test_file": "tests/unit/test_proof_hypothesis_status.py",
+        "test_selectors": [
+          "tests/unit/test_proof_hypothesis_status.py::test_invalid_status_is_unclassified_and_drops_the_reason"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "novelty assessment and Lean probe result supplied by the test"
+        ],
+        "observed_transition": "a Lean-proved contradiction overrides a review that called the theorem unconditional",
+        "real_components": [
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_hypothesis_lean_contradiction_wins",
+        "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_lean_contradiction_overrides_a_model_unconditional",
+        "test_file": "tests/unit/test_proof_hypothesis_status.py",
+        "test_selectors": [
+          "tests/unit/test_proof_hypothesis_status.py::test_lean_contradiction_overrides_a_model_unconditional"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "novelty assessments supplied by the test"
+        ],
+        "observed_transition": "unverified, live, unconditional, or unclassified statuses keep the independent rating",
+        "real_components": [
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_hypothesis_live_status_keeps_rating",
+        "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_non_collapsed_status_keeps_the_rating",
+        "test_file": "tests/unit/test_proof_hypothesis_status.py",
+        "test_selectors": [
+          "tests/unit/test_proof_hypothesis_status.py::test_non_collapsed_status_keeps_the_rating"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "Lean output supplied by the test"
+        ],
+        "observed_transition": "Lean errors in the vacuity probe report unavailable, never a contradiction",
+        "real_components": [
+          "backend/shared/lean4_client.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_hypothesis_probe_errors_unavailable",
+        "source_identity": "pytest:tests/unit/test_lean_hypothesis_probe.py::test_parse_errors_are_unavailable",
+        "test_file": "tests/unit/test_lean_hypothesis_probe.py",
+        "test_selectors": [
+          "tests/unit/test_lean_hypothesis_probe.py::test_parse_errors_are_unavailable"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "novelty reply supplied as a fixed string"
+        ],
+        "observed_transition": "a collapse claim without a reason is downgraded to unverified and cannot lower the rating",
+        "real_components": [
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_hypothesis_unreasoned_collapse_unverified",
+        "source_identity": "pytest:tests/unit/test_proof_hypothesis_status.py::test_collapse_claim_without_a_reason_becomes_unverified",
+        "test_file": "tests/unit/test_proof_hypothesis_status.py",
+        "test_selectors": [
+          "tests/unit/test_proof_hypothesis_status.py::test_collapse_claim_without_a_reason_becomes_unverified"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
           "model_output.normalizations_visible_and_guarded"
         ],
         "blocked_dependencies": [],
@@ -15987,6 +16646,83 @@
         "test_file": "tests/workflow_real_adapters/test_output_prompt_event_laws.py",
         "test_selectors": [
           "tests/workflow_real_adapters/test_output_prompt_event_laws.py::test_proof_verified_is_emitted_only_after_registration_and_names_the_proof"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "proof database",
+          "novelty model replies",
+          "Lean vacuity probe",
+          "WebSocket broadcaster"
+        ],
+        "observed_transition": "a Lean-proved contradictory theorem is registered as a not_novel record",
+        "real_components": [
+          "backend/autonomous/core/proof_registration.py",
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_registration_lean_contradiction_stored_not_novel",
+        "source_identity": "pytest:tests/integration/test_proof_hypothesis_registration.py::test_lean_proved_contradiction_rates_not_novel_without_a_followup",
+        "test_file": "tests/integration/test_proof_hypothesis_registration.py",
+        "test_selectors": [
+          "tests/integration/test_proof_hypothesis_registration.py::test_lean_proved_contradiction_rates_not_novel_without_a_followup"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "proof database",
+          "novelty model replies",
+          "Lean vacuity probe",
+          "WebSocket broadcaster"
+        ],
+        "observed_transition": "a failing vacuity probe is recorded as unavailable and registration still succeeds",
+        "real_components": [
+          "backend/autonomous/core/proof_registration.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_registration_probe_failure_still_registers",
+        "source_identity": "pytest:tests/integration/test_proof_hypothesis_registration.py::test_probe_exception_is_unavailable_and_registration_succeeds",
+        "test_file": "tests/integration/test_proof_hypothesis_registration.py",
+        "test_selectors": [
+          "tests/integration/test_proof_hypothesis_registration.py::test_probe_exception_is_unavailable_and_registration_succeeds"
+        ]
+      },
+      {
+        "adapter": "focused_production",
+        "asserted_invariants": [
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
+        ],
+        "blocked_dependencies": [],
+        "faked_dependencies": [
+          "proof database",
+          "novelty model replies",
+          "Lean vacuity probe",
+          "WebSocket broadcaster"
+        ],
+        "observed_transition": "a review-judged collapse on a brainstorm is stored and records one prove-the-hypotheses-fail target",
+        "real_components": [
+          "backend/autonomous/core/proof_registration.py",
+          "backend/autonomous/core/proof_novelty.py"
+        ],
+        "result": "passed",
+        "runner": "pytest",
+        "scenario_id": "focused_registration_review_collapse_records_followup",
+        "source_identity": "pytest:tests/integration/test_proof_hypothesis_registration.py::test_review_judged_collapse_on_a_brainstorm_records_one_followup",
+        "test_file": "tests/integration/test_proof_hypothesis_registration.py",
+        "test_selectors": [
+          "tests/integration/test_proof_hypothesis_registration.py::test_review_judged_collapse_on_a_brainstorm_records_one_followup"
         ]
       },
       {
@@ -16833,7 +17569,8 @@
           "proof_novelty.group_atomic_same_run",
           "leanoj.parent_control_generation_fences_children",
           "model_output.contract_failure_not_semantic",
-          "model_output.normalizations_visible_and_guarded"
+          "model_output.normalizations_visible_and_guarded",
+          "proof_novelty.collapsed_hypotheses_stored_not_novel"
         ],
         "blocked_dependencies": [],
         "faked_dependencies": [],

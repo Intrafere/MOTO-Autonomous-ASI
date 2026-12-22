@@ -27,6 +27,7 @@ from backend.api.routes import (
     proof_search,
     proof_competition_benchmarks,
     syntheticlib4,
+    system_restart,
     connectivity,
     update,
     leanoj,
@@ -195,7 +196,7 @@ def _restore_desktop_provider_credentials(api_client_manager) -> None:
         logger.warning("Failed to restore Wolfram Alpha credentials on startup: %s", exc)
 
 
-async def _restore_leanoj_session() -> None:
+async def _restore_leanoj_session(*, allow_auto_start: bool = True) -> None:
     """Restore saved LeanOJ state for the UI; launch model work only when explicitly requested.
 
     Lean 4 being enabled is not enough to imply that LM Studio/OpenRouter
@@ -207,7 +208,9 @@ async def _restore_leanoj_session() -> None:
 
     try:
         auto_resume_leanoj = (
-            system_config.lean4_enabled and system_config.leanoj_auto_resume_enabled
+            allow_auto_start
+            and system_config.lean4_enabled
+            and system_config.leanoj_auto_resume_enabled
         )
         await leanoj_coordinator.restore_latest_session(auto_resume=False)
         translation_service.note_outputs_changed("leanoj_restored")
@@ -337,25 +340,39 @@ async def _application_lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning("Auto Top-p Translate failed to start: %s", type(exc).__name__)
 
-    await _restore_leanoj_session()
+    # A Save & Restart the user asked for resumes what was running; its plan
+    # decides over the opt-in boot resumes below.
+    from backend.api.save_and_restart import save_and_restart
+    restart_plan = save_and_restart.take_plan_at_boot()
+    save_and_restart.restore_provider_cooldowns(restart_plan)
+
+    await _restore_leanoj_session(
+        allow_auto_start=save_and_restart.allows_leanoj_boot_start(restart_plan)
+    )
 
     # Opt-in: resume an Autonomous run the last backend left running or due.
     from backend.api.autonomous_auto_resume import autonomous_auto_resume
-    autonomous_auto_resume.resume_at_boot()
+    if not save_and_restart.resumes_autonomous(restart_plan):
+        autonomous_auto_resume.resume_at_boot()
     from backend.autonomous.core.autonomous_director import autonomous_director
-    autonomous_director.resume_at_boot()
+    autonomous_director.resume_at_boot(force=save_and_restart.resumes_director(restart_plan))
 
     logger.info("ASI Aggregator System ready")
 
     # Let the local `moto` command find this backend (desktop mode only).
     from backend.shared.cli_control import remove_control_file, write_control_file
     write_control_file(version=build_info.version)
+    save_and_restart.schedule_restore(restart_plan)
 
     yield
 
     # Shutdown
     remove_control_file()
     logger.info("Shutting down ASI Aggregator System...")
+    try:
+        await save_and_restart.shutdown()
+    except Exception:
+        logger.exception("Save & Restart shutdown cleanup failed")
     autonomous_auto_resume.note_backend_shutdown(autonomous_coordinator.is_active)
     from backend.autonomous.core.autonomous_director import autonomous_director
     await autonomous_director.shutdown()
@@ -444,6 +461,7 @@ app.include_router(proofs.router)
 app.include_router(proof_search.router)
 app.include_router(proof_competition_benchmarks.router)
 app.include_router(syntheticlib4.router)
+app.include_router(system_restart.router)
 app.include_router(connectivity.router)
 app.include_router(openrouter.router)
 app.include_router(cloud_access.router)

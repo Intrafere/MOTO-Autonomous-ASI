@@ -15,51 +15,37 @@ afterEach(() => {
 
 describe('release highlights', () => {
   it('remembers acknowledgement independently for each version', () => {
-    expect(hasSeenRelease('1.1.13')).toBe(false);
-    markReleaseSeen('1.1.13');
-    expect(hasSeenRelease('1.1.13')).toBe(true);
     expect(hasSeenRelease('1.1.14')).toBe(false);
+    markReleaseSeen('1.1.14');
+    expect(hasSeenRelease('1.1.14')).toBe(true);
+    expect(hasSeenRelease('1.1.15')).toBe(false);
   });
 
   it('shows readable highlights, a safe GitHub link, and dismiss controls', () => {
     const onClose = vi.fn();
-    render(<WhatsNewModal version="1.1.14" onClose={onClose} />);
+    render(<WhatsNewModal version="1.1.15" onClose={onClose} />);
     expect(screen.getByRole('dialog').getAttribute('aria-modal')).toBe('true');
-    expect(screen.getByRole('heading', { name: 'What’s New with MOTO v1.1.14?' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'What’s New with MOTO v1.1.15?' })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Explore MOTO on GitHub/ }).getAttribute('href')).toBe(MOTO_GITHUB_URL);
     fireEvent.click(screen.getByRole('button', { name: 'Got it' }));
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it('leads 1.1.14 with the axiom audit and Supercharge, then proof checks, parallelism, and fixes', () => {
-    render(<WhatsNewModal version="1.1.14" onClose={() => {}} />);
+  it('leads 1.1.15 with Save & Restart and no stale notes', () => {
+    render(<WhatsNewModal version="1.1.15" onClose={() => {}} />);
+    expect(releaseNotes['1.1.14']).toBeUndefined();
     const headings = screen.getAllByRole('heading', { level: 3 });
     expect(headings.map((heading) => heading.textContent)).toEqual([
-      'Stronger proof checking',
-      'Supercharge, one step at a time',
-      'More control over proof checks',
-      'More work at once',
-      'LeanOJ',
-      'Other fixes',
-      'Highlighted models',
+      'Save & Restart',
+      'Conditional theorems are checked',
+      'Send older research back to Lean 4',
+      'Proof checks pick up where they left off',
+      'Choose which model selects proofs',
+      'Changes',
+      'Fixes',
     ]);
-    const audit = headings[0].closest('section');
-    expect(audit.className).toContain('whats-new-section--feature');
-    expect(within(audit).getByText('kernel axiom audit').tagName).toBe('STRONG');
-    const supercharge = headings[1].closest('section');
-    expect(supercharge.className).toContain('whats-new-section--feature');
-    expect(within(supercharge).getByText('Acceptance Depth').tagName).toBe('STRONG');
-    const checks = headings[2].closest('section');
-    expect(checks.className).not.toContain('whats-new-section--feature');
-    expect(within(checks).getByText('Advanced').tagName).toBe('STRONG');
-    expect(within(checks).getByText('run side by side').tagName).toBe('STRONG');
-    expect(within(headings[6].closest('section')).getByText('Goedel-Prover-V3 27B').tagName).toBe('STRONG');
-    expect(document.getElementById('whats-new-summary').textContent).toMatch(/^Verified proofs now pass a Lean axiom audit/);
-    expect(screen.queryByRole('figure')).toBeNull();
-    expect(screen.queryByText(/\*\*/)).toBeNull();
-    expect(screen.queryByText(/`/)).toBeNull();
-    expect(screen.getByText("Stay tuned for SyntheticLib's imminent launch!")).toBeTruthy();
-    expect(releaseNotes['1.1.13']).toBeUndefined();
+    expect(document.getElementById('whats-new-summary').textContent).toMatch(/hypotheses of a conditional theorem/);
+    expect(screen.getByText('Lean hypothesis check').tagName).toBe('STRONG');
   });
 
   it('illustrates a master-proof feature section accessibly', () => {
@@ -124,7 +110,7 @@ describe('release highlights', () => {
     document.body.appendChild(trigger);
     trigger.focus();
     const onClose = vi.fn();
-    const { unmount } = render(<WhatsNewModal version="1.1.14" onClose={onClose} />);
+    const { unmount } = render(<WhatsNewModal version="1.1.15" onClose={onClose} />);
     const close = screen.getByRole('button', { name: "Close What's New" });
     expect(document.activeElement).toBe(close);
     fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
@@ -141,7 +127,7 @@ describe('release highlights', () => {
     const alreadyInert = document.createElement('div');
     alreadyInert.inert = true;
     document.body.append(background, alreadyInert);
-    const { unmount } = render(<WhatsNewModal version="1.1.14" onClose={() => {}} />);
+    const { unmount } = render(<WhatsNewModal version="1.1.15" onClose={() => {}} />);
     expect(background.inert).toBe(true);
     background.focus();
     expect(document.activeElement).toBe(screen.getByRole('button', { name: "Close What's New" }));

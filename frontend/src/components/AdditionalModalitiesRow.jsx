@@ -123,6 +123,7 @@ export default function AdditionalModalitiesRow({
               <span id={`${panelId}-resume-description`} className="proof-options-panel__option-description">
                 Off: if MOTO closes or restarts, the Director's run stays stopped until you press Start.
                 On: the Director starts it again by itself about 20 seconds after MOTO comes back.
+                Save &amp; Restart always continues the run, whichever you choose.
               </span>
             </span>
           </label>

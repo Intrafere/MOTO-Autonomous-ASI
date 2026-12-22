@@ -746,6 +746,9 @@ class AutonomousResearchStartRequest(BaseModel):
     """Request to start autonomous research mode."""
     user_research_prompt: str
     proof_competition: ProofCompetitionConfig = Field(default_factory=ProofCompetitionConfig)
+    # Optional model that chooses which proofs to attempt (candidate discovery).
+    # None: the Rigor & Proofs model chooses and solves, as before.
+    proof_selection: Optional[ProofRoleRuntimeConfig] = None
     submitter_configs: List[SubmitterConfig]  # Per-submitter configs for brainstorm aggregation (1-10)
     creativity_emphasis_boost_enabled: bool = False
     allow_mathematical_proofs: bool = True
@@ -908,6 +911,8 @@ class ProofCandidate(BaseModel):
     prompt_relevance_rationale: str = ""
     novelty_rationale: str = ""
     why_not_standard_known_result: str = ""
+    # Conditional candidates: why the hypotheses can hold in the open case.
+    hypothesis_liveness_rationale: str = ""
     source_excerpt: str = ""
     origin_source_id: str = ""
     retry_open_target_id: str = ""
@@ -956,6 +961,7 @@ class FailedProofCandidate(BaseModel):
     prompt_relevance_rationale: str = ""
     novelty_rationale: str = ""
     why_not_standard_known_result: str = ""
+    hypothesis_liveness_rationale: str = ""
     source_excerpt: str = ""
     error_summary: str = ""
     suggested_lemma_targets: List[str] = Field(default_factory=list)
@@ -991,6 +997,9 @@ class ProofRuntimeConfigSnapshot(BaseModel):
     validator: ProofRoleConfigSnapshot
     assistant: ProofRoleConfigSnapshot = Field(default_factory=ProofRoleConfigSnapshot)
     proof_competition: ProofCompetitionConfig = Field(default_factory=ProofCompetitionConfig)
+    # Model that chooses which proofs to attempt. Blank: the proof-solving
+    # slot (brainstorm or paper) chooses too.
+    selection: ProofRoleConfigSnapshot = Field(default_factory=ProofRoleConfigSnapshot)
 
 
 class ProofDependency(BaseModel):
@@ -1255,6 +1264,11 @@ class ProofPruneValidation(BaseModel):
     reasoning: str = Field(min_length=1, max_length=4000)
 
 
+# Sources a proof check can run on: a brainstorm, a paper, or one proof-library
+# collection of a session (`proof_set`, source ID `{session_id}:{category}`).
+ProofCheckSourceType = Literal["brainstorm", "paper", "proof_set"]
+
+
 class ProofPruneSnapshot(BaseModel):
     """Immutable whole-set evidence supplied to both pruning roles."""
     model_config = ConfigDict(extra="forbid")
@@ -1267,7 +1281,7 @@ class ProofPruneSnapshot(BaseModel):
     proof_run_lifecycle_generation: int = Field(ge=1)
     owning_lifecycle_generation: int = Field(default=1, ge=1)
     scope: Literal["autonomous", "manual"]
-    source_type: Literal["brainstorm", "paper"]
+    source_type: ProofCheckSourceType
     source_id: str = Field(min_length=1, max_length=512)
     session_id: str = Field(default="", max_length=512)
     canonical_user_prompt: str = Field(min_length=1)
@@ -1346,7 +1360,7 @@ class ProofPruningState(BaseModel):
     run_id: str
     lifecycle_generation: int = Field(ge=1)
     scope: Literal["autonomous", "manual"]
-    source_type: Literal["brainstorm", "paper"]
+    source_type: ProofCheckSourceType
     source_id: str
     proof_store_id: str
     proof_set_revision: int = Field(default=0, ge=0)
@@ -1617,6 +1631,21 @@ class MasterProofSummary(BaseModel):
 
 ProofKind = Literal["individual", "master_proof"]
 
+# Whether a verified theorem's hypotheses can hold where the problem is open.
+# "" means not assessed (older records, caller-supplied or fallback ratings);
+# "unclassified" means the novelty review gave no usable status.
+HypothesisStatus = Literal[
+    "",
+    "unconditional",
+    "shown_live",
+    "unverified",
+    "reduces_to_solved",
+    "contradictory",
+    "unclassified",
+]
+# Result of the Lean check that tries to prove the hypotheses contradictory.
+HypothesisProbeResult = Literal["", "contradictory", "not_shown", "not_applicable", "unavailable"]
+
 
 class ProofRecord(BaseModel):
     """Stored proof metadata for the proof library and prompt injection."""
@@ -1625,7 +1654,7 @@ class ProofRecord(BaseModel):
     theorem_statement: str
     theorem_name: str = ""
     formal_sketch: str = ""
-    source_type: Literal["brainstorm", "paper", "leanoj_subproof", "leanoj_final"]
+    source_type: Literal["brainstorm", "paper", "proof_set", "leanoj_subproof", "leanoj_final"]
     source_id: str
     source_title: str = ""
     run_id: str = ""
@@ -1643,6 +1672,9 @@ class ProofRecord(BaseModel):
     novelty_group_anchor_proof_ids: List[str] = Field(default_factory=list)
     independent_novelty_tier: str = ""
     independent_novelty_reasoning: str = ""
+    hypothesis_status: HypothesisStatus = ""
+    hypothesis_status_reason: str = ""
+    hypothesis_probe: HypothesisProbeResult = ""
     exact_duplicate_proof_id: str = ""
     exact_duplicate_run_id: str = ""
     artifact_purpose: ProofArtifactPurpose = "verified_occurrence"
@@ -1738,6 +1770,9 @@ class ProofLibraryEntry(BaseModel):
     novelty_group_anchor_proof_ids: List[str] = Field(default_factory=list)
     independent_novelty_tier: str = ""
     independent_novelty_reasoning: str = ""
+    hypothesis_status: HypothesisStatus = ""
+    hypothesis_status_reason: str = ""
+    hypothesis_probe: HypothesisProbeResult = ""
     exact_duplicate_proof_id: str = ""
     exact_duplicate_run_id: str = ""
     artifact_purpose: ProofArtifactPurpose = "verified_occurrence"
@@ -1822,6 +1857,9 @@ class ProofCertificateResponse(BaseModel):
     novelty_group_anchor_proof_ids: List[str] = Field(default_factory=list)
     independent_novelty_tier: str = ""
     independent_novelty_reasoning: str = ""
+    hypothesis_status: HypothesisStatus = ""
+    hypothesis_status_reason: str = ""
+    hypothesis_probe: HypothesisProbeResult = ""
     exact_duplicate_proof_id: str = ""
     exact_duplicate_run_id: str = ""
     artifact_purpose: ProofArtifactPurpose = "verified_occurrence"
@@ -1918,7 +1956,7 @@ class ProofAttemptResult(BaseModel):
 
 class ProofStageResult(BaseModel):
     """Aggregate outcome of one proof-verification stage run."""
-    source_type: Literal["brainstorm", "paper"]
+    source_type: ProofCheckSourceType
     source_id: str
     total_candidates: int = 0
     verified_count: int = 0
@@ -1979,7 +2017,7 @@ class ProofRunSnapshot(BaseModel):
     proof_run_id: str
     run_mode: ProofRunMode
     scope: Literal["autonomous", "manual"]
-    source_type: Literal["brainstorm", "paper"]
+    source_type: ProofCheckSourceType
     source_id: str
     source_title: str = ""
     proof_store_id: str
@@ -2028,7 +2066,7 @@ class ProofRunCollectionItem(BaseModel):
     proof_run_id: str
     run_mode: ProofRunMode
     scope: Literal["autonomous", "manual"]
-    source_type: Literal["brainstorm", "paper"]
+    source_type: ProofCheckSourceType
     source_id: str
     source_title: str = ""
     run_id: str
@@ -2056,7 +2094,7 @@ class ProofRunCollectionResponse(BaseModel):
 
 class ProofRunSourceLookupResponse(ProofRunCollectionResponse):
     scope: Literal["autonomous", "manual"]
-    source_type: Literal["brainstorm", "paper"]
+    source_type: ProofCheckSourceType
     source_id: str
     ambiguous: bool = False
     preferred_proof_run_id: Optional[str] = None
@@ -2165,7 +2203,7 @@ class ProofCheckRequest(BaseModel):
     """Request body for manually triggering a proof check."""
     model_config = ConfigDict(extra="forbid")
 
-    source_type: Literal["brainstorm", "paper"]
+    source_type: ProofCheckSourceType
     source_id: str
     proof_runtime_config: Optional[Dict[str, Any]] = None
     run_mode: ProofRunMode = "one_round"
@@ -2175,9 +2213,19 @@ class ProofCheckRequest(BaseModel):
     # Optional Validator model for this run only: replaces the validator slot
     # (candidate-list review, integrity, novelty, scaffold and pruning checks).
     validator_model_override: Optional[ProofRoleConfigSnapshot] = None
+    # Optional model that chooses which proofs to attempt for this run only;
+    # the proof model (or its override) still solves them.
+    selection_model_override: Optional[ProofRoleConfigSnapshot] = None
+    # False (default): the first round continues this source's unfinished master
+    # proofs from their saved steps. True ("Restart proof loop"): start fresh;
+    # those saved master proofs are closed (files kept) and not continued.
+    restart_master_proofs: bool = False
     # Continuous runs only: consecutive no-candidate rounds that end the run.
     # None keeps the default (10); 0 means no limit.
     no_discovery_round_limit: Optional[int] = Field(default=None, ge=0, le=1_000_000)
+    # Concurrent Proof Attempts for this run only. None keeps the saved
+    # setting; 0 means no limit.
+    max_parallel_candidates: Optional[int] = Field(default=None, ge=0, le=1000)
 
 
 class ProofSettingsUpdateRequest(BaseModel):

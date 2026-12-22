@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from backend.shared.chat_log_recorder import chat_log_run_scope
+from backend.shared.lean_execution_gate import LEAN_PRIORITY_MANUAL, lean_check_priority
 from backend.autonomous.core.proof_verification_stage import ProofVerificationStage
 from backend.shared.activity import (
     fill_missing_activity_metadata,
@@ -37,6 +38,7 @@ logger = logging.getLogger(__name__)
 ProofRunWorker = Callable[["ProofRunControl"], Awaitable[None]]
 ProofRunTerminalCallback = Callable[[ProofRunSnapshot], Awaitable[None]]
 ProofRunEventCallback = Callable[[str, dict], Awaitable[None]]
+ProofRunPayloadTransform = Callable[[dict], Mapping[str, Any]]
 # Published-activity replay lets a reloaded or resumed browser tab recover
 # events it never processed. It is process-local like the runs themselves.
 ACTIVITY_SEQUENCE_FIELD = "proof_run_activity_sequence"
@@ -84,6 +86,49 @@ class ProofRunControl:
     activity_journal: deque = field(
         default_factory=lambda: deque(maxlen=ACTIVITY_JOURNAL_LIMIT)
     )
+    # What Save & Restart needs to queue this check again after MOTO restarts:
+    # the check request (with its resolved model settings) and the session the
+    # source was bound to. None for runs that cannot be queued again.
+    restart_request: Optional[dict] = None
+    # The Autonomous session this run's source belongs to ("" when unbound), so a
+    # session's brainstorm is not deleted under a check bound to it.
+    source_session_id: str = ""
+    # The rounds this run remembers (rule 22): seeded by Save & Restart, kept current
+    # by the round driver so a later Save & Restart can carry it over again.
+    round_memory: tuple = ()
+    # The owner this run stamps on the master proofs it works on: its own ID, or
+    # the ID of the run a Save & Restart replaced, so the replay finds its own.
+    master_proof_owner: str = ""
+    # Set when Save & Restart queued this run: it continues only its own master
+    # proofs, never another stopped check's.
+    replayed: bool = False
+
+
+def _resume_progress_fields(resume_progress: Optional[dict], run_mode: str) -> dict:
+    """Snapshot fields that continue a replaced run's progress (Save & Restart)."""
+    if not isinstance(resume_progress, dict):
+        return {}
+    fields: dict = {}
+    last_round = resume_progress.get("last_completed_round")
+    if isinstance(last_round, int) and last_round > 0 and run_mode == "loop_with_pruning":
+        # A one-round run that already finished its round would have ended, so
+        # only continuous runs carry their round numbering over.
+        fields["last_completed_round"] = last_round
+        fields["current_round"] = last_round
+    streak = resume_progress.get("consecutive_no_discovery_rounds")
+    if isinstance(streak, int) and streak > 0 and run_mode == "loop_with_pruning":
+        fields["consecutive_no_discovery_rounds"] = streak
+    return fields
+
+
+def _resume_round_memory(resume_progress: Optional[dict], run_mode: str) -> tuple:
+    """The round memory a continuous run replaced by Save & Restart remembered."""
+    if not isinstance(resume_progress, dict) or run_mode != "loop_with_pruning":
+        return ()
+    memory = resume_progress.get("round_memory")
+    if not isinstance(memory, list):
+        return ()
+    return tuple(str(entry) for entry in memory if isinstance(entry, str) and entry.strip())
 
 
 class ProofRunManager:
@@ -151,6 +196,31 @@ class ProofRunManager:
         """Whether any process-local proof run has not finished terminal cleanup."""
         async with self._lock:
             return any(not control.cleaned_up for control in self._runs.values())
+
+    async def has_active_session_source_run(
+        self,
+        *,
+        session_id: str,
+        source_type: str,
+        source_id: str,
+    ) -> bool:
+        """Whether an unfinished run is bound to this session's source.
+
+        A run counts whether it was queued on the plain ``source_id`` while the
+        session was active or on ``{session_id}:{source_id}``.
+        """
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return False
+        names = {source_id, f"{session_id}:{source_id}"}
+        async with self._lock:
+            return any(
+                not control.cleaned_up
+                and control.source_session_id == session_id
+                and control.snapshot.source_type == source_type
+                and control.snapshot.source_id in names
+                for control in self._runs.values()
+            )
 
     async def list_runs(
         self,
@@ -230,11 +300,20 @@ class ProofRunManager:
         event_callback: Optional[ProofRunEventCallback] = None,
         journal_activity: bool = True,
         no_discovery_round_limit: Optional[int] = CONTINUOUS_NO_DISCOVERY_ROUND_LIMIT,
+        restart_request: Optional[dict] = None,
+        resume_progress: Optional[dict] = None,
+        source_session_id: str = "",
     ) -> ProofRunQueueResponse:
         """Queue one proof run.
 
+        ``source_session_id`` names the Autonomous session the source belongs to
+        (see ``has_active_session_source_run``).
+
         ``no_discovery_round_limit`` applies to continuous runs only: the run ends
         after that many consecutive no-candidate rounds; None means no limit.
+        ``restart_request`` is kept so Save & Restart can queue the check again.
+        ``resume_progress`` (Save & Restart only) continues the round numbering and
+        the empty-round streak of the run this one replaces.
         """
         if run_mode not in {"one_round", "loop_with_pruning"}:
             raise ValueError(f"Unsupported proof run mode: {run_mode}")
@@ -278,6 +357,7 @@ class ProofRunManager:
                 pruning_status=(
                     "idle" if run_mode == "loop_with_pruning" else "disabled"
                 ),
+                **_resume_progress_fields(resume_progress, run_mode),
             )
             control = ProofRunControl(
                 snapshot=snapshot,
@@ -286,6 +366,14 @@ class ProofRunManager:
                 terminal_callback=terminal_callback,
                 event_callback=event_callback,
                 activity_journal_enabled=journal_activity,
+                restart_request=restart_request,
+                source_session_id=str(source_session_id or "").strip(),
+                round_memory=_resume_round_memory(resume_progress, run_mode),
+                master_proof_owner=(
+                    str((resume_progress or {}).get("master_proof_owner") or "").strip()
+                    or proof_run_id
+                ),
+                replayed=isinstance(resume_progress, dict),
             )
             async with self._lock:
                 self._runs[proof_run_id] = control
@@ -293,11 +381,13 @@ class ProofRunManager:
             async with self._lock:
                 # The run's model calls and Lean checks are saved under this
                 # run when Save chat logs is on; the task inherits the scope.
+                # Its Lean checks queue behind workflow (Autonomous, Director)
+                # checks.
                 with chat_log_run_scope(
                     "manual_proof_check",
                     proof_run_id,
                     label=f"Proof check of {source_type} {source_id}",
-                ):
+                ), lean_check_priority(LEAN_PRIORITY_MANUAL):
                     control.task = asyncio.create_task(self._drive(control, worker))
             return ProofRunQueueResponse(**snapshot.model_dump(), queued=True)
         except Exception:
@@ -450,9 +540,17 @@ class ProofRunManager:
         send: ProofRunEventCallback,
         event_type: str,
         data: Mapping[str, Any],
+        *,
+        prepare: Optional[ProofRunPayloadTransform] = None,
     ) -> None:
-        """Number, retain, then publish one activity event for this run."""
+        """Number, retain, then publish one activity event for this run.
+
+        ``prepare`` finishes the payload (for example naming a check's session)
+        before it is journaled, so a replayed event equals the live one.
+        """
         payload = dict(data or {})
+        if prepare is not None:
+            payload = dict(prepare(payload))
         if control.activity_journal_enabled:
             payload.setdefault("proof_run_id", control.snapshot.proof_run_id)
             control.activity_sequence += 1
@@ -471,11 +569,13 @@ class ProofRunManager:
         self,
         control: ProofRunControl,
         send: ProofRunEventCallback,
+        *,
+        prepare: Optional[ProofRunPayloadTransform] = None,
     ) -> ProofRunEventCallback:
         """Wrap a broadcaster so every event it publishes joins the run journal."""
 
         async def _broadcast(event_type: str, data: dict) -> None:
-            await self.publish_activity(control, send, event_type, data)
+            await self.publish_activity(control, send, event_type, data, prepare=prepare)
 
         return _broadcast
 
@@ -965,6 +1065,47 @@ class ProofRunManager:
         ):
             task.cancel()
         return snapshot
+
+    async def restart_requests(self) -> list[dict]:
+        """Active runs Save & Restart can queue again, in the order they were queued.
+
+        Each entry holds the saved check request plus the run's progress, so the
+        new run continues its round numbering and empty-round streak.
+        """
+        async with self._lock:
+            controls = list(self._runs.values())
+        entries: list[dict] = []
+        for control in controls:
+            snapshot = control.snapshot
+            if (
+                control.restart_request is None
+                or snapshot.status in TERMINAL_STATUSES
+                or control.stop_event.is_set()
+            ):
+                continue
+            entries.append({
+                **control.restart_request,
+                "source_title": snapshot.source_title,
+                "resume_progress": {
+                    "last_completed_round": snapshot.last_completed_round,
+                    "consecutive_no_discovery_rounds": snapshot.consecutive_no_discovery_rounds,
+                    "round_memory": list(control.round_memory),
+                    "master_proof_owner": control.master_proof_owner or snapshot.proof_run_id,
+                },
+            })
+        return entries
+
+    async def active_master_proof_owners(self, *, exclude_run_id: str = "") -> set[str]:
+        """Master proof owners of the runs still going, other than ``exclude_run_id``."""
+        async with self._lock:
+            controls = list(self._runs.values())
+        return {
+            control.master_proof_owner or control.snapshot.proof_run_id
+            for control in controls
+            if control.snapshot.proof_run_id != exclude_run_id
+            and control.snapshot.status not in TERMINAL_STATUSES
+            and not control.stop_event.is_set()
+        }
 
     async def shutdown_all(self) -> None:
         """Stop and fully drain every current-process manual proof run."""

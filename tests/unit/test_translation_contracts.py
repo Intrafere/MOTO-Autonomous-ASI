@@ -822,3 +822,10 @@ def test_probe_contract_errors(raw):
     with pytest.raises(TranslationContractError) as excinfo:
         parse_probe_response(raw)
     assert RAW_MARKER not in str(excinfo.value)
+
+
+def test_doubled_closing_quote_gets_its_own_contract_message():
+    raw = '{"action": "translate", "units": [{"unit": 1, "translation": "Hola."",}]}'
+    with pytest.raises(TranslationContractError) as excinfo:
+        parse_translator_attempt(raw)
+    assert str(excinfo.value) == "response JSON closes a string with two quotes instead of one"

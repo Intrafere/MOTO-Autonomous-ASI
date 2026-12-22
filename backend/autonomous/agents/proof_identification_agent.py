@@ -261,6 +261,9 @@ class ProofIdentificationAgent:
                     prompt_relevance_rationale=rationales["prompt_relevance_rationale"],
                     novelty_rationale=rationales["novelty_rationale"],
                     why_not_standard_known_result=rationales["why_not_standard_known_result"],
+                    hypothesis_liveness_rationale=str(
+                        theorem.get("hypothesis_liveness_rationale") or ""
+                    ).strip(),
                     retry_open_target_id=str(
                         theorem.get("retry_open_target_id") or ""
                     ).strip(),
@@ -324,6 +327,7 @@ class ProofIdentificationAgent:
             '      "prompt_relevance_rationale": "how this solves or plausibly advances the user prompt, directly or indirectly",\n'
             '      "novelty_rationale": "why this is not merely standard or routine",\n'
             '      "why_not_standard_known_result": "why this is not a standard Mathlib/textbook result",\n'
+            '      "hypothesis_liveness_rationale": "for a conditional theorem, why its hypotheses can hold in the open case; empty for an unconditional theorem",\n'
             '      "retry_open_target_id": "Target ID of the OPEN PROOF TARGET this retries, or an empty string"'
             f"{_retry_proposal_kind_line(proof_kinds)}\n"
             "    }\n"

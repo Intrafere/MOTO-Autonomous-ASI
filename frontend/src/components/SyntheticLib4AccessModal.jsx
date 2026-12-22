@@ -73,7 +73,7 @@ export default function SyntheticLib4AccessModal({
 
   const didYouKnowDetails = (
     <>
-      MOTO has approximately 100 weekly active users and the average user downloads us 4 times each to run in parallel (we can tell through the GitHub auto updater). Some users have hundreds of thousands of lines of Lean 4 code on their machines alone. Since Mathlib4 has only roughly 2 million lines of code, SyntheticLib4 could surpass it in only a few months as the largest Lean 4 code database in the world. Unlike Mathlib, which contains fundamental and known definitions, SyntheticLib4 is designed to be experimental and bleeding edge, containing useful proofs for inventors, business owners, and researchers working at the edge of human advancement.
+      MOTO has over 100 weekly active users and the average user downloads us 4 times each to run in parallel (we can tell through the GitHub auto updater). Some users have hundreds of thousands of lines of Lean 4 code on their machines alone. Since Mathlib4 has only roughly 2 million lines of code, SyntheticLib4 could surpass it in only a few months as the largest Lean 4 code database in the world. Unlike Mathlib, which contains fundamental and known definitions, SyntheticLib4 is designed to be experimental and bleeding edge, containing useful proofs for inventors, business owners, and researchers working at the edge of human advancement.
     </>
   );
 
@@ -218,7 +218,7 @@ export default function SyntheticLib4AccessModal({
         >
           <HelpTooltip
             label="Learn why SyntheticLib4 could grow quickly"
-            buttonContent="Did you know MOTO has approximately 100 weekly active users?"
+            buttonContent="Did you know MOTO has over 100 weekly active users?"
             buttonClassName="help-tooltip-btn--text"
             popupClassName="help-tooltip-popup--fixed"
             popupStyle={{ width: 'min(520px, calc(100vw - 96px))' }}

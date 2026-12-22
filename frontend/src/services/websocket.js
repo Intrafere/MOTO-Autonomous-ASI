@@ -4,6 +4,13 @@
 import { getDesktopApiToken } from '../utils/runtimeConfig';
 import { acceptLiveProofRunActivity } from '../utils/proofRunActivityRecovery';
 
+// Messages that arrive close together are handed to listeners in one task, so
+// React renders them (and the Live Activity feeds save themselves) once. After
+// a long time with the screen off, a frozen tab receives every message it
+// missed at once; delivered one per task, each would redraw and re-save a
+// feed of thousands of rows, and the feed would visibly crawl to the end.
+export const MESSAGE_BATCH_DELAY_MS = 50;
+
 class WebSocketService {
   constructor() {
     this.ws = null;
@@ -11,6 +18,8 @@ class WebSocketService {
     this.reconnectInterval = 3000;
     this.reconnectTimer = null;
     this.connectAttempt = 0;
+    this.pendingMessages = [];
+    this.flushTimer = null;
   }
 
   async connect() {
@@ -38,7 +47,8 @@ class WebSocketService {
         wsUrl.searchParams.set('ticket', payload.ticket);
       } catch (error) {
         console.error('Failed to create WebSocket ticket:', error);
-        this.scheduleReconnect();
+        // A disconnect while the ticket was requested cancels this attempt.
+        if (attemptId === this.connectAttempt) this.scheduleReconnect();
         return;
       }
     }
@@ -51,6 +61,8 @@ class WebSocketService {
     
     this.ws.onopen = () => {
       console.log('WebSocket connected');
+      // Anything from the previous connection reaches listeners first.
+      this.flushMessages();
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
@@ -73,11 +85,8 @@ class WebSocketService {
         const dataWithTimestamp = message.timestamp
           ? { ...message.data, _serverTimestamp: message.timestamp }
           : message.data;
-        // Proof-run activity may already have been replayed after a resume.
-        if (!acceptLiveProofRunActivity(dataWithTimestamp)) {
-          return;
-        }
-        this.emit(message.type, dataWithTimestamp);
+        this.pendingMessages.push({ type: message.type, data: dataWithTimestamp });
+        this.scheduleFlush();
       } catch (e) {
         console.error('Failed to parse WebSocket message:', e);
       }
@@ -89,9 +98,39 @@ class WebSocketService {
     
     this.ws.onclose = () => {
       console.log('WebSocket disconnected');
+      this.flushMessages();
       this.stopHeartbeat();
       this.scheduleReconnect();
     };
+  }
+
+  scheduleFlush() {
+    if (this.flushTimer !== null) return;
+    this.flushTimer = setTimeout(() => this.flushMessages(), MESSAGE_BATCH_DELAY_MS);
+  }
+
+  /** Hand every received message to its listeners, in arrival order, in this task. */
+  flushMessages() {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    while (this.pendingMessages.length) {
+      const batch = this.pendingMessages;
+      this.pendingMessages = [];
+      batch.forEach(({ type, data }) => {
+        // Proof-run activity may already have been replayed after a resume.
+        // Checked at delivery, so the saved replay position never runs ahead
+        // of what the feeds were actually given.
+        if (!acceptLiveProofRunActivity(data)) return;
+        try {
+          this.emit(type, data);
+        } catch (e) {
+          // One failing listener must not drop the rest of the batch.
+          console.error(`WebSocket listener failed for ${type}:`, e);
+        }
+      });
+    }
   }
 
   startHeartbeat() {
@@ -124,6 +163,7 @@ class WebSocketService {
 
   disconnect() {
     this.connectAttempt += 1;
+    this.flushMessages();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -132,6 +172,11 @@ class WebSocketService {
     this.stopHeartbeat();
     
     if (this.ws) {
+      // A deliberate disconnect must not schedule a reconnect from the closing socket.
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      this.ws.onmessage = null;
+      this.ws.onopen = null;
       this.ws.close();
       this.ws = null;
     }

@@ -265,6 +265,96 @@ def test_setting_persists_and_is_forced_off_in_generic_mode(capture_root, monkey
     assert system_config.chat_log_capture_enabled is False
 
 
+def test_other_settings_saves_keep_the_chat_log_choice(capture_root):
+    import threading
+    from backend.shared import runtime_settings
+
+    runtime_settings.save_chat_log_runtime_settings()
+    errors = []
+
+    def save_many(saver):
+        try:
+            for _ in range(25):
+                saver()
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=save_many, args=(saver,))
+        for saver in (
+            runtime_settings.save_chat_log_runtime_settings,
+            runtime_settings.save_connectivity_runtime_settings,
+            runtime_settings.save_free_model_runtime_settings,
+        )
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    saved = json.loads((capture_root / runtime_settings.RUNTIME_SETTINGS_FILENAME).read_text())
+    assert saved["chat_log_settings"] == {"capture_enabled": True}
+    assert "connectivity_toggles" in saved and "free_model_settings" in saved
+
+
+def test_unreadable_settings_file_is_never_overwritten(capture_root, monkeypatch):
+    from pathlib import Path
+    from backend.shared import runtime_settings
+
+    runtime_settings.save_chat_log_runtime_settings()
+    path = capture_root / runtime_settings.RUNTIME_SETTINGS_FILENAME
+    before = path.read_text()
+    real_read_text = Path.read_text
+
+    def locked(self, *args, **kwargs):
+        if self.name == runtime_settings.RUNTIME_SETTINGS_FILENAME:
+            raise PermissionError("locked")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", locked)
+    with pytest.raises(runtime_settings.RuntimeSettingsError):
+        runtime_settings.save_connectivity_runtime_settings()
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+    assert path.read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_failed_save_reverts_the_choice(capture_root, monkeypatch):
+    from fastapi import HTTPException
+    from backend.api.routes import chat_logs as routes
+    from backend.shared.runtime_settings import RuntimeSettingsError
+
+    monkeypatch.setattr(system_config, "chat_log_capture_enabled", True)
+
+    def fail():
+        raise RuntimeSettingsError("Failed to persist runtime settings")
+
+    monkeypatch.setattr(routes, "save_chat_log_runtime_settings", fail)
+    with pytest.raises(HTTPException) as caught:
+        await routes.update_settings(routes.ChatLogSettingsUpdate(capture_enabled=False))
+    assert caught.value.status_code == 500
+    assert system_config.chat_log_capture_enabled is True
+
+
+def test_run_listing_skips_files_that_vanish(capture_root, monkeypatch):
+    import os
+
+    run_dir = capture_root / chat_logs.CHAT_LOG_DIRNAME / "autonomous" / "run-1"
+    run_dir.mkdir(parents=True)
+    (run_dir / chat_logs.EVENTS_FILENAME).write_text('{"kind": "model_call"}\n', encoding="utf-8")
+    (run_dir / ".artifact.tmp").write_text("x", encoding="utf-8")
+    real_stat = os.stat
+
+    def vanishing(path, *args, **kwargs):
+        if str(path).endswith(".tmp"):
+            raise FileNotFoundError(path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(chat_logs.os, "stat", vanishing)
+    runs = chat_logs.chat_log_recorder.list_runs()
+    assert [run["model_calls"] for run in runs] == [1]
+
+
 @pytest.mark.asyncio
 async def test_routes_unavailable_in_generic_mode(capture_root, monkeypatch):
     from fastapi import HTTPException

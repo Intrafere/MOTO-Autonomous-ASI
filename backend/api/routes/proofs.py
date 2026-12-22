@@ -12,11 +12,12 @@ import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple, get_args
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from backend.api.provider_failure_reset import defer_provider_failure_reset
 from backend.api.routes import websocket
 from backend.aggregator.core.coordinator import coordinator
 from backend.aggregator.memory.event_log import event_log
@@ -49,12 +50,14 @@ from backend.autonomous.memory.brainstorm_memory import BrainstormMemory, brains
 from backend.autonomous.memory.paper_library import PaperLibrary, paper_library
 from backend.autonomous.memory.proof_database import ProofDatabase, manual_proof_database, proof_database
 from backend.autonomous.memory.proof_database import (
+    PROOF_LIBRARY_CATEGORIES,
     is_duplicate_novel_tier,
     is_not_novel_tier,
     is_prompt_injection_novel_tier,
     normalize_proof_library_category,
 )
 from backend.autonomous.memory.research_metadata import research_metadata
+from backend.autonomous.memory.session_manager import session_manager
 from backend.compiler.core.compiler_coordinator import compiler_coordinator
 from backend.compiler.memory.manual_prompt import load_manual_compiler_prompt
 from backend.compiler.memory.outline_memory import outline_memory
@@ -76,10 +79,13 @@ from backend.shared.lean4_client import (
 )
 from backend.shared.models import (
     DEFAULT_SUPERCHARGE_ACCEPTANCE_DEPTH,
+    HypothesisProbeResult,
+    HypothesisStatus,
     CurrentProofListResponse,
     ModelConfig,
     ProofAttemptFeedback,
     ProofCheckRequest,
+    ProofCheckSourceType,
     ProofCertificateResponse,
     ProofCandidate,
     ProofLiveContextMutationRequest,
@@ -132,6 +138,10 @@ from backend.shared.smt_client import clear_smt_client, get_smt_client
 
 logger = logging.getLogger(__name__)
 
+
+_HYPOTHESIS_STATUSES = frozenset(get_args(HypothesisStatus))
+_HYPOTHESIS_PROBE_RESULTS = frozenset(get_args(HypothesisProbeResult))
+
 router = APIRouter(prefix="/api/proofs", tags=["proofs"])
 
 MANUAL_AGGREGATOR_SOURCE_ID = "manual_aggregator"
@@ -164,6 +174,9 @@ class ProofSourceAdapter:
     append_to_source: bool
     append_proof_callback: Optional[ProofAppendCallback]
     source_path: Optional[Path] = None
+    # The source content is the run's only proof context: no verified-proofs
+    # list in its prompts and no Assistant proof memory (a proof-set source).
+    isolated_proof_context: bool = False
 
     async def fingerprint(self) -> str:
         """Fingerprint the current physical boundary for future loop re-resolution."""
@@ -197,15 +210,37 @@ def _log_lean_status_starting_up(detail: str) -> None:
     )
 
 
-async def _invalidate_pruned_proof_context(proof_id: str) -> None:
-    """Invalidate Assistant state and rebuild the derived human/search index."""
+async def _invalidate_pruned_proof_context(
+    proof_id: str,
+    *,
+    scoped_proof_database: ProofDatabase,
+    owning_run_id: str,
+) -> None:
+    """Invalidate Assistant state and rebuild the derived human/search index.
+
+    The live brainstorm refresh applies only when the pruning run is the current
+    Autonomous session (or no session is active): a check pinned to an earlier
+    session shares plain topic IDs with the current one.
+    """
     assistant_proof_search_coordinator.invalidate_live_context_occurrence(proof_id)
-    asyncio.create_task(
-        _refresh_active_brainstorm_projection(
-            proof=updated,
-            requesting_run_id=owning_run_id,
-        )
-    )
+    active_session_id = _active_autonomous_session_id()
+    if not active_session_id or owning_run_id == active_session_id:
+        try:
+            updated = await scoped_proof_database.get_proof(proof_id)
+        except Exception as exc:
+            updated = None
+            logger.warning(
+                "Could not read pruned proof %s: %s",
+                str(proof_id)[:120],
+                type(exc).__name__,
+            )
+        if updated is not None:
+            asyncio.create_task(
+                _refresh_active_brainstorm_projection(
+                    proof=updated,
+                    requesting_run_id=owning_run_id,
+                )
+            )
     try:
         await proof_search_service.rebuild_index()
     except Exception as exc:
@@ -356,6 +391,12 @@ def _manual_aggregator_proof_event_message(event_type: str, data: dict) -> str:
         note = ""
         if masters:
             note = f" ({masters} as master proof{'' if masters == 1 else 's'}, each built from several steps)"
+        resumed = int(data.get("resumed_master_count") or 0)
+        if resumed:
+            note += (
+                f"; {resumed} of them continue{'s' if resumed == 1 else ''} an unfinished "
+                f"master proof from its saved steps"
+            )
         return f"Proof discovery found {count} {subject}; {count} will be attempted{note}"
     if event_type == "proof_attempt_started":
         return f"Lean proof attempt started: {target}"
@@ -562,6 +603,17 @@ def _normalize_proof_response_provenance(proof) -> dict:
         payload.get("independent_novelty_reasoning")
         or payload.get("novelty_reasoning")
         or ""
+    )
+    hypothesis_status = str(payload.get("hypothesis_status") or "")
+    payload["hypothesis_status"] = (
+        hypothesis_status if hypothesis_status in _HYPOTHESIS_STATUSES else ""
+    )
+    payload["hypothesis_status_reason"] = (
+        str(payload.get("hypothesis_status_reason") or "") if payload["hypothesis_status"] else ""
+    )
+    hypothesis_probe = str(payload.get("hypothesis_probe") or "")
+    payload["hypothesis_probe"] = (
+        hypothesis_probe if hypothesis_probe in _HYPOTHESIS_PROBE_RESULTS else ""
     )
     payload["live_context_status"] = str(
         payload.get("live_context_status") or "active"
@@ -843,12 +895,13 @@ def _apply_proof_model_override(
     snapshot: ProofRuntimeConfigSnapshot,
     request: ProofCheckRequest,
 ) -> ProofRuntimeConfigSnapshot:
-    """Use the request's per-run proof and Validator models.
+    """Use the request's per-run proof, selection, and Validator models.
 
     A proof model replaces only the brainstorm and paper slots (the Rigor &
-    Proofs proof solver, which also proposes pruning); a Validator model
-    replaces only the validator slot. The Assistant and any backup proof models
-    stay as configured.
+    Proofs proof solver, which also proposes pruning); a selection model
+    replaces only the selection slot (choosing which proofs to attempt); a
+    Validator model replaces only the validator slot. The Assistant and any
+    backup proof models stay as configured.
     """
     update: Dict[str, ProofRoleConfigSnapshot] = {}
     if request.proof_model_override is not None:
@@ -859,6 +912,12 @@ def _apply_proof_model_override(
         )
         update["brainstorm"] = proof_role.model_copy(deep=True)
         update["paper"] = proof_role.model_copy(deep=True)
+    if request.selection_model_override is not None:
+        update["selection"] = _checked_override_role(
+            request.selection_model_override,
+            "Choose a model to select this proof run's proofs.",
+            "This proof run's proof selection model",
+        ).model_copy(deep=True)
     if request.validator_model_override is not None:
         update["validator"] = _checked_override_role(
             request.validator_model_override,
@@ -1004,7 +1063,7 @@ async def _get_runtime_snapshot(request: Optional[ProofCheckRequest] = None) -> 
     if request_snapshot is not None:
         return request_snapshot
 
-    if request and request.source_type == "paper" and ":" in request.source_id:
+    if request and _session_source_parts(request) is not None:
         # A historical source must never inherit the currently active session's routes.
         import json
         session_id, _ = request.source_id.split(":", 1)
@@ -1072,6 +1131,86 @@ def _manual_proof_role_ids(source_type: str, proof_run_id: str = "") -> list[str
     return [f"autonomous_proof_{kind}_{suffix}" for kind in _MANUAL_PROOF_ROLE_KINDS]
 
 
+RESTART_PROOF_LOOP_REASON = "closed when a proof check was started with Restart proof loop"
+
+
+async def _old_round_master_proofs(
+    proof_database: Any,
+    *,
+    run_id: str,
+    source_type: str,
+    source_id: str,
+    owner: str,
+    replayed: bool,
+    busy_owners: set[str],
+) -> list[Any]:
+    """The unfinished master proofs of the stopped check this one continues.
+
+    A check queued again by Save & Restart continues only its own (``owner``).
+    Otherwise it continues the most recently saved stopped check on this source:
+    master proofs a still-running check owns, or saved before owners were
+    recorded, are left alone. None are offered while master proofs are off.
+    """
+    from backend.autonomous.core.master_proof import MasterProofStore
+    from backend.shared.proof_kind_policy import ProofKindPolicy
+
+    if not ProofKindPolicy.from_config().master:
+        return []
+    directory_getter = getattr(proof_database, "get_master_proofs_dir", None)
+    if directory_getter is None or not run_id:
+        return []
+    states = await MasterProofStore(directory_getter()).list_unfinished(
+        run_id=run_id,
+        source_type=source_type,
+        source_id=source_id,
+    )
+    if replayed:
+        return [state for state in states if state.owner_run_id == owner]
+    stopped = [
+        state
+        for state in states
+        if state.owner_run_id and state.owner_run_id not in busy_owners
+    ]
+    if not stopped:
+        return []
+    # Oldest saved first, so the last one belongs to the most recent stopped check.
+    newest_owner = stopped[-1].owner_run_id
+    return [state for state in stopped if state.owner_run_id == newest_owner]
+
+
+async def _close_master_proofs(proof_database: Any, states: list[Any]) -> int:
+    """Restart proof loop: mark the old round's master proofs failed (files kept)."""
+    from backend.autonomous.core.master_proof import MasterProofStore
+
+    if not states:
+        return 0
+    store = MasterProofStore(proof_database.get_master_proofs_dir())
+    for state in states:
+        state.status = "failed"
+        state.failure_reason = RESTART_PROOF_LOOP_REASON
+        await store.save(state)
+    return len(states)
+
+
+def _master_proof_candidates(states: list[Any]) -> list[ProofCandidate]:
+    return [
+        ProofCandidate(
+            theorem_id=f"resumed_master_{state.master_key[:12]}",
+            statement=state.statement,
+            proposal_kind="master_proof",
+        )
+        for state in states
+    ]
+
+
+def _proof_selection_role(
+    snapshot: ProofRuntimeConfigSnapshot,
+    role_config: ProofRoleConfigSnapshot,
+) -> ProofRoleConfigSnapshot:
+    """The model that chooses which proofs to attempt: the selection slot, else the proof model."""
+    return snapshot.selection if snapshot.selection.model_id else role_config
+
+
 def _configure_manual_roles(
     source_type: str,
     snapshot: ProofRuntimeConfigSnapshot,
@@ -1084,7 +1223,7 @@ def _configure_manual_roles(
     suffix = _manual_proof_role_suffix(source_type, proof_run_id)
     api_client_manager.configure_role(
         f"autonomous_proof_identification_{suffix}",
-        _build_model_config(role_config),
+        _build_model_config(_proof_selection_role(snapshot, role_config)),
     )
     api_client_manager.configure_role(
         f"autonomous_proof_lemma_search_{suffix}",
@@ -1279,36 +1418,132 @@ def _history_session_dir(session_id: str) -> Optional[Path]:
     return session_path
 
 
-# History-session proof databases in use, by proofs folder. Weak references let
+# Session proof databases in use, by proofs folder and run. Weak references let
 # an idle one go, so a later request reads the store fresh from disk.
-_history_proof_databases: "weakref.WeakValueDictionary[str, ProofDatabase]" = (
+_history_proof_databases: "weakref.WeakValueDictionary[Tuple[str, str], ProofDatabase]" = (
     weakref.WeakValueDictionary()
 )
+
+
+def _active_autonomous_session_id() -> str:
+    """The Autonomous session the session-following stores point at, if any."""
+    if not session_manager.is_session_active:
+        return ""
+    return str(session_manager.session_id or "").strip()
+
+
+def _session_source_parts(request: ProofCheckRequest) -> Optional[Tuple[str, str]]:
+    """Split a session-qualified ``{session_id}:{item_id}`` source, or None for a plain one."""
+    if ":" not in request.source_id:
+        return None
+    session_id, item_id = request.source_id.split(":", 1)
+    return session_id, item_id
 
 
 def _history_proof_database_for_session(
     session_id: str,
     *,
     require_existing_store: bool = True,
+    run_session_id: Optional[str] = None,
 ) -> Optional[ProofDatabase]:
-    """Return a proof database fixed to one historical session."""
+    """Return a proof database fixed to one session's folder.
+
+    It never follows a later session change, unlike the shared ``proof_database``,
+    so a proof check keeps writing to the session it started in. Every object on
+    one folder shares that folder's lock and notices the others' index writes.
+    ``run_session_id`` is the run the store reports for model-context filtering;
+    by default the session itself while it is the active one, as the shared
+    store reports it.
+    """
     session_dir = _history_session_dir(session_id)
     if session_dir is None:
         return None
     proofs_dir = session_dir / "proofs"
     if require_existing_store and not proofs_dir.exists():
         return None
-    # Proof checks running at once on one session must share one database
-    # object: each keeps its own index copy and write lock.
-    if proof_database.stores_in(proofs_dir):
-        return proof_database
-    key = str(proofs_dir.resolve(strict=False))
+    if run_session_id is None:
+        run_session_id = session_id if session_id == _active_autonomous_session_id() else ""
+    key = (str(proofs_dir.resolve(strict=False)), run_session_id)
     history_db = _history_proof_databases.get(key)
     if history_db is None:
         history_db = ProofDatabase()
-        history_db.set_base_dir(proofs_dir)
+        history_db.set_base_dir(proofs_dir, session_id=run_session_id)
         _history_proof_databases[key] = history_db
     return history_db
+
+
+def _requested_proof_session_id(scope: str, session_id: Optional[str]) -> str:
+    """Validate a proof route's ``session_id`` query; "" means the active store.
+
+    Only Autonomous stores belong to sessions. An unsafe ID, or one naming no
+    Autonomous session folder, is a 404. A route called directly passes its
+    ``Query`` default, which means no session.
+    """
+    requested = session_id.strip() if isinstance(session_id, str) else ""
+    normalized = (scope or PROOF_SCOPE_AUTONOMOUS).strip().lower()
+    if requested and normalized == PROOF_SCOPE_MANUAL:
+        raise HTTPException(
+            status_code=400,
+            detail="session_id applies only to the autonomous proof scope.",
+        )
+    if not requested or requested == _active_autonomous_session_id():
+        return ""
+    try:
+        safe_session = validate_single_path_component(requested, "session ID")
+        session_dir = resolve_path_within_root(
+            Path(system_config.auto_sessions_base_dir), safe_session
+        )
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Session not found")
+    if safe_session == "legacy" or not session_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Session not found")
+    return safe_session
+
+
+def _proof_database_for_scope(
+    scope: str = PROOF_SCOPE_AUTONOMOUS,
+    session_id: Optional[str] = None,
+) -> ProofDatabase:
+    """The proof store a current-store route reads or changes.
+
+    An empty ``session_id``, or the active session's, is the scope's shared
+    store. An earlier Autonomous session gets its own pinned store, whose live
+    context belongs to that session's run.
+    """
+    database = _get_scoped_proof_database(scope)
+    retired_session_id = _requested_proof_session_id(scope, session_id)
+    if not retired_session_id:
+        return database
+    return _history_proof_database_for_session(
+        retired_session_id,
+        require_existing_store=False,
+        run_session_id=retired_session_id,
+    )
+
+
+def _proof_store_session_id(scope: str, session_id: Optional[str]) -> str:
+    """The Autonomous session a scoped store belongs to ("" for manual or none)."""
+    if (scope or PROOF_SCOPE_AUTONOMOUS).strip().lower() == PROOF_SCOPE_MANUAL:
+        return ""
+    return _requested_proof_session_id(scope, session_id) or _active_autonomous_session_id()
+
+
+async def _session_user_prompt(session_dir: Path) -> str:
+    """The user's research prompt recorded in one Autonomous session's metadata."""
+    import json
+
+    metadata_path = session_dir / "session_metadata.json"
+    try:
+        metadata = json.loads(await asyncio.to_thread(metadata_path.read_text, encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return ""
+    if not isinstance(metadata, dict):
+        return ""
+    return str(
+        metadata.get("base_user_research_prompt")
+        or metadata.get("user_research_prompt")
+        or ""
+    ).strip()
 
 
 async def _prompt_with_history_proof_context(
@@ -1578,25 +1813,386 @@ def _proof_store_id(database: ProofDatabase, fallback: str) -> str:
         return fallback
 
 
+_PROOF_SET_TITLES = {
+    "novel": "Novel verified proofs",
+    "duplicate_novel": "Duplicate novel verified proofs",
+    "not_novel": "Not novel verified proofs",
+    "all": "All verified proofs",
+}
+
+
+def _proof_set_source_parts(source_id: str) -> Tuple[str, str]:
+    """Split and validate a proof-library collection ID, `{session_id}:{category}`."""
+    session_id, separator, category = str(source_id or "").strip().partition(":")
+    if not separator:
+        raise ValueError("A proof collection source ID must be '{session_id}:{category}'.")
+    if category not in PROOF_LIBRARY_CATEGORIES:
+        raise ValueError(f"Unknown proof library category: {category!r}.")
+    return validate_single_path_component(session_id, "history session ID"), category
+
+
 def _validate_proof_run_source_id(source_type: str, source_id: str) -> str:
     """Validate source IDs accepted by proof-run lookup.
 
-    Historical autonomous papers use the composite `{session_id}:{paper_id}`
-    key. Each side is still a path component, but the separator itself is part
-    of the public source identity.
+    Brainstorms and papers of a particular Autonomous session (an earlier
+    Director episode, or Stage 2 history) use the composite
+    `{session_id}:{item_id}` key. Each side is still a path component, but the
+    separator itself is part of the public source identity. A proof-library
+    collection is always `{session_id}:{category}`.
     """
     raw_source_id = str(source_id or "").strip()
-    if source_type == "paper" and ":" in raw_source_id:
-        session_id, paper_id = raw_source_id.split(":", 1)
+    if source_type == "proof_set":
+        session_id, category = _proof_set_source_parts(raw_source_id)
+        return f"{session_id}:{category}"
+    if ":" in raw_source_id:
+        session_id, item_id = raw_source_id.split(":", 1)
+        item_label = "history topic ID" if source_type == "brainstorm" else "history paper ID"
         return (
             f"{validate_single_path_component(session_id, 'history session ID')}:"
-            f"{validate_single_path_component(paper_id, 'history paper ID')}"
+            f"{validate_single_path_component(item_id, item_label)}"
         )
     return validate_single_path_component(raw_source_id, "proof source ID")
 
 
-async def _resolve_proof_source_adapter(request: ProofCheckRequest) -> ProofSourceAdapter:
+def _session_bound_append(source_path: Path, append: Callable[[Any], Awaitable[bool]]):
+    async def _append(proof_record) -> bool:
+        # Re-check the original source boundary immediately before mutation.
+        if not source_path.is_file():
+            return False
+        return await append(proof_record)
+
+    return _append
+
+
+async def _resolve_session_brainstorm_source(
+    request: ProofCheckRequest,
+    session_id: str,
+    topic_id: str,
+    *,
+    run_session_id: Optional[str],
+) -> ProofSourceAdapter:
+    """Bind a brainstorm check to one session's brainstorm file and proof store.
+
+    Proof records, failed targets, and the appended proof section use the plain
+    topic ID inside that session's store, as the session's own Autonomous run does.
+    """
+    try:
+        validate_single_path_component(session_id, "history session ID")
+        validate_single_path_component(topic_id, "history topic ID")
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Brainstorm not found")
+    session_dir = _history_session_dir(session_id)
+    scoped_memory = _history_brainstorm_memory_for_session(session_id)
+    if session_dir is None or scoped_memory is None:
+        raise HTTPException(status_code=404, detail="Brainstorm not found")
+    try:
+        metadata = await scoped_memory.get_metadata(topic_id)
+        source_path = Path(scoped_memory.get_database_path(topic_id))
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Brainstorm not found")
+    if metadata is None or not source_path.is_file():
+        raise HTTPException(status_code=404, detail="Brainstorm not found")
+
+    scoped_database = _history_proof_database_for_session(
+        session_id,
+        require_existing_store=False,
+        run_session_id=run_session_id,
+    )
+    if scoped_database is None:
+        raise HTTPException(status_code=404, detail="Research session not found")
+    await scoped_database.initialize()
+    run_id = await scoped_database.get_live_context_run_id()
+    content = await scoped_memory.get_model_context_content(
+        topic_id,
+        proof_database=scoped_database,
+        requesting_run_id=run_id,
+    )
+    if not content:
+        raise HTTPException(status_code=404, detail="Brainstorm content not found")
+    canonical_prompt = await _session_user_prompt(session_dir) or metadata.topic_prompt
+    user_prompt = await _prompt_with_history_proof_context(
+        canonical_prompt,
+        session_id,
+        requesting_run_id=run_id,
+        scoped_proof_database=scoped_database,
+    )
+    return ProofSourceAdapter(
+        source_type=request.source_type,
+        source_id=topic_id,
+        source_title=metadata.topic_prompt,
+        source_content=content,
+        user_prompt=user_prompt,
+        canonical_user_prompt=canonical_prompt,
+        proof_database=scoped_database,
+        proof_store_id=_proof_store_id(
+            scoped_database,
+            f"autonomous:session:{session_id}",
+        ),
+        scope=PROOF_SCOPE_AUTONOMOUS,
+        writable=True,
+        append_to_source=False,
+        append_proof_callback=_session_bound_append(
+            source_path,
+            lambda record: scoped_memory.append_proofs_section(topic_id, record),
+        ),
+        source_path=source_path,
+    )
+
+
+async def _resolve_session_paper_source(
+    request: ProofCheckRequest,
+    session_id: str,
+    paper_id: str,
+) -> ProofSourceAdapter:
+    """Bind a check started on a current-session paper to that session for its whole run."""
+    session_dir = _history_session_dir(session_id)
+    papers_dir = paper_library.get_history_papers_dir(session_id)
+    if session_dir is None or papers_dir is None:
+        raise HTTPException(status_code=404, detail="Paper not found")
+    scoped_library = PaperLibrary._build_scoped_library(papers_dir)
+    try:
+        metadata = await scoped_library.get_metadata(paper_id)
+        source_path = Path(scoped_library.get_paper_path(paper_id))
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Paper not found")
+    if metadata is None:
+        raise HTTPException(status_code=404, detail="Paper not found")
+    if not source_path.is_file():
+        raise HTTPException(status_code=404, detail="Paper content not found")
+
+    scoped_database = _history_proof_database_for_session(
+        session_id,
+        require_existing_store=False,
+        run_session_id=session_id,
+    )
+    if scoped_database is None:
+        raise HTTPException(status_code=404, detail="Research session not found")
+    await scoped_database.initialize()
+    content = await scoped_library.get_paper_content(paper_id, strip_proofs=True)
+    if not content:
+        raise HTTPException(status_code=404, detail="Paper content not found")
+    run_id = await scoped_database.get_live_context_run_id()
+    history_brainstorm_memory = _history_brainstorm_memory_for_session(session_id)
+    if metadata.source_brainstorm_ids and history_brainstorm_memory is not None:
+        content = await _augment_paper_content_with_source_brainstorms(
+            content,
+            metadata.source_brainstorm_ids,
+            source_brainstorm_memory=history_brainstorm_memory,
+            scoped_proof_database=scoped_database,
+            requesting_run_id=run_id,
+        )
+    canonical_prompt = await _session_user_prompt(session_dir) or metadata.title or paper_id
+    user_prompt = await _prompt_with_history_proof_context(
+        canonical_prompt,
+        session_id,
+        requesting_run_id=run_id,
+        scoped_proof_database=scoped_database,
+    )
+    return ProofSourceAdapter(
+        source_type=request.source_type,
+        source_id=paper_id,
+        source_title=metadata.title or paper_id,
+        source_content=content,
+        user_prompt=user_prompt,
+        canonical_user_prompt=canonical_prompt,
+        proof_database=scoped_database,
+        proof_store_id=_proof_store_id(
+            scoped_database,
+            f"autonomous:session:{session_id}",
+        ),
+        scope=PROOF_SCOPE_AUTONOMOUS,
+        writable=True,
+        append_to_source=False,
+        append_proof_callback=_session_bound_append(
+            source_path,
+            lambda record: scoped_library.append_proofs_section(paper_id, record),
+        ),
+        source_path=source_path,
+    )
+
+
+async def _resolve_session_proof_set_source(
+    request: ProofCheckRequest,
+    *,
+    run_session_id: Optional[str],
+) -> ProofSourceAdapter:
+    """Bind a check to one session's verified proofs of one proof-library category.
+
+    The source is only those proofs, rendered as they enter model context, less
+    any pruned for this run; no brainstorm or paper text joins them. Nothing is
+    appended to a source file, and the user prompt carries no proofs list.
+    """
+    try:
+        session_id, category = _proof_set_source_parts(request.source_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Proof collection not found")
+    session_dir = _history_session_dir(session_id)
+    scoped_database = _history_proof_database_for_session(
+        session_id,
+        require_existing_store=True,
+        run_session_id=run_session_id,
+    )
+    if session_dir is None or scoped_database is None:
+        raise HTTPException(status_code=404, detail="Research session not found")
+    await scoped_database.initialize()
+    run_id = await scoped_database.get_live_context_run_id()
+    content = scoped_database.get_library_proofs_for_context(category, requesting_run_id=run_id)
+    if not content:
+        raise HTTPException(status_code=404, detail="No verified proofs in this collection")
+    source_title = _PROOF_SET_TITLES[category]
+    # Legacy (pre-session) stores have no session metadata; their proofs keep
+    # the prompt they were proved for.
+    canonical_prompt = await _session_user_prompt(session_dir) or next(
+        (
+            proof.user_prompt.strip()
+            for proof in await scoped_database.get_all_proofs()
+            if proof.user_prompt.strip()
+        ),
+        source_title,
+    )
+    return ProofSourceAdapter(
+        source_type=request.source_type,
+        source_id=category,
+        source_title=source_title,
+        source_content=content,
+        user_prompt=canonical_prompt,
+        canonical_user_prompt=canonical_prompt,
+        proof_database=scoped_database,
+        proof_store_id=_proof_store_id(
+            scoped_database,
+            f"autonomous:session:{session_id}",
+        ),
+        scope=PROOF_SCOPE_AUTONOMOUS,
+        writable=True,
+        append_to_source=False,
+        append_proof_callback=None,
+        isolated_proof_context=True,
+    )
+
+
+@dataclass(frozen=True)
+class ProofSourceSessionBinding:
+    """Which session a check's source and model-context run stay bound to.
+
+    Decided when the check is queued and kept for every round: a later session
+    (a new 24/7 Director episode) reuses the same topic and paper IDs, the shared
+    stores follow it, and its activation must not change the run whose pruned
+    proofs this check's context leaves out.
+    """
+
+    pinned_session_id: str = ""
+    run_session_id: Optional[str] = None
+
+
+def _session_binding_for_request(request: ProofCheckRequest) -> ProofSourceSessionBinding:
+    """Bind a check to its session at queue time.
+
+    A plain current-session Autonomous source is pinned to the active session.
+    A ``{session_id}:{item_id}`` source always reports that session as its run,
+    active or not, so the check shares the run (and the pruned proofs) of that
+    session's own proof routes. Manual sources and legacy (no-session) sources
+    are unbound.
+    """
+    parts = _session_source_parts(request)
+    if parts is not None:
+        session_id = parts[0]
+        return ProofSourceSessionBinding(
+            run_session_id="" if session_id == "legacy" else session_id,
+        )
+    active_session_id = _active_autonomous_session_id()
+    if _is_non_appending_manual_source(request) or not active_session_id:
+        return ProofSourceSessionBinding()
+    return ProofSourceSessionBinding(
+        pinned_session_id=active_session_id,
+        run_session_id=active_session_id,
+    )
+
+
+def _check_session_id(
+    request: ProofCheckRequest, binding: ProofSourceSessionBinding
+) -> str:
+    """The Autonomous session a check reads and writes, or "" when unbound."""
+    parts = _session_source_parts(request)
+    return parts[0] if parts is not None else binding.pinned_session_id
+
+
+def _session_bound_event_payload(
+    request: ProofCheckRequest,
+    binding: Optional[ProofSourceSessionBinding],
+) -> Optional[Callable[[dict], dict]]:
+    """Name a session-bound check's session on every event it publishes.
+
+    Inside a session's own store a source is named by its plain ID, which
+    another episode reuses, so events name the request's source and carry
+    ``session_id`` for clients showing several sessions at once. The returned
+    transform runs before the run journals an event, so a replayed event equals
+    the live one. None when the check is not bound to a session.
+    """
+    if binding is None:
+        return None
+    session_id = _check_session_id(request, binding)
+    if not session_id:
+        return None
+    parts = _session_source_parts(request)
+    store_source_id = parts[1] if parts is not None else request.source_id
+
+    def _prepare(data: dict) -> dict:
+        payload = dict(data or {})
+        payload.setdefault("session_id", session_id)
+        if (
+            request.source_id != store_source_id
+            and payload.get("source_type") == request.source_type
+            and payload.get("source_id") == store_source_id
+        ):
+            payload["source_id"] = request.source_id
+        return payload
+
+    return _prepare
+
+
+def _check_uses_active_solution_path(
+    request: ProofCheckRequest, binding: ProofSourceSessionBinding
+) -> bool:
+    """Whether a check's session is still the active Autonomous session."""
+    check_session_id = _check_session_id(request, binding)
+    return not check_session_id or check_session_id == _active_autonomous_session_id()
+
+
+async def _resolve_proof_source_adapter(
+    request: ProofCheckRequest,
+    *,
+    binding: Optional[ProofSourceSessionBinding] = None,
+) -> ProofSourceAdapter:
     """Resolve source content and bind it to the only store/append target it may use."""
+    if binding is None:
+        binding = _session_binding_for_request(request)
+    if request.source_type == "proof_set":
+        return await _resolve_session_proof_set_source(
+            request,
+            run_session_id=binding.run_session_id,
+        )
+    pinned_session_id = binding.pinned_session_id
+    if pinned_session_id:
+        if request.source_type == "brainstorm":
+            return await _resolve_session_brainstorm_source(
+                request,
+                pinned_session_id,
+                request.source_id,
+                run_session_id=pinned_session_id,
+            )
+        return await _resolve_session_paper_source(
+            request,
+            pinned_session_id,
+            request.source_id,
+        )
+    if request.source_type == "brainstorm" and ":" in request.source_id:
+        session_id, topic_id = request.source_id.split(":", 1)
+        return await _resolve_session_brainstorm_source(
+            request,
+            session_id,
+            topic_id,
+            run_session_id=binding.run_session_id,
+        )
     if request.source_type == "paper" and ":" in request.source_id:
         session_id, paper_id = request.source_id.split(":", 1)
         history_paper = await paper_library.get_history_paper(session_id, paper_id)
@@ -1615,6 +2211,7 @@ async def _resolve_proof_source_adapter(request: ProofCheckRequest) -> ProofSour
         scoped_database = _history_proof_database_for_session(
             session_id,
             require_existing_store=False,
+            run_session_id=binding.run_session_id,
         )
         if scoped_database is None:
             raise HTTPException(status_code=404, detail="Research session not found")
@@ -1648,15 +2245,10 @@ async def _resolve_proof_source_adapter(request: ProofCheckRequest) -> ProofSour
             scoped_proof_database=scoped_database,
         )
 
-        async def _append_history_paper_proof(proof_record) -> bool:
-            # Re-check the original source boundary immediately before mutation.
-            if not source_path.is_file():
-                return False
-            return await scoped_library.append_proofs_section(paper_id, proof_record)
-
         return ProofSourceAdapter(
             source_type=request.source_type,
-            source_id=request.source_id,
+            # Inside the session's own store the paper is named as its run named it.
+            source_id=paper_id,
             source_title=str(history_paper.get("title", "") or paper_id),
             source_content=content,
             user_prompt=user_prompt,
@@ -1669,7 +2261,10 @@ async def _resolve_proof_source_adapter(request: ProofCheckRequest) -> ProofSour
             scope=PROOF_SCOPE_AUTONOMOUS,
             writable=True,
             append_to_source=False,
-            append_proof_callback=_append_history_paper_proof,
+            append_proof_callback=_session_bound_append(
+                source_path,
+                lambda record: scoped_library.append_proofs_section(paper_id, record),
+            ),
             source_path=source_path,
         )
 
@@ -1715,10 +2310,13 @@ async def _run_manual_proof_check(
     request: ProofCheckRequest,
     run_control: ProofRunControl | object,
     runtime_snapshot: Optional[ProofRuntimeConfigSnapshot] = None,
+    *,
+    binding: Optional[ProofSourceSessionBinding] = None,
 ) -> None:
     source_title = ""
     legacy_sleep_owner = None
     manual_role_ids: list[str] = []
+    assistant_excluded_role_ids: list[str] = []
     manager_owned_run = isinstance(run_control, ProofRunControl)
     if not isinstance(run_control, ProofRunControl):
         legacy_sleep_owner = run_control
@@ -1740,7 +2338,9 @@ async def _run_manual_proof_check(
             activity_journal_enabled=False,
         )
     try:
-        source = await _resolve_proof_source_adapter(request)
+        if binding is None:
+            binding = _session_binding_for_request(request)
+        source = await _resolve_proof_source_adapter(request, binding=binding)
         source_title = source.source_title
         snapshot = runtime_snapshot or await _get_runtime_snapshot(request)
         if snapshot is None:
@@ -1776,6 +2376,7 @@ async def _run_manual_proof_check(
             _broadcast_manual_aggregator_proof_event
             if _is_manual_aggregator_request(request)
             else websocket.broadcast_event,
+            prepare=_session_bound_event_payload(request, binding),
         )
         scoped_proof_database = source.proof_database
         active_run_id = await scoped_proof_database.get_live_context_run_id()
@@ -1788,16 +2389,32 @@ async def _run_manual_proof_check(
             lifecycle_generation=run_control.snapshot.lifecycle_generation,
             scope="manual",
             source_type=request.source_type,
-            source_id=request.source_id,
+            source_id=source.source_id,
             canonical_user_prompt=source.canonical_user_prompt,
             proof_store_id=source.proof_store_id,
             broadcast_fn=broadcast_fn,
             persist_fn=lambda state: proof_run_manager.save_pruning_state(run_control, state),
             load_fn=lambda: proof_run_manager.load_pruning_state(run_control),
-            invalidate_fn=_invalidate_pruned_proof_context,
+            invalidate_fn=lambda proof_id: _invalidate_pruned_proof_context(
+                proof_id,
+                scoped_proof_database=scoped_proof_database,
+                owning_run_id=active_run_id,
+            ),
             should_stop=run_control.stop_event.is_set,
         )
         run_control.pruning_coordinator = pruning_coordinator
+        if source.isolated_proof_context:
+            # Every model call of this run, its pruning review included, sees
+            # only the session's own proofs: no Assistant memory from other runs.
+            review_service = pruning_coordinator.review_service
+            assistant_excluded_role_ids = [
+                *manual_role_ids,
+                review_service.proposer.role_id,
+                review_service.validator.role_id,
+            ]
+            api_client_manager.set_assistant_memory_excluded_roles(
+                assistant_excluded_role_ids, True
+            )
         try:
             await pruning_coordinator.restore()
         except Exception:
@@ -1824,18 +2441,34 @@ async def _run_manual_proof_check(
             proof_set_revision=await scoped_proof_database.get_proof_set_revision(),
         )
 
+        # Master proofs this run works on are stamped with its owner, so the
+        # next check (or this one again after Save & Restart) continues them.
+        from backend.autonomous.core.master_proof import master_proof_owner
+
+        master_owner = (
+            run_control.master_proof_owner or run_control.snapshot.proof_run_id
+            if manager_owned_run
+            else ""
+        )
+        replayed_run = bool(manager_owned_run and run_control.replayed)
+        master_proof_owner.set(master_owner)
+        first_round_pending = True
+
         async def execute_round(
             round_index: int,
             round_trigger: str,
             prior_round_results: Tuple[str, ...],
             reservation_token: str,
         ):
-            nonlocal source_title, current_fingerprint, retry_activity_payload
+            nonlocal source_title, current_fingerprint, retry_activity_payload, first_round_pending
             if legacy_sleep_owner is not None and round_index == 1:
                 refreshed = source
             else:
                 try:
-                    refreshed = await _resolve_proof_source_adapter(request)
+                    refreshed = await _resolve_proof_source_adapter(
+                        request,
+                        binding=binding,
+                    )
                 except HTTPException as exc:
                     if exc.status_code == 404:
                         raise ProofRunSourceInvalidError(str(exc.detail)) from exc
@@ -1862,11 +2495,14 @@ async def _run_manual_proof_check(
             )
             await proof_run_manager.update(run_control, source_title=source_title)
             assistant_boundary_key = (round_index, refreshed_fingerprint)
-            if assistant_boundary_key not in assistant_boundary_keys:
+            if (
+                not refreshed.isolated_proof_context
+                and assistant_boundary_key not in assistant_boundary_keys
+            ):
                 assistant_boundary_keys.add(assistant_boundary_key)
                 await _refresh_manual_assistant_memory(
                     source_type=request.source_type,
-                    source_id=request.source_id,
+                    source_id=refreshed.source_id,
                     source_title=source_title,
                     source_content=refreshed.source_content,
                     user_prompt=refreshed.user_prompt,
@@ -1906,6 +2542,37 @@ async def _run_manual_proof_check(
                         round_index,
                         len(checkpoint_candidates),
                     )
+            # This run's first round continues only the stopped check's
+            # unfinished master proofs from their saved steps, proposing nothing
+            # new; Restart proof loop closes them instead and starts fresh.
+            resumed_master_candidates: List[ProofCandidate] = []
+            if first_round_pending:
+                first_round_pending = False
+                old_round = await _old_round_master_proofs(
+                    scoped_proof_database,
+                    run_id=active_run_id,
+                    source_type=request.source_type,
+                    source_id=refreshed.source_id,
+                    owner=master_owner,
+                    replayed=replayed_run,
+                    busy_owners=(
+                        await proof_run_manager.active_master_proof_owners(
+                            exclude_run_id=run_control.snapshot.proof_run_id,
+                        )
+                        if manager_owned_run
+                        else set()
+                    ),
+                )
+                if request.restart_master_proofs:
+                    closed = await _close_master_proofs(scoped_proof_database, old_round)
+                    if closed:
+                        logger.info(
+                            "Proof run %s restarted: closed %s unfinished master proof(s) of the old round",
+                            run_control.snapshot.proof_run_id,
+                            closed,
+                        )
+                else:
+                    resumed_master_candidates = _master_proof_candidates(old_round)
 
             async def save_manual_checkpoint(payload: dict) -> None:
                 nonlocal checkpoint_status
@@ -1927,13 +2594,17 @@ async def _run_manual_proof_check(
                 result = await stage.run_manual(
                     content=refreshed.source_content,
                     source_type=request.source_type,
-                    source_id=request.source_id,
+                    source_id=refreshed.source_id,
                     user_prompt=refreshed.user_prompt,
                     canonical_user_prompt=refreshed.canonical_user_prompt,
                     run_id=active_run_id,
                     submitter_model=role_config.model_id,
                     submitter_context=role_config.context_window,
                     submitter_max_tokens=role_config.max_output_tokens,
+                    selection_model=_proof_selection_role(snapshot, role_config).model_id,
+                    selection_context=_proof_selection_role(snapshot, role_config).context_window,
+                    selection_max_tokens=_proof_selection_role(snapshot, role_config).max_output_tokens,
+                    resumed_master_candidates=resumed_master_candidates or None,
                     validator_model=snapshot.validator.model_id,
                     validator_context=snapshot.validator.context_window,
                     validator_max_tokens=snapshot.validator.max_output_tokens,
@@ -1947,6 +2618,11 @@ async def _run_manual_proof_check(
                     append_proof_callback=refreshed.append_proof_callback,
                     should_stop=run_control.stop_event.is_set,
                     release_source_on_exit=False,
+                    # A check bound to another session must not read the current
+                    # Autonomous run's solution path.
+                    use_solution_path=_check_uses_active_solution_path(request, binding),
+                    max_parallel_candidates=request.max_parallel_candidates,
+                    inject_proof_library=not refreshed.isolated_proof_context,
                     competition_config=(snapshot.proof_competition if refreshed.scope == PROOF_SCOPE_AUTONOMOUS else None),
                     checkpoint_competition_state=(saved_checkpoint or {}).get("competition_state"),
                     proof_run_context={
@@ -2284,6 +2960,8 @@ async def _run_manual_proof_check(
             reserve_source=lambda _source_type, _source_id: _reuse_run_reservation(run_control),
             release_source=lambda _source_type, _source_id, _token: _keep_run_reservation(),
             initial_round_index=max(1, run_control.snapshot.last_completed_round + 1),
+            initial_round_memory=run_control.round_memory,
+            round_memory_observer=lambda memory: setattr(run_control, "round_memory", memory),
         )
         driver_status = await driver.run()
         if driver_status == "error_preserved":
@@ -2330,6 +3008,7 @@ async def _run_manual_proof_check(
             _broadcast_manual_aggregator_proof_event
             if _is_manual_aggregator_request(request)
             else websocket.broadcast_event,
+            prepare=_session_bound_event_payload(request, binding),
         )
         if api_client_manager.is_provider_failure(exc):
             logger.warning(
@@ -2360,6 +3039,7 @@ async def _run_manual_proof_check(
             raise
     finally:
         api_client_manager.clear_role_activity_source(manual_role_ids)
+        api_client_manager.set_assistant_memory_excluded_roles(assistant_excluded_role_ids, False)
         try:
             await assistant_proof_search_coordinator.stop_all(
                 broadcast=True,
@@ -2385,10 +3065,11 @@ async def _run_manual_proof_check(
 async def list_proofs(
     response: Response,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
     """Return all verified proofs plus aggregate counts."""
     response.headers["Cache-Control"] = "no-store"
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     proofs = await scoped_proof_database.get_all_proofs()
     return {
         "proofs": _annotate_novelty_group_memberships(proofs),
@@ -2399,9 +3080,12 @@ async def list_proofs(
 
 
 @router.get("/novel")
-async def list_novel_proofs(scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS)):
+async def list_novel_proofs(
+    scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
+):
     """Return only novel verified proofs."""
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     proofs = await scoped_proof_database.get_all_proofs(novel_only=True)
     return {
         "proofs": _annotate_novelty_group_memberships(proofs),
@@ -2411,9 +3095,12 @@ async def list_novel_proofs(scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS)):
 
 
 @router.get("/known")
-async def list_known_proofs(scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS)):
+async def list_known_proofs(
+    scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
+):
     """Return only known (non-novel) verified proofs."""
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     proofs = await scoped_proof_database.get_all_proofs(novel_only=False)
     return {
         "proofs": _annotate_novelty_group_memberships(proofs),
@@ -2741,8 +3428,26 @@ async def update_proof_settings(request: ProofSettingsUpdateRequest):
 @router.post("/check", response_model=ProofRunQueueResponse)
 async def run_manual_proof_check(request: ProofCheckRequest):
     """Queue a user-triggered proof check for one brainstorm or paper."""
+    defer_provider_failure_reset("proof_check_start")
+    return await queue_manual_proof_check(request)
+
+
+async def queue_manual_proof_check(
+    request: ProofCheckRequest,
+    *,
+    resume_progress: Optional[dict] = None,
+) -> ProofRunQueueResponse:
+    """Queue a proof check; Save & Restart also uses this to queue a check again.
+
+    ``resume_progress`` continues the round numbering and empty-round streak of
+    the run a Save & Restart replaces.
+    """
     if not system_config.lean4_enabled:
         raise HTTPException(status_code=501, detail={"lean4_enabled": False, "message": "Lean 4 proof checks are disabled."})
+    from backend.api.save_and_restart import RESTARTING_MESSAGE, save_and_restart
+
+    if save_and_restart.restart_pending:
+        raise HTTPException(status_code=409, detail=RESTARTING_MESSAGE)
 
     snapshot = await _get_runtime_snapshot(request)
     if snapshot is None:
@@ -2759,6 +3464,7 @@ async def run_manual_proof_check(request: ProofCheckRequest):
             status_code=409,
             detail="No proof runtime model configuration is available yet. Start autonomous research once before using manual proof checks.",
         )
+    resolved_runtime_config = snapshot.model_dump(mode="json")
     snapshot = _apply_proof_model_override(snapshot, request)
     selected_role = snapshot.brainstorm if request.source_type == "brainstorm" else snapshot.paper
     if not selected_role.model_id or not snapshot.validator.model_id:
@@ -2768,7 +3474,8 @@ async def run_manual_proof_check(request: ProofCheckRequest):
         )
 
     async with get_manual_proof_context_lock():
-        source = await _resolve_proof_source_adapter(request)
+        binding = _session_binding_for_request(request)
+        source = await _resolve_proof_source_adapter(request, binding=binding)
         run_id = await source.proof_database.get_live_context_run_id()
         source_fingerprint = await source.fingerprint()
         response = await proof_run_manager.queue(
@@ -2777,7 +3484,12 @@ async def run_manual_proof_check(request: ProofCheckRequest):
             source_id=request.source_id,
             proof_store_id=source.proof_store_id,
             run_id=run_id,
-            worker=lambda control: _run_manual_proof_check(request, control, snapshot),
+            worker=lambda control: _run_manual_proof_check(
+                request,
+                control,
+                snapshot,
+                binding=binding,
+            ),
             run_mode=request.run_mode,
             source_title=source.source_title,
             source_content_fingerprint=source_fingerprint,
@@ -2791,6 +3503,21 @@ async def run_manual_proof_check(request: ProofCheckRequest):
             # Aggregator event log, which its feed re-reads directly.
             journal_activity=not _is_manual_aggregator_request(request),
             no_discovery_round_limit=_request_no_discovery_round_limit(request),
+            restart_request={
+                # The model settings this check resolved, so the check queued
+                # again after a restart uses them even before its workflow is back.
+                # Queued again after a restart, it continues its own master
+                # proofs rather than closing them a second time.
+                "request": request.model_copy(
+                    update={
+                        "proof_runtime_config": resolved_runtime_config,
+                        "restart_master_proofs": False,
+                    }
+                ).model_dump(mode="json"),
+                "pinned_session_id": binding.pinned_session_id,
+            },
+            resume_progress=resume_progress,
+            source_session_id=_check_session_id(request, binding),
         )
         get_lean4_client().start_workspace_bootstrap()
         return response
@@ -2811,7 +3538,7 @@ async def list_proof_runs(
 async def lookup_proof_runs_by_source(
     response: Response,
     scope: Literal["autonomous", "manual"] = Query(...),
-    source_type: Literal["brainstorm", "paper"] = Query(...),
+    source_type: ProofCheckSourceType = Query(...),
     source_id: str = Query(..., min_length=1, max_length=512),
     limit: int = Query(default=20, ge=1, le=50),
 ):
@@ -2880,6 +3607,7 @@ async def stop_proof_run(proof_run_id: str, request: ProofRunStopRequest):
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    defer_provider_failure_reset("proof_check_stop")
     try:
         snapshot = await proof_run_manager.stop(
             safe_proof_run_id,
@@ -2900,8 +3628,10 @@ async def update_proof_live_context(
     proof_id: str,
     request: ProofLiveContextMutationRequest,
     scope: Literal["autonomous", "manual"] = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
-    scoped_database = _get_scoped_proof_database(scope)
+    scoped_database = _proof_database_for_scope(scope, session_id)
+    store_session_id = _proof_store_session_id(scope, session_id)
     try:
         proof = await scoped_database.get_proof(proof_id)
     except ValueError:
@@ -2951,6 +3681,7 @@ async def update_proof_live_context(
         "proof_live_context_updated",
         {
             "scope": normalized_scope,
+            "session_id": store_session_id,
             "proof_id": proof_id,
             "run_id": request.expected_run_id,
             "live_context_status": updated.live_context_status,
@@ -2976,8 +3707,10 @@ async def update_proof_live_context(
 async def update_proof_live_context_bulk(
     request: ProofLiveContextBulkMutationRequest,
     scope: Literal["autonomous", "manual"] = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
-    scoped_database = _get_scoped_proof_database(scope)
+    scoped_database = _proof_database_for_scope(scope, session_id)
+    store_session_id = _proof_store_session_id(scope, session_id)
     try:
         owning_run_id = await scoped_database.get_live_context_run_id()
         updated_records, changed_proof_ids, revision = (
@@ -3015,8 +3748,11 @@ async def update_proof_live_context_bulk(
     if changed_proof_ids:
         for proof_id in changed_proof_ids:
             assistant_proof_search_coordinator.invalidate_live_context_occurrence(proof_id)
+        # An earlier session's topic IDs repeat the current session's, so its
+        # proofs never refresh the live brainstorm context.
+        refreshes_live_brainstorm = scoped_database is _get_scoped_proof_database(scope)
         for updated in updated_records:
-            if updated.proof_id in changed_ids:
+            if refreshes_live_brainstorm and updated.proof_id in changed_ids:
                 asyncio.create_task(
                     _refresh_active_brainstorm_projection(
                         proof=updated,
@@ -3043,6 +3779,7 @@ async def update_proof_live_context_bulk(
                 "proof_live_context_updated",
                 {
                     "scope": normalized_scope,
+                    "session_id": store_session_id,
                     "proof_id": result.proof_id,
                     "run_id": result.run_id,
                     "live_context_status": result.live_context_status,
@@ -3143,42 +3880,49 @@ async def get_library_proof(
     proof_id: str,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
 ):
-    """Return a single archived proof from a specific library scope."""
+    """Return one archived proof's full record, Lean code included.
+
+    Novelty-group backlinks come from that session's own proofs: proof and run
+    IDs repeat across sessions.
+    """
     normalized_scope = (scope or PROOF_SCOPE_AUTONOMOUS).strip().lower()
-    if normalized_scope == PROOF_SCOPE_MANUAL:
-        proof = await manual_proof_database.get_library_proof_from_history(
-            _manual_proof_history_root(),
-            session_id,
-            proof_id,
-        )
-    elif normalized_scope == PROOF_SCOPE_AUTONOMOUS:
-        proof = await proof_database.get_library_proof(session_id, proof_id)
-    else:
-        raise HTTPException(status_code=400, detail="Proof scope must be 'autonomous' or 'manual'.")
+    try:
+        if normalized_scope == PROOF_SCOPE_MANUAL:
+            proof = await manual_proof_database.get_library_proof_from_history(
+                _manual_proof_history_root(),
+                session_id,
+                proof_id,
+            )
+            session_proofs = await manual_proof_database.list_library_run_proofs_from_history(
+                _manual_proof_history_root(),
+                session_id,
+            )
+        elif normalized_scope == PROOF_SCOPE_AUTONOMOUS:
+            proof = await proof_database.get_library_proof(session_id, proof_id)
+            session_proofs = await proof_database.list_library_session_proofs(session_id)
+        else:
+            raise HTTPException(
+                status_code=400, detail="Proof scope must be 'autonomous' or 'manual'."
+            )
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Proof not found")
     if proof is None:
         raise HTTPException(status_code=404, detail="Proof not found")
-    if normalized_scope == PROOF_SCOPE_MANUAL:
-        all_proofs = await manual_proof_database.list_proof_library_from_history(
-            _manual_proof_history_root(),
-            novel_only=None,
-            category="all",
-        )
-    else:
-        all_proofs = await proof_database.list_proof_library(
-            novel_only=None,
-            category="all",
-        )
-    annotated = _annotate_novelty_group_memberships(all_proofs)
     normalized = _normalize_proof_response_provenance(proof)
-    return next(
+    annotated = next(
         (
             item
-            for item in annotated
-            if item.get("run_id") == normalized.get("run_id")
+            for item in _annotate_novelty_group_memberships(session_proofs)
+            if item.get("session_id") == normalized.get("session_id")
+            and item.get("run_id") == normalized.get("run_id")
             and item.get("proof_id") == normalized.get("proof_id")
         ),
-        normalized,
+        None,
     )
+    if annotated is not None:
+        for key in ("novelty_group_proof_ids", "novelty_group_anchor_proof_ids"):
+            normalized[key] = list(annotated.get(key) or [])
+    return normalized
 
 
 @router.get(
@@ -3361,6 +4105,9 @@ async def _certificate_response(proof, lean_code: str) -> JSONResponse:
         ),
         independent_novelty_tier=normalized["independent_novelty_tier"],
         independent_novelty_reasoning=normalized["independent_novelty_reasoning"],
+        hypothesis_status=normalized["hypothesis_status"],
+        hypothesis_status_reason=normalized["hypothesis_status_reason"],
+        hypothesis_probe=normalized["hypothesis_probe"],
         exact_duplicate_proof_id=normalized.get("exact_duplicate_proof_id", ""),
         exact_duplicate_run_id=normalized.get("exact_duplicate_run_id", ""),
         artifact_purpose=normalized.get("artifact_purpose") or "verified_occurrence",
@@ -3403,9 +4150,10 @@ async def _certificate_response(proof, lean_code: str) -> JSONResponse:
 async def get_proof_certificate(
     proof_id: str,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
     """Return a machine-readable proof certificate JSON payload."""
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     proof = await _get_proof_or_404(proof_id, scoped_proof_database)
 
     lean_code = await _get_export_lean_code(proof_id, scoped_proof_database)
@@ -3418,9 +4166,10 @@ async def get_proof_certificate(
 async def get_proof_certificate_lean(
     proof_id: str,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
     """Return the raw saved Lean file for a proof."""
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     proof = await _get_proof_or_404(proof_id, scoped_proof_database)
 
     lean_code = await _get_export_lean_code(proof_id, scoped_proof_database)
@@ -3436,9 +4185,10 @@ async def get_proof_certificate_lean(
 async def get_master_proof_bundle(
     proof_id: str,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
     """Download a master proof with its solved template and every step."""
-    proof = await _get_proof_or_404(proof_id, _get_scoped_proof_database(scope))
+    proof = await _get_proof_or_404(proof_id, _proof_database_for_scope(scope, session_id))
     return await _master_proof_bundle_response(proof.model_dump(mode="json"), proof.lean_code)
 
 
@@ -3446,9 +4196,10 @@ async def get_master_proof_bundle(
 async def get_proof_novelty_group(
     proof_id: str,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
     """Download the finite verified proof group used for a group-scoped novelty rank."""
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     all_proofs = await scoped_proof_database.get_all_proofs()
     normalized_anchor = _resolve_novelty_group_anchor(
         _annotate_novelty_group_memberships(all_proofs),
@@ -3505,12 +4256,13 @@ async def get_proof_novelty_group(
 async def get_proof_dependencies(
     proof_id: str,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
     """Return one proof's dependency edges plus reverse MOTO ancestry."""
     if not system_config.lean4_enabled:
         raise HTTPException(status_code=501, detail={"lean4_enabled": False, "message": "Proof dependency data is unavailable while Lean 4 is disabled."})
 
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     proof = await _get_proof_or_404(proof_id, scoped_proof_database)
 
     dependencies = await scoped_proof_database.get_dependencies(proof_id)
@@ -3566,12 +4318,15 @@ async def get_proof_dependencies(
 
 
 @router.get("/graph")
-async def get_proof_graph(scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS)):
+async def get_proof_graph(
+    scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
+):
     """Return the full proof dependency graph in one payload."""
     if not system_config.lean4_enabled:
         raise HTTPException(status_code=501, detail={"lean4_enabled": False, "message": "Proof dependency data is unavailable while Lean 4 is disabled."})
 
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     graph = await scoped_proof_database.get_graph()
     return {
         **graph,
@@ -3584,12 +4339,13 @@ async def get_proof_graph(scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS)):
 async def get_mathlib_dependents(
     lemma_name: str,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
     """Return proofs that depend on one Mathlib declaration."""
     if not system_config.lean4_enabled:
         raise HTTPException(status_code=501, detail={"lean4_enabled": False, "message": "Proof dependency data is unavailable while Lean 4 is disabled."})
 
-    scoped_proof_database = _get_scoped_proof_database(scope)
+    scoped_proof_database = _proof_database_for_scope(scope, session_id)
     dependents = await scoped_proof_database.get_proofs_using_mathlib(lemma_name)
     return {
         "name": lemma_name,
@@ -3612,7 +4368,8 @@ async def get_mathlib_dependents(
 async def get_proof(
     proof_id: str,
     scope: str = Query(default=PROOF_SCOPE_AUTONOMOUS),
+    session_id: Optional[str] = Query(default=None),
 ):
     """Return a single proof record with full Lean code."""
-    proof = await _get_proof_or_404(proof_id, _get_scoped_proof_database(scope))
+    proof = await _get_proof_or_404(proof_id, _proof_database_for_scope(scope, session_id))
     return _normalize_proof_response_provenance(proof)

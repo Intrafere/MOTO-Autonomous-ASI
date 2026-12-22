@@ -20,7 +20,23 @@ const EMPTY_BRAINSTORM_TEXT = 'No content yet...';
 const BRAINSTORM_LOAD_ERROR_TEXT = 'Error loading brainstorm';
 const NO_TRANSLATION_DOCUMENTS = [];
 
-const BrainstormList = ({ brainstorms, onRefresh, api }) => {
+// An earlier Director episode's session id qualifies every identity that names a
+// topic, because each session numbers its topics from the start.
+const sessionTopicId = (sessionId, topicId) => (sessionId ? `${sessionId}:${topicId}` : topicId);
+
+const isEventForTopic = (data, sessionId, topicId) => {
+  if (!sessionId) return data.topic_id === topicId;
+  return data.topic_id === topicId && data.session_id === sessionId;
+};
+
+const isProofEventForTopic = (data, sessionId, topicId) => {
+  if (data.source_type !== 'brainstorm') return false;
+  if (!sessionId) return data.source_id === topicId;
+  return data.source_id === sessionTopicId(sessionId, topicId)
+    || (data.source_id === topicId && data.session_id === sessionId);
+};
+
+const BrainstormList = ({ brainstorms, onRefresh, api, sessionId = '' }) => {
   const [expandedId, setExpandedId] = useState(null);
   const [fileContent, setFileContent] = useState('');
   const [loading, setLoading] = useState(false);
@@ -77,10 +93,10 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
     refreshContent();
     const interval = autoRefresh ? setInterval(refreshContent, 5000) : null;
     const unsubscribeSubmission = websocket.on('brainstorm_submission_accepted', (data) => {
-      if (data.topic_id === expandedId) refreshContent();
+      if (isEventForTopic(data, sessionId, expandedId)) refreshContent();
     });
     const unsubscribeNovelProof = websocket.on('novel_proof_discovered', (data) => {
-      if (data.source_type === 'brainstorm' && data.source_id === expandedId) refreshContent();
+      if (isProofEventForTopic(data, sessionId, expandedId)) refreshContent();
     });
     return () => {
       active = false;
@@ -88,12 +104,12 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
       unsubscribeSubmission();
       unsubscribeNovelProof();
     };
-  }, [expandedId, autoRefresh, getBrainstorm]);
+  }, [expandedId, autoRefresh, getBrainstorm, sessionId]);
 
   const expandedTitle = expandedId
     ? (brainstorms?.find((brainstorm) => brainstorm.topic_id === expandedId)?.topic_prompt || expandedId)
     : '';
-  const translationKey = expandedId ? `brainstorm:current:${expandedId}` : '';
+  const translationKey = expandedId ? `brainstorm:${sessionId || 'current'}:${expandedId}` : '';
   const translationDocuments = useMemo(() => {
     if (
       !translationKey
@@ -120,9 +136,10 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
     ? translationEntry.parts.content
     : null;
   const displayedContent = translatedContent ?? fileContent;
+  const rendererTopicId = sessionTopicId(sessionId, expandedId);
   const rendererDocumentId = translatedContent !== null
-    ? `brainstorm:${expandedId}:lang:${translation.language}`
-    : `brainstorm:${expandedId}`;
+    ? `brainstorm:${rendererTopicId}:lang:${translation.language}`
+    : `brainstorm:${rendererTopicId}`;
 
   const handleCardClick = (topicId) => {
     // Invalidate synchronously, before React runs the prior effect's cleanup.
@@ -164,7 +181,7 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
     const shownTranslation = translatedContent !== null
       ? { source: fileContent, language: translation.language, content: translatedContent }
       : null;
-    const download = viewedDownload(shownTranslation, fileContent, `${brainstorm.topic_id}_brainstorm`);
+    const download = viewedDownload(shownTranslation, fileContent, `${sessionId ? `${sessionId}_` : ''}${brainstorm.topic_id}_brainstorm`);
     downloadRawText(download.content, download.filename, null, 'brainstorm');
   };
 
@@ -181,7 +198,7 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
       setProofCheckStarting(true);
       await queueManualProofCheck({
         sourceType: 'brainstorm',
-        sourceId: brainstorm.topic_id,
+        sourceId: sessionTopicId(sessionId, brainstorm.topic_id),
         scope: 'autonomous',
         runMode,
         ...runOptions,
@@ -240,7 +257,7 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
         <ProofCheckModeModal
           sourceTitle={proofCheckTarget.topic_prompt || proofCheckTarget.topic_id}
           sourceType="brainstorm"
-          sourceId={proofCheckTarget.topic_id}
+          sourceId={sessionTopicId(sessionId, proofCheckTarget.topic_id)}
           busy={proofCheckStarting}
           error={proofActionMessage.startsWith('Failed') ? proofActionMessage : ''}
           onClose={() => setProofCheckTarget(null)}
@@ -297,7 +314,7 @@ const BrainstormList = ({ brainstorms, onRefresh, api }) => {
             ) : (
               <>
                 {(() => {
-                  const proofCheckState = getSourceState('brainstorm', brainstorm.topic_id, 'autonomous');
+                  const proofCheckState = getSourceState('brainstorm', sessionTopicId(sessionId, brainstorm.topic_id), 'autonomous');
                   const proofCheckLabel = proofCheckState?.status === 'queued'
                     ? 'Queueing Proof Check...'
                     : proofCheckState?.status === 'running'

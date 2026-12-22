@@ -71,20 +71,69 @@ async def test_parallel_lane_disables_without_changing_main_configuration(monkey
     coordinator.websocket_broadcaster = broadcast
     monkeypatch.setattr(coordinator, "_add_persisted_event", persist)
 
-    await coordinator._handle_submitter_provider_repair_required(first, _error())
+    error = ProviderRepairRequiredError(
+        provider="xai_grok_oauth",
+        provider_label="xAI Grok",
+        role_id="aggregator_submitter_2",
+        model="grok-4.3",
+        reason="spending_limit_reached",
+        message="spending limit",
+        terminal_guidance="repair provider",
+    )
+    await coordinator._handle_submitter_provider_repair_required(second, error)
 
     assert coordinator.fatal_error_type is None
-    assert coordinator.disabled_submitter_ids == {1}
+    assert coordinator.disabled_submitter_ids == {2}
     assert coordinator.submitter_configs[0].model_id == "main-quality-model"
-    assert second.is_running is True
+    assert first.is_running is True
     assert events[0][0] == "provider_role_disabled"
     assert events[0][1]["workflow_continues"] is True
-    assert events[0][1]["role_label"] == "Submitter 1"
+    assert events[0][1]["role_label"] == "Submitter 2"
     assert events[0][1]["host_routing"] == "direct"
-    assert "Submitter 1 · grok-4.3 via xAI Grok]" in events[0][1]["route_identity"]
+    assert "Submitter 2 · grok-4.3 via xAI Grok]" in events[0][1]["route_identity"]
     assert events[0][1]["message"].startswith(
-        f"{events[0][1]['route_identity']} Submitter 1 was disabled"
+        f"{events[0][1]['route_identity']} Submitter 2 was disabled"
     )
+
+
+@pytest.mark.asyncio
+async def test_main_submitter_1_failure_stops_instead_of_disabling_its_lane(monkeypatch):
+    coordinator = Coordinator()
+    first = _submitter(1)
+    second = _submitter(2)
+    coordinator.submitters = [first, second]
+    events = []
+
+    async def broadcast(event, payload):
+        events.append((event, payload))
+
+    async def persist(*args, **kwargs):
+        return None
+
+    async def stop_first():
+        first.is_running = False
+
+    async def stop_second():
+        second.is_running = False
+
+    first.stop = stop_first
+    second.stop = stop_second
+    coordinator.websocket_broadcaster = broadcast
+    monkeypatch.setattr(coordinator, "_add_persisted_event", persist)
+    monkeypatch.setattr(coordinator, "_notify_top_level_terminal", lambda: None)
+    monkeypatch.setattr(coordinator, "_cancel_validator_after_fatal_stop", mock.AsyncMock())
+    monkeypatch.setattr(coordinator_module.queue_manager, "clear", mock.AsyncMock())
+
+    await coordinator._handle_submitter_provider_repair_required(first, _error())
+
+    assert coordinator.fatal_error_type == "provider_repair_required"
+    assert coordinator.disabled_submitter_ids == set()
+    assert second.is_running is False
+    assert [event for event, _ in events] == ["provider_repair_required"]
+    payload = events[0][1]
+    assert payload["notification_kind"] == "model_error"
+    assert payload["role_id"] == "aggregator_submitter_1"
+    assert payload["workflow_continues"] is False
 
 
 @pytest.mark.asyncio
@@ -259,3 +308,72 @@ async def test_free_model_wait_uses_route_carried_by_error(monkeypatch, tmp_path
     assert exhausted["model"] == "openrouter/free"
     assert exhausted["host_routing"] == "auto"
     assert str(error) == "All free model options exhausted."
+
+
+async def _validator_repair_stop(monkeypatch):
+    """Stop a child Aggregator on a degraded Validator model, as in the real failure."""
+    _configure_openrouter_role(monkeypatch, "aggregator_validator")
+    coordinator = Coordinator()
+    events = []
+
+    async def broadcast(event, payload):
+        events.append((event, payload))
+
+    coordinator.websocket_broadcaster = broadcast
+    monkeypatch.setattr(coordinator, "_add_persisted_event", mock.AsyncMock())
+    monkeypatch.setattr(coordinator, "_notify_top_level_terminal", lambda: None)
+    monkeypatch.setattr(coordinator_module.queue_manager, "clear", mock.AsyncMock())
+    error = ProviderRepairRequiredError(
+        provider="openrouter",
+        provider_label="OpenRouter",
+        role_id="aggregator_validator",
+        model="vendor/test-free:free",
+        reason="model_unavailable",
+        message="OpenRouter cannot serve the model.",
+        terminal_guidance="Choose another Validator model, then press Start.",
+        error_detail="DEGRADED function cannot be invoked",
+    )
+    await coordinator._handle_provider_repair_required(error, role_id="aggregator_validator")
+    return coordinator, events
+
+
+@pytest.mark.asyncio
+async def test_repair_stop_payload_is_a_fatal_model_error_naming_role_model_and_detail(monkeypatch):
+    coordinator, events = await _validator_repair_stop(monkeypatch)
+
+    event, payload = events[0]
+    assert event == "provider_repair_required"
+    assert payload["notification_kind"] == "model_error"
+    assert payload["fatal"] is True
+    assert payload["title"] == "Validator model failed: repair required"
+    message = payload["message"]
+    assert "model 'vendor/test-free:free'" in message
+    assert "the Validator (aggregator_validator)" in message
+    assert "Provider reported: DEGRADED function cannot be invoked" in message
+    assert coordinator.fatal_error_type == "provider_repair_required"
+    assert coordinator.fatal_error_payload["notification_kind"] == "model_error"
+
+
+@pytest.mark.asyncio
+async def test_autonomous_terminal_event_from_child_repair_payload_is_a_model_error(monkeypatch, tmp_path):
+    from backend.autonomous.core.autonomous_coordinator import AutonomousCoordinator
+
+    monkeypatch.setattr(system_config, "data_dir", str(tmp_path))
+    coordinator, _events = await _validator_repair_stop(monkeypatch)
+    payload = coordinator.fatal_error_payload
+
+    parent = AutonomousCoordinator()
+    parent._run_id = "run-child-repair"
+    parent._lifecycle_generation = 1
+    # The topic-exploration path turns the child payload into the run's stop event.
+    parent._mark_terminal_stop(
+        reason="provider_repair_required",
+        message=str(payload.get("message") or "Research stopped for provider repair."),
+        payload=payload,
+    )
+
+    terminal = parent._terminal_event
+    assert terminal.reason == "provider_repair_required"
+    assert terminal.notification_kind == "model_error"
+    assert terminal.title == "Validator model failed: repair required"
+    assert "Provider reported: DEGRADED function cannot be invoked" in terminal.message

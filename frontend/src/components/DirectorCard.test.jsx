@@ -85,12 +85,24 @@ describe('DirectorCard', () => {
     expect(screen.getByRole('timer')).toHaveTextContent('Next episode in 2m 0s');
   });
 
-  test('labels the repair wait countdown', () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-12-09T12:00:00Z'));
-    render(<DirectorCard director={baseDirector({ status: 'repair_wait', waiting_until: '2026-12-09T13:30:00Z' })} />);
-    expect(screen.getByText('Waiting for a provider or setup fix')).toBeInTheDocument();
-    expect(screen.getByRole('timer')).toHaveTextContent('Trying again in 1h 30m');
+  test('stays visible after stopping for the user repair, with no controls or countdown', () => {
+    render(<DirectorCard director={baseDirector({
+      enabled: false, status: 'stopped', stopped_reason: 'repair_required', waiting_until: null,
+    })} />);
+    expect(screen.getByText('Stopped')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Stopped for your repair: fix the failing model or setting in Settings, then press Start '
+      + 'with the 24/7 Director on to continue this episode.',
+    );
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Review now' })).not.toBeInTheDocument();
+  });
+
+  test('hides after any other stop', () => {
+    const { container } = render(<DirectorCard director={baseDirector({
+      enabled: false, status: 'stopped', stopped_reason: 'user_stopped',
+    })} />);
+    expect(container).toBeEmptyDOMElement();
   });
 
   test('formats countdowns', () => {

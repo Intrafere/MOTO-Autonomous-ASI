@@ -1,0 +1,40 @@
+{
+  "adapter": "focused_production",
+  "artifact_type": "result",
+  "asserted_invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "blocked_dependencies": [],
+  "diagnostics": {},
+  "evidence": [
+    "status_unclassified",
+    "reason_dropped"
+  ],
+  "faked_dependencies": [
+    "novelty reply supplied as a fixed string"
+  ],
+  "fields": [
+    "hypothesis_novelty",
+    "proof_scope_isolation",
+    "prompt_context"
+  ],
+  "invariants": [
+    "proof_novelty.collapsed_hypotheses_stored_not_novel"
+  ],
+  "observed_transition": "an unknown hypothesis status becomes unclassified and its reason is dropped",
+  "real_components": [
+    "backend/autonomous/core/proof_novelty.py"
+  ],
+  "replay": [],
+  "result": "passed",
+  "runner": "pytest",
+  "scenario_id": "focused_hypothesis_invalid_status_unclassified",
+  "schema_version": 2,
+  "seed": null,
+  "source": "real_adapter",
+  "source_identity": "workflow-source-v1:8afdac44a93543288396c6072b571d91ab6c62511ec2ceece7d9ff303be85342",
+  "test_file": "tests/unit/test_proof_hypothesis_status.py",
+  "test_selectors": [
+    "tests/unit/test_proof_hypothesis_status.py::test_invalid_status_is_unclassified_and_drops_the_reason"
+  ]
+}

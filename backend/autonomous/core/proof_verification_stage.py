@@ -46,6 +46,7 @@ from backend.autonomous.core.master_proof import (
     MasterProofState,
     MasterProofStore,
     master_proof_key,
+    master_proof_owner,
 )
 from backend.shared.config import system_config
 from backend.shared.context_overflow import (
@@ -150,6 +151,16 @@ def _candidate_list_fingerprint(
         for candidate in candidates
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _candidates_found_message(*, approved: int, proposed: int, resumed: int) -> str:
+    """Live Activity text for the candidates a round will attempt."""
+    if resumed:
+        return (
+            f"Continuing {resumed} unfinished master proof{'' if resumed == 1 else 's'} "
+            "of the stopped check from their saved steps; this round proposes no new proofs."
+        )
+    return f"Validator approved {approved} of {proposed} proposed candidates for Lean."
 
 
 def _candidate_list_review_scope(
@@ -318,6 +329,15 @@ class ProofVerificationProviderPause(Exception):
 
 # How often a proof waiting for another check's master proof looks again.
 MASTER_PROOF_WAIT_POLL_SECONDS = 2.0
+
+
+def effective_max_parallel_candidates(override: Optional[int] = None) -> int:
+    """Concurrent Proof Attempts for one run: a per-run override, else the saved setting.
+
+    0 means no limit (every approved candidate runs at once).
+    """
+    raw = override if override is not None else getattr(system_config, "proof_max_parallel_candidates", 6)
+    return 0 if raw is None else max(0, int(raw))
 
 
 class ProofVerificationStage:
@@ -1192,8 +1212,34 @@ class ProofVerificationStage:
         competition_config=None,
         checkpoint_competition_state: Optional[dict[str, Any]] = None,
         competition_observer=None,
+        use_solution_path: bool = True,
+        max_parallel_candidates: Optional[int] = None,
+        inject_proof_library: bool = True,
+        selection_model: str = "",
+        selection_context: int = 0,
+        selection_max_tokens: int = 0,
+        resumed_master_candidates: Optional[list[ProofCandidate]] = None,
     ) -> ProofStageResult:
-        """Run proof identification, formalization, Lean 4 checking, and novelty review."""
+        """Run proof identification, formalization, Lean 4 checking, and novelty review.
+
+        ``selection_model`` (with its context and output budget) is the model
+        that chooses which proofs to attempt; blank means the submitter model
+        chooses as well as solves.
+        ``resumed_master_candidates`` are the unfinished master proofs of the
+        stopped check this one continues. They were approved when first proposed,
+        so the round attempts only them: no discovery and no candidate-list
+        review. Later rounds propose new proofs as usual.
+
+        ``max_parallel_candidates`` overrides the Concurrent Proof Attempts setting
+        for this run only (0 = no limit); None uses the saved setting.
+        ``inject_proof_library=False`` keeps the store's verified proofs list out
+        of the prompt, for a source that already is a chosen set of those proofs.
+        Pruning that list then cannot relieve an overflow, so no pruning
+        pressure is reported.
+        """
+        if not inject_proof_library:
+            proof_pruning_pressure_callback = None
+        max_parallel_setting = effective_max_parallel_candidates(max_parallel_candidates)
         result = (
             checkpoint_result.model_copy(deep=True)
             if checkpoint_result is not None
@@ -1301,7 +1347,7 @@ class ProofVerificationStage:
                       "source_type": source_type, "source_id": source_id,
                       "round": proof_round_index, "trigger": trigger,
                       "primary_route": proof_pruning_route_fingerprint or [submitter_model, submitter_context, submitter_max_tokens]},
-            batch_size=int(getattr(system_config, "proof_max_parallel_candidates", 6) or 0),
+            batch_size=max_parallel_setting,
             state=checkpoint_competition_state,
             checkpoint=lambda: save_checkpoint("running"), observer=observe_competition,
         )
@@ -1321,7 +1367,7 @@ class ProofVerificationStage:
                 "refresh_injected_proof_context",
                 None,
             )
-            if not callable(refresh):
+            if not inject_proof_library or not callable(refresh):
                 return user_prompt
             refreshed = await refresh(
                 user_prompt,
@@ -1497,11 +1543,11 @@ class ProofVerificationStage:
             )
             candidate_list_validation_prompt = canonical_user_prompt or user_prompt
             identification_agent = ProofIdentificationAgent(
-                model_id=submitter_model,
-                context_window=submitter_context,
-                max_output_tokens=submitter_max_tokens,
+                model_id=selection_model or submitter_model,
+                context_window=selection_context if selection_model else submitter_context,
+                max_output_tokens=selection_max_tokens if selection_model else submitter_max_tokens,
                 role_id=f"autonomous_proof_identification_{role_suffix}",
-                solution_path_manager=self.solution_path_manager,
+                solution_path_manager=self.solution_path_manager if use_solution_path else None,
             )
             identification_user_prompt = await refresh_user_prompt()
             open_proof_targets, open_target_sources = await self._load_open_proof_targets(
@@ -1517,9 +1563,23 @@ class ProofVerificationStage:
                 candidate_list_state.get("status") == "rejected"
                 and bool(candidate_list_state.get("semantic_rejections"))
             )
+            resumed_masters = [
+                candidate
+                for candidate in (resumed_master_candidates or [])
+                if candidate.theorem_id not in processed_candidate_ids
+            ]
+            resumed_master_ids = {
+                candidate.theorem_id for candidate in (resumed_master_candidates or [])
+            }
+            if theorem_candidates is not None and resumed_master_ids:
+                theorem_candidates = [
+                    candidate
+                    for candidate in theorem_candidates
+                    if candidate.theorem_id not in resumed_master_ids
+                ]
             resolved_candidates = (
                 []
-                if resume_requires_regeneration
+                if resume_requires_regeneration or resumed_masters
                 else await self._resolve_candidates(
                     theorem_candidates=theorem_candidates,
                     identification_agent=identification_agent,
@@ -1820,6 +1880,20 @@ class ProofVerificationStage:
                 if _stop_requested():
                     await save_checkpoint("stopped")
                     return result
+            if resumed_masters:
+                resumed_statements = {
+                    " ".join(candidate.statement.split()).lower()
+                    for candidate in resumed_masters
+                }
+                resolved_candidates = [
+                    *resumed_masters,
+                    *(
+                        candidate
+                        for candidate in resolved_candidates
+                        if " ".join(candidate.statement.split()).lower()
+                        not in resumed_statements
+                    ),
+                ]
             for index, candidate in enumerate(resolved_candidates, start=1):
                 candidate_indexes.setdefault(candidate.theorem_id, index)
 
@@ -1854,12 +1928,13 @@ class ProofVerificationStage:
                     "proposed_count": len(
                         candidate_list_state.get("proposed_candidates", [])
                     ),
-                    "approved_count": len(resolved_candidates),
+                    "approved_count": len(resolved_candidates) - len(resumed_masters),
                     "master_proof_count": _master_proof_count(resolved_candidates),
-                    "message": (
-                        f"Validator approved {len(resolved_candidates)} of "
-                        f"{len(candidate_list_state.get('proposed_candidates', []))} "
-                        "proposed candidates for Lean."
+                    "resumed_master_count": len(resumed_masters),
+                    "message": _candidates_found_message(
+                        approved=len(resolved_candidates) - len(resumed_masters),
+                        proposed=len(candidate_list_state.get("proposed_candidates", [])),
+                        resumed=len(resumed_masters),
                     ),
                     "theorems_preview": [
                         f"Proof {self._proof_label_for_index(candidate_indexes.get(candidate.theorem_id, index))}: {candidate.statement[:180]}"
@@ -1868,8 +1943,6 @@ class ProofVerificationStage:
                 },
             )
 
-            max_parallel_raw = getattr(system_config, "proof_max_parallel_candidates", 6)
-            max_parallel_setting = 0 if max_parallel_raw is None else int(max_parallel_raw)
             indexed_candidates = [
                 (candidate_indexes.get(candidate.theorem_id, index), candidate)
                 for index, candidate in enumerate(resolved_candidates, start=1)
@@ -1964,6 +2037,7 @@ class ProofVerificationStage:
                         await local_save({"status": "running", "attempt_started": True})
 
                 return await self._run_lean_pipeline_for_candidate(
+                    max_parallel=max_parallel_setting,
                     theorem_candidate=(ProofCandidate.model_validate(local_state["prepared_candidate"])
                         if local_state and local_state.get("prepared_candidate") else theorem_candidate),
                     # Attempt activity names the proof model that made the attempt.
@@ -2998,6 +3072,7 @@ class ProofVerificationStage:
         validator_model: str = "",
         validator_context: int = 0,
         validator_max_tokens: int = 0,
+        max_parallel: Optional[int] = None,
     ) -> _LeanVerificationOutcome:
         """Phase A for one candidate: lemma prep, SMT hint, and Lean 4 attempts.
 
@@ -3008,11 +3083,13 @@ class ProofVerificationStage:
         """
         if should_stop and should_stop():
             raise asyncio.CancelledError()
+        # SMT translation is solving work, so it runs on the proof-solving model
+        # (the lemma-search role), not the model that selects candidates.
         identification_agent = ProofIdentificationAgent(
             model_id=submitter_model,
             context_window=submitter_context,
             max_output_tokens=submitter_max_tokens,
-            role_id=f"autonomous_proof_identification_{role_suffix}",
+            role_id=f"autonomous_proof_lemma_search_{role_suffix}",
         )
         lemma_search_agent = MathlibLemmaSearchAgent(
             model_id=submitter_model,
@@ -3369,6 +3446,7 @@ class ProofVerificationStage:
                 broadcast_fn=broadcast_fn,
                 should_stop=should_stop,
                 restart_if_failed=not active_attempts,
+                max_parallel=max_parallel,
             )
             if master_outcome.overflow_feedback is not None and master_outcome.reached_feedback is not None:
                 # The master proof already reached the model, so this overflow sets
@@ -3509,6 +3587,7 @@ class ProofVerificationStage:
         broadcast_fn: BroadcastFn,
         should_stop: ShouldStopFn,
         restart_if_failed: bool,
+        max_parallel: Optional[int] = None,
     ):
         """Solve one master proof candidate through its Lean scaffold.
 
@@ -3570,6 +3649,13 @@ class ProofVerificationStage:
                     theorem_id=candidate.theorem_id,
                     statement=candidate.statement,
                 )
+            # Record which proof check is working on it, so a later check
+            # continues exactly the master proofs this one leaves unfinished.
+            owner = master_proof_owner.get()
+            if owner and state.owner_run_id != owner:
+                state.owner_run_id = owner
+                if state.scaffold_code or state.status != "scaffolding":
+                    await store.save(state)
             return await self._solve_master_proof(
                 state=state,
                 store=store,
@@ -3588,6 +3674,7 @@ class ProofVerificationStage:
                 solver_role_id=solver_role_id,
                 emit=emit,
                 should_stop=should_stop,
+                max_parallel=max_parallel,
             )
         finally:
             turn.release()
@@ -3612,8 +3699,8 @@ class ProofVerificationStage:
         solver_role_id: str,
         emit: Callable[[str, dict[str, Any]], Awaitable[None]],
         should_stop: ShouldStopFn,
+        max_parallel: Optional[int] = None,
     ):
-        max_parallel_raw = getattr(system_config, "proof_max_parallel_candidates", 6)
         solver = MasterProofSolver(
             state=state,
             store=store,
@@ -3636,7 +3723,7 @@ class ProofVerificationStage:
             source_content=source_content,
             emit=emit,
             should_stop=should_stop,
-            max_parallel=0 if max_parallel_raw is None else max(0, int(max_parallel_raw)),
+            max_parallel=effective_max_parallel_candidates(max_parallel),
         )
         return await solver.run()
 
@@ -3683,6 +3770,13 @@ class ProofVerificationStage:
         competition_config=None,
         checkpoint_competition_state: Optional[dict[str, Any]] = None,
         competition_observer=None,
+        use_solution_path: bool = True,
+        max_parallel_candidates: Optional[int] = None,
+        inject_proof_library: bool = True,
+        selection_model: str = "",
+        selection_context: int = 0,
+        selection_max_tokens: int = 0,
+        resumed_master_candidates: Optional[list[ProofCandidate]] = None,
     ) -> ProofStageResult:
         """Run a user-triggered proof check using manual proof role IDs."""
         return await self.run(
@@ -3729,4 +3823,11 @@ class ProofVerificationStage:
             competition_config=competition_config,
             checkpoint_competition_state=checkpoint_competition_state,
             competition_observer=competition_observer,
+            use_solution_path=use_solution_path,
+            max_parallel_candidates=max_parallel_candidates,
+            inject_proof_library=inject_proof_library,
+            selection_model=selection_model,
+            selection_context=selection_context,
+            selection_max_tokens=selection_max_tokens,
+            resumed_master_candidates=resumed_master_candidates,
         )
