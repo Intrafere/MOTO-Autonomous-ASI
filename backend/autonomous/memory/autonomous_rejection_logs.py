@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping
+from typing import Any, Dict, Iterable, List, Mapping, Tuple
 from datetime import datetime
 import aiofiles
 
@@ -196,6 +196,26 @@ class AutonomousRejectionLogs:
         feedbacks = await self.get_completion_feedback(topic_id)
         return self.render_completion_feedback(feedbacks)
 
+    async def get_submitter_completion_guidance(self, topic_id: str) -> Tuple[str, ...]:
+        """Return each completion review's direction for brainstorm submitters, oldest first.
+
+        A review that asked for more work contributes its reasoning and suggested
+        additions. An overturned "ready to write" review contributes only its
+        suggested additions, because its reasoning argued the opposite.
+        """
+        guidance = []
+        for entry in await self.get_completion_feedback(topic_id):
+            additions = str(entry.get("suggested_additions") or "").strip()
+            reasoning = str(entry.get("reasoning") or "").strip()
+            parts = []
+            if entry.get("decision") == "continue_brainstorm" and reasoning:
+                parts.append(f"Reviewer reasoning: {reasoning}")
+            if additions:
+                parts.append(f"Suggested additions: {additions}")
+            if parts:
+                guidance.append("\n".join(parts))
+        return tuple(guidance)
+
     @staticmethod
     def render_completion_feedback(feedbacks: Iterable[Mapping[str, Any]]) -> str:
         """Render a caller-selected whole-entry completion-feedback projection."""
@@ -224,103 +244,6 @@ class AutonomousRejectionLogs:
         return self._brainstorms_dir / (
             f"brainstorm_{self._safe_topic_id(topic_id)}_submitter_{submitter_id}_rejections.txt"
         )
-    
-    async def add_brainstorm_submitter_rejection(
-        self,
-        topic_id: str,
-        submitter_id: int,
-        rejection_summary: str,
-        submission_preview: str
-    ) -> None:
-        """Add a rejection to submitter's local rejection log (max 5)."""
-        async with self._lock:
-            rejections_path = self._get_submitter_rejections_path(topic_id, submitter_id)
-            
-            # Load existing rejections
-            rejections = []
-            if rejections_path.exists():
-                try:
-                    async with aiofiles.open(rejections_path, 'r', encoding='utf-8') as f:
-                        content = await f.read()
-                        if content.strip():
-                            rejections = json.loads(content)
-                except Exception:
-                    rejections = []
-            
-            # Add new rejection
-            rejections.append({
-                "timestamp": datetime.now().isoformat(),
-                "summary": rejection_summary[:750],
-                "submission_preview": submission_preview[:750]
-            })
-            
-            # Keep only last 5
-            rejections = rejections[-5:]
-            
-            # Save
-            async with aiofiles.open(rejections_path, 'w', encoding='utf-8') as f:
-                await f.write(json.dumps(rejections, indent=2))
-            
-            logger.debug(f"Added submitter {submitter_id} rejection for topic {topic_id}")
-    
-    async def get_brainstorm_submitter_rejections(
-        self, 
-        topic_id: str, 
-        submitter_id: int
-    ) -> List[Dict[str, Any]]:
-        """Get rejection log for a submitter (last 5)."""
-        rejections_path = self._get_submitter_rejections_path(topic_id, submitter_id)
-        
-        if not rejections_path.exists():
-            return []
-        
-        try:
-            async with aiofiles.open(rejections_path, 'r', encoding='utf-8') as f:
-                content = await f.read()
-                if content.strip():
-                    return json.loads(content)
-                return []
-        except Exception as e:
-            logger.error(f"Failed to read submitter rejections: {e}")
-            return []
-    
-    async def clear_brainstorm_submitter_rejections(
-        self, 
-        topic_id: str, 
-        submitter_id: int
-    ) -> None:
-        """Clear rejection log for a submitter."""
-        rejections_path = self._get_submitter_rejections_path(topic_id, submitter_id)
-        
-        async with self._lock:
-            async with aiofiles.open(rejections_path, 'w', encoding='utf-8') as f:
-                await f.write("[]")
-    
-    async def format_submitter_rejections_for_context(
-        self, 
-        topic_id: str, 
-        submitter_id: int
-    ) -> str:
-        """Format submitter rejections for inclusion in prompt context."""
-        rejections = await self.get_brainstorm_submitter_rejections(topic_id, submitter_id)
-        return self.render_submitter_rejections(rejections)
-
-    @staticmethod
-    def render_submitter_rejections(rejections: Iterable[Mapping[str, Any]]) -> str:
-        """Render a caller-selected whole-entry submitter-rejection projection."""
-        rejections = tuple(rejections)
-        if not rejections:
-            return ""
-        
-        lines = [f"YOUR LAST {len(rejections)} REJECTIONS (Learn from these):", "=" * 60]
-        
-        for i, rej in enumerate(rejections, 1):
-            lines.append(f"\nRejection #{i} ({rej.get('timestamp', 'Unknown time')})")
-            lines.append(f"Submission Preview: {rej.get('submission_preview', 'N/A')}")
-            lines.append(f"Rejection Reason: {rej.get('summary', 'N/A')}")
-            lines.append("-" * 40)
-        
-        return "\n".join(lines)
     
     # ========================================================================
     # CLEAR ALL FOR TOPIC

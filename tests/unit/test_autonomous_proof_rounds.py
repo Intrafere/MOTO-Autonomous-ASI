@@ -535,6 +535,29 @@ class AutonomousAbstractExtractionTests(unittest.TestCase):
 
         self.assertEqual(abstract, "Markdown abstract content.")
 
+    def test_long_abstract_is_kept_whole(self):
+        long_text = "Background matters here. " + "A full sentence of the abstract. " * 60
+        second = "Background results are extended " + "by a careful argument " * 20
+        abstract = AutonomousCoordinator()._extract_abstract(
+            f"Abstract\n\n{long_text.strip()}\n\n{second.strip()}\n\nII. Main Results\n\nBody text."
+        )
+
+        self.assertEqual(abstract, f"{long_text.strip()}\n\n{second.strip()}")
+
+    def test_abstract_without_a_following_heading_is_its_first_paragraph(self):
+        abstract = AutonomousCoordinator()._extract_abstract(
+            "Abstract\n\nThe abstract.\n\nUnmarked body text.\n\nMore body."
+        )
+
+        self.assertEqual(abstract, "The abstract.")
+
+    def test_structural_markers_are_never_the_abstract(self):
+        abstract = AutonomousCoordinator()._extract_abstract(
+            "[HARD CODED PLACEHOLDER FOR THE ABSTRACT SECTION]\n\nFirst real line of the paper."
+        )
+
+        self.assertEqual(abstract, "First real line of the paper.")
+
 
 class AutonomousProofFramingBoundaryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

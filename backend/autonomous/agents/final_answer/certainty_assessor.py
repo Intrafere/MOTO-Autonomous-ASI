@@ -680,13 +680,15 @@ USER'S RESEARCH QUESTION:
             expanded_papers=expanded_papers,
         )
         from backend.shared.solution_path.integration import with_validator_hook
+        max_input = self._calculate_validator_max_input_tokens()
         prompt = with_validator_hook(
-            prompt, getattr(self, "solution_path_manager", None)
+            prompt,
+            getattr(self, "solution_path_manager", None),
+            max_input_tokens=max_input,
         )
 
         # Validate prompt size
         prompt_tokens = count_tokens(prompt)
-        max_input = self._calculate_validator_max_input_tokens()
 
         if prompt_tokens > max_input:
             logger.error(f"CertaintyAssessor: Validation prompt too large ({prompt_tokens} > {max_input})")

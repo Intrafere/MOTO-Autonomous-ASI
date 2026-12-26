@@ -2,7 +2,7 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import TranslationLanguageSwitch from './TranslationLanguageSwitch';
-import TranslationPendingNotice from './TranslationPendingNotice';
+import TranslationPendingNotice, { translationPendingMessage } from './TranslationPendingNotice';
 import AutoTranslateProvider from './AutoTranslateProvider';
 import { AutoTranslateContext, DISPLAY_LANGUAGE_STORAGE_KEY } from '../../hooks/useAutoTranslate';
 import { translationAPI } from '../../services/api';
@@ -253,6 +253,17 @@ describe('TranslationLanguageSwitch', () => {
     expect(screen.getByRole('status')).toHaveTextContent(label);
     expect(screen.getByRole('status')).toHaveClass(className);
     expect(screen.queryByText(/Queued|Translating/)).not.toBeInTheDocument();
+  });
+
+  test('a document too large for a translator model needs repair while others keep translating', () => {
+    const waiting = translation('pending');
+    waiting.overall = { ...waiting.overall, waitingReason: 'The context window is too small.' };
+    renderWith(
+      <TranslationLanguageSwitch translation={waiting} />,
+      contextValue({ status: { enabled: true, state: 'translating' } }),
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Needs repair');
+    expect(translationPendingMessage(waiting, 'translating').text).toMatch(/^The context window is too small\. Change/);
   });
 
   test('a queue position never changes a finished chip', () => {

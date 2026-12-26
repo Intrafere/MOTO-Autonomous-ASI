@@ -94,3 +94,10 @@ test('collapse invalidates requests and unmount removes subscriptions', async ()
   expect(listeners.size).toBe(0);
   unmount();
 });
+
+test('the delete confirmation says the papers are kept', () => {
+  const withPapers = [{ ...brainstorms[0], papers_generated: ['paper_001', 'paper_002'] }];
+  render(<BrainstormList brainstorms={withPapers} api={{}} onRefresh={vi.fn()} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+  expect(screen.getByText('Delete this brainstorm? Its 2 paper(s) stay in the library.')).toBeInTheDocument();
+});

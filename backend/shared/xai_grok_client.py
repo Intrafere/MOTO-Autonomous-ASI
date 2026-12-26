@@ -21,6 +21,7 @@ import httpx
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.oauth_pkce import generate_pkce_pair
 from backend.shared.openrouter_client import sanitize_provider_error_text
+from backend.shared.prompt_cache import prompt_cache_key
 from backend.shared.provider_http import build_provider_async_client
 from backend.shared.provider_recovery.runtime import assured_retry_wait
 from backend.shared.secret_store import (
@@ -32,6 +33,8 @@ from backend.shared.secret_store import (
 from backend.shared.credential_locks import xai_grok_credential_mutation
 
 logger = logging.getLogger(__name__)
+
+_CACHE_KEY_DOMAIN = "moto-xai-prompt-cache-v1"
 
 
 class XAIGrokError(RuntimeError):
@@ -287,14 +290,6 @@ class XAIGrokClient:
             or "run out of credits" in lowered
             or "need a grok subscription" in lowered
         )
-
-    @staticmethod
-    def _positive_int(value: Any) -> Optional[int]:
-        try:
-            parsed = int(float(value))
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return parsed if parsed > 0 else None
 
     @classmethod
     def _body_reset_metadata(
@@ -561,8 +556,9 @@ class XAIGrokClient:
             if value in (None, ""):
                 continue
             try:
-                parsed = int(value)
-            except (TypeError, ValueError):
+                # Reset headers and bodies may carry fractional seconds.
+                parsed = int(float(value))
+            except (TypeError, ValueError, OverflowError):
                 continue
             if parsed > 0:
                 return parsed
@@ -834,6 +830,7 @@ class XAIGrokClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
         retry_callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        cache_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate a completion and return a Chat Completions-compatible shape."""
         selected_model = model or self.DEFAULT_MODEL
@@ -862,6 +859,10 @@ class XAIGrokClient:
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
 
+        # xAI caches per server; this header sends one role's calls back to the same one.
+        cache_headers = (
+            {"x-grok-conv-id": prompt_cache_key(_CACHE_KEY_DOMAIN, cache_scope)} if cache_scope else {}
+        )
         auth_retry_used = False
         while True:
             response = await self._post_with_retry(
@@ -869,7 +870,7 @@ class XAIGrokClient:
                 retry_callback=retry_callback,
                 retry_model=selected_model,
                 json=payload,
-                headers=self._headers(tokens),
+                headers={**self._headers(tokens), **cache_headers},
             )
             if response.status_code >= 400:
                 code, message = self._provider_error_fields(response)

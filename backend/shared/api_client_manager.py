@@ -35,6 +35,7 @@ from backend.shared.openrouter_client import (
     OPENROUTER_FREE_TIER_LABEL,
     is_openrouter_free_model,
     openrouter_free_tier_resets_at,
+    openrouter_offers_tools,
     sanitize_provider_error_text,
 )
 from backend.shared.openai_codex_client import (
@@ -124,6 +125,18 @@ from backend.shared.response_extraction import (
 from backend.shared import chat_log_recorder as chat_logs
 from backend.shared.token_calibration import normalize_model_key, token_calibration
 from backend.shared.token_tracker import token_tracker
+from backend.shared.wolfram_tool import (
+    WOLFRAM_MAX_CALLS_PER_SUBMISSION,
+    WOLFRAM_ROLE_TOOL_SCHEMA,
+    WOLFRAM_TOOL_USED_EVENT,
+    WOLFRAM_USES,
+    WolframContextFull,
+    WolframFinalizationError,
+    run_wolfram_tool_loop,
+    with_wolfram_guidance,
+    wolfram_conversation_text,
+    wolfram_tool_available,
+)
 from backend.shared.master_proof_context import (
     ASSISTANT_MEMORY_END,
     ASSISTANT_MEMORY_START,
@@ -2992,31 +3005,34 @@ class APIClientManager:
                 return ""
         return ""
 
-    async def _subscription_cache_kwargs(
-        self,
-        subscription_client: Any,
-        role_id: str,
-        workflow_mode_hint: Optional[str],
-    ) -> Dict[str, str]:
-        """Return the prompt-cache scope for providers that key their cache on one.
+    async def _prompt_cache_scope(self, role_id: str, workflow_mode_hint: Optional[str]) -> str:
+        """Return the identity that keeps one role's calls on the same provider cache.
 
         The scope joins the exact role ID with the owning workflow run so one role's
         repeated long-prefix calls share a stable key across Stop/Start while a new
         run gets its own. The owner follows the active workflow, as retry activity
         does, because Autonomous reuses the child Aggregator/Compiler role IDs. It
-        stays in-process: the provider profile hashes it, since run identities such
-        as Autonomous session names derive from the user prompt. Providers without a
-        cache key get no argument at all.
+        stays in-process: provider clients hash it, since run identities such as
+        Autonomous session names derive from the user prompt.
         """
-        if not getattr(subscription_client.profile, "uses_cache_scope", False):
-            return {}
         workflow_mode = (
             workflow_mode_hint
             or _retry_workflow_mode(role_id)
             or self._assistant_workflow_mode_for_role(role_id)
         )
         run_id = await self._assistant_run_id_for_workflow(workflow_mode)
-        return {"cache_scope": f"{role_id}\n{run_id}"}
+        return f"{role_id}\n{run_id}"
+
+    async def _subscription_cache_kwargs(
+        self,
+        subscription_client: Any,
+        role_id: str,
+        workflow_mode_hint: Optional[str],
+    ) -> Dict[str, str]:
+        """Return the prompt-cache scope argument, or none for providers that do not use it."""
+        if not getattr(subscription_client.profile, "uses_cache_scope", False):
+            return {}
+        return {"cache_scope": await self._prompt_cache_scope(role_id, workflow_mode_hint)}
 
     async def _assistant_memory_evidence(
         self,
@@ -3168,7 +3184,12 @@ class APIClientManager:
 
         ``temperature_variant`` 0 sends the role's own temperature (none by default);
         a duplicate copy of a model passes 1, 2, ... to be spread from it.
+        ``_moto_wolfram_use`` ("research" or "lean") lets this role check calculations
+        with Wolfram Alpha while it is enabled; otherwise the call is unchanged.
         """
+        wolfram_use = str(kwargs.pop("_moto_wolfram_use", "") or "")
+        if wolfram_use and wolfram_use not in WOLFRAM_USES:
+            raise ValueError(f"Unknown Wolfram use '{wolfram_use}'.")
         if "temperature" in kwargs:
             raise TypeError(
                 "generate_completion() no longer takes 'temperature': each role sends its "
@@ -3237,10 +3258,27 @@ class APIClientManager:
                 **kwargs
             )
 
+        # A caller running its own tool conversation is never given a second tool.
+        if tool_conversation:
+            wolfram_use = ""
+
         async def generate_answer(call_messages: List[Dict[str, Any]]) -> Dict[str, Any]:
             # Tool-call conversations need exact assistant/tool turn pairing, so keep them single-shot.
             if not supercharge_enabled or tool_conversation:
-                return await generate_once(call_messages)
+                return await self._generate_role_answer(
+                    wolfram_use=wolfram_use,
+                    role_config=role_config,
+                    task_id=task_id,
+                    role_id=role_id,
+                    model=model,
+                    messages=call_messages,
+                    temperature_variant=temperature_variant,
+                    max_tokens=max_tokens,
+                    response_format=response_format,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    **kwargs
+                )
             return await self._generate_supercharged_completion(
                 task_id=task_id,
                 role_id=role_id,
@@ -3250,6 +3288,7 @@ class APIClientManager:
                 temperature_variant=temperature_variant,
                 max_tokens=max_tokens,
                 response_format=response_format,
+                wolfram_use=wolfram_use,
                 **kwargs
             )
 
@@ -3273,7 +3312,7 @@ class APIClientManager:
                     ),
                     response_text=self._response_text,
                     broadcast=self._broadcast,
-                    route_fields=self._proof_expansion_route_fields(
+                    route_fields=self._role_activity_route_fields(
                         role_id, model=model, task_id=task_id
                     ),
                 ),
@@ -3286,6 +3325,184 @@ class APIClientManager:
                 task_id=task_id,
             )
         return response
+
+    def _route_offers_tools(self, role_id: str, role_config: ModelConfig, boost_mode: str) -> bool:
+        """False when the route this call will use is known not to take tool calls."""
+        boost_config = boost_manager.boost_config
+        if boost_mode != "__none__" and boost_config:
+            return openrouter_offers_tools(boost_config.boost_model_id, boost_config.boost_provider)
+        provider, model = role_config.provider, role_config.model_id
+        if (
+            provider != "lm_studio"
+            and role_config.lm_studio_fallback_id
+            and self._role_fallback_state.get(role_id) == "lm_studio"
+        ):
+            # The role has moved to its local fallback, which now answers its calls.
+            provider, _, model, _ = _local_fallback_route(role_config.lm_studio_fallback_id)
+        elif provider == "openrouter":
+            return openrouter_offers_tools(
+                role_config.openrouter_model_id or model, role_config.openrouter_provider
+            )
+        client = get_api_key_subscription_client(provider)
+        offers_tools = getattr(client, "offers_tools", None)
+        return bool(offers_tools(model)) if callable(offers_tools) else True
+
+    async def _generate_role_answer(
+        self,
+        *,
+        wolfram_use: str,
+        role_config: ModelConfig,
+        task_id: str,
+        role_id: str,
+        messages: List[Dict[str, Any]],
+        **call: Any,
+    ) -> Dict[str, Any]:
+        """One role answer, letting an opted-in role query Wolfram Alpha first.
+
+        The tool turns stay inside this answer: Supercharge, proof expansion, and
+        the caller see only the final reply. The tool is optional context, so it is
+        left out when it is disabled, the route takes no tools, or its turns do not
+        fit, and a failed tool conversation is answered once without it. Provider
+        failures keep their own recovery path.
+        """
+        async def plain() -> Dict[str, Any]:
+            return await self._generate_completion_once(
+                task_id=task_id, role_id=role_id, messages=messages, **call
+            )
+
+        if not wolfram_use or not wolfram_tool_available():
+            return await plain()
+        # Every turn of one answer keeps the same Boost decision and counts once.
+        boost_mode = str(
+            call.get("_moto_force_boost_mode") or self._determine_boost_mode(task_id) or "__none__"
+        )
+        call["_moto_force_boost_mode"] = boost_mode
+        if not self._route_offers_tools(role_id, role_config, boost_mode):
+            return await plain()
+
+        from backend.shared.wolfram_alpha_client import get_wolfram_client
+
+        budget = self._role_input_budget(role_config, call.get("max_tokens"), role_id)
+        responses: List[Dict[str, Any]] = []
+        query_count = 0
+        turn_call = {
+            **{key: value for key, value in call.items() if key not in {"tools", "tool_choice"}},
+            "_moto_consume_boost_count": False,
+            # A tool turn can always shrink to the plain prompt, so a context rejection
+            # comes back here instead of moving the conversation to a local fallback.
+            "_moto_context_shed_pending": True,
+        }
+
+        async def generate(
+            turn_messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]
+        ) -> Dict[str, Any]:
+            text = wolfram_conversation_text(turn_messages, tools)
+            # Counting large prompts is CPU work; keep it off the event loop.
+            if budget is None or await asyncio.to_thread(count_tokens, text) > budget:
+                raise WolframContextFull("The Wolfram Alpha conversation does not fit the role's input budget.")
+            response = await self._generate_completion_once(
+                task_id=task_id, role_id=role_id, messages=turn_messages, tools=tools, **turn_call
+            )
+            responses.append(response)
+            return response
+
+        async def count_query(_query: str, _purpose: str, _result: str, calls_used: int) -> None:
+            nonlocal query_count
+            query_count = calls_used
+
+        async def announce() -> None:
+            if query_count:
+                await self._announce_wolfram_use(
+                    role_id=role_id,
+                    task_id=task_id,
+                    model=str(call.get("model") or ""),
+                    query_count=query_count,
+                    response=responses[-1],
+                )
+
+        try:
+            response, _audit = await run_wolfram_tool_loop(
+                messages=with_wolfram_guidance(messages, wolfram_use),
+                generate=generate,
+                tool_schema=WOLFRAM_ROLE_TOOL_SCHEMA,
+                client=get_wolfram_client(),
+                max_calls=WOLFRAM_MAX_CALLS_PER_SUBMISSION,
+                on_query=count_query,
+            )
+        except (WolframContextFull, WolframFinalizationError, ProviderContextLengthError) as exc:
+            logger.info(
+                "Role '%s' task '%s' is answered without Wolfram Alpha: %s",
+                role_id, task_id, type(exc).__name__,
+            )
+            await announce()
+            return self._with_answer_usage(await plain(), responses)
+        except Exception as exc:
+            if self.is_provider_failure(exc):
+                raise
+            logger.warning(
+                "Wolfram Alpha tool conversation failed for role '%s' (%s); answering without it",
+                role_id, redact_log_text(exc, 240),
+            )
+            await announce()
+            return self._with_answer_usage(await plain(), responses)
+        await self._consume_boost_next_for_reply(
+            response, boost_mode, bool(call.get("_moto_consume_boost_count", True))
+        )
+        await announce()
+        return self._with_answer_usage(response, responses[:-1])
+
+    def _with_answer_usage(
+        self, response: Dict[str, Any], earlier: List[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Report the earlier model turns behind this answer in its usage metadata."""
+        if earlier and isinstance(response, dict):
+            response[self.CALL_METADATA_KEY] = {
+                **self.extract_call_metadata(response),
+                "answer_usage": self._combined_call_usage([*earlier, response]),
+            }
+        return response
+
+    def _combined_call_usage(self, responses: List[Dict[str, Any]]) -> Dict[str, Optional[int]]:
+        usages = [self.extract_call_usage(response) for response in responses]
+        return {
+            "model_calls": sum(usage.get("model_calls") or 1 for usage in usages),
+            **{
+                name: None if any(usage.get(name) is None for usage in usages)
+                else sum(usage[name] for usage in usages)
+                for name in ("input_tokens", "output_tokens")
+            },
+        }
+
+    async def _announce_wolfram_use(
+        self, *, role_id: str, task_id: str, model: str, query_count: int, response: Dict[str, Any]
+    ) -> None:
+        """One Live Activity row per answer that used Wolfram Alpha; counts only.
+
+        The row names the route that asked, which may be Boost or a fallback.
+        """
+        noun = "calculation" if query_count == 1 else "calculations"
+        metadata = self.extract_call_metadata(response)
+        model = str(metadata.get("effective_model") or model)
+        payload = {
+            **self._role_activity_route_fields(
+                role_id,
+                model=model,
+                task_id=task_id,
+                provider=str(metadata.get("effective_provider") or ""),
+                route_kind="boost" if metadata.get("boosted") else "",
+            ),
+            "event_id": f"{WOLFRAM_TOOL_USED_EVENT}:{task_id}:{uuid.uuid4().hex[:12]}",
+            "role_id": role_id,
+            "task_id": task_id,
+            "model": model,
+            "query_count": query_count,
+            "max_calls": WOLFRAM_MAX_CALLS_PER_SUBMISSION,
+            "message": f"Wolfram Alpha: the model checked {query_count} {noun} for this answer.",
+        }
+        try:
+            await self._broadcast(WOLFRAM_TOOL_USED_EVENT, payload)
+        except Exception as exc:
+            logger.debug("Wolfram activity broadcast failed (non-fatal): %s", exc)
 
     async def _inline_offered_proofs(
         self,
@@ -3318,12 +3535,14 @@ class APIClientManager:
             updated[index] = {**message, "content": inlined}
         return updated
 
-    def _proof_expansion_route_fields(
-        self, role_id: str, *, model: str, task_id: str
+    def _role_activity_route_fields(
+        self, role_id: str, *, model: str, task_id: str, provider: str = "", route_kind: str = ""
     ) -> Dict[str, str]:
-        """Route identity for proof expansion activity; empty when unknown."""
+        """Route identity for a role's own activity rows; empty when unknown."""
         try:
-            fields = dict(self.route_identity_for_role(role_id, model=model, task_id=task_id))
+            fields = dict(self.route_identity_for_role(
+                role_id, model=model, task_id=task_id, provider=provider, route_kind=route_kind
+            ))
         except Exception:
             fields = {}
         # A manual proof check's role carries its source so the row reaches that feed.
@@ -3530,6 +3749,7 @@ class APIClientManager:
         temperature_variant: int = 0,
         max_tokens: Optional[int] = None,
         response_format: Optional[Dict[str, str]] = None,
+        wolfram_use: str = "",
         **kwargs
     ) -> Dict[str, Any]:
         """Successive answers until the role's Acceptance Depth is accepted.
@@ -3607,7 +3827,9 @@ class APIClientManager:
                     )
                 instruction = fit.prompt
 
-            response = await self._generate_completion_once(
+            response = await self._generate_role_answer(
+                wolfram_use=wolfram_use,
+                role_config=role_config,
                 task_id=f"{task_id}_supercharge_step_{step}",
                 role_id=role_id,
                 model=model,
@@ -3702,12 +3924,12 @@ class APIClientManager:
                 "Validator's" if stopped_early == "validator_context" else "role's",
             )
         final_response = current_response
+        answer_usage = self._combined_call_usage(role_responses)
         metadata = self.extract_call_metadata(final_response)
         if boost_mode == "next_count" and metadata.get("boosted"):
             await boost_manager.consume_boost_count()
 
         if isinstance(final_response, dict):
-            calls = [self._response_token_usage(item) for item in role_responses]
             final_response[self.CALL_METADATA_KEY] = {
                 **metadata,
                 "supercharged": True,
@@ -3718,14 +3940,7 @@ class APIClientManager:
                 "supercharge_accepted_answers": accepted_count,
                 **({"supercharge_stopped_early": stopped_early} if stopped_early else {}),
                 # Usage of every call this role made behind the one answer.
-                "answer_usage": {
-                    "model_calls": len(calls),
-                    **{
-                        name: None if any(call[name] is None for call in calls)
-                        else sum(call[name] for call in calls)
-                        for name in ("input_tokens", "output_tokens")
-                    },
-                },
+                "answer_usage": answer_usage,
             }
         return final_response
 
@@ -4499,6 +4714,7 @@ class APIClientManager:
                             reasoning_effort=boost_reasoning_effort,
                             tools=tools,
                             tool_choice=tool_choice,
+                            cache_scope=await self._prompt_cache_scope(role_id, workflow_mode_hint),
                             retry_callback=self._provider_retry_callback(
                                 role_id,
                                 route_kind="boost",
@@ -5006,6 +5222,7 @@ class APIClientManager:
                             tools=tools,
                             tool_choice=tool_choice,
                             allow_provider_auto_fallback=role_id.endswith("_assistant"),
+                            cache_scope=await self._prompt_cache_scope(role_id, workflow_mode_hint),
                             retry_callback=self._provider_retry_callback(
                                 role_id,
                                 task_id=task_id,
@@ -5184,6 +5401,7 @@ class APIClientManager:
                         tools=tools,
                         tool_choice=tool_choice,
                         has_lm_studio_fallback=bool(role_config and role_config.lm_studio_fallback_id),
+                        cache_scope=await self._prompt_cache_scope(role_id, workflow_mode_hint),
                     )
                     if rotated_result is not None:
                         free_model_manager.clear_failed_models()  # Success - clear failures
@@ -5943,6 +6161,7 @@ class APIClientManager:
                             reasoning_effort=role_reasoning_effort,
                             tools=tools,
                             tool_choice=tool_choice,
+                            cache_scope=await self._prompt_cache_scope(role_id, workflow_mode_hint),
                             retry_callback=self._provider_retry_callback(
                                 role_id,
                                 task_id=task_id,
@@ -6316,6 +6535,7 @@ class APIClientManager:
                         reasoning_effort=role_reasoning_effort,
                         tools=tools,
                         tool_choice=tool_choice,
+                        cache_scope=await self._prompt_cache_scope(role_id, workflow_mode_hint),
                         retry_callback=self._provider_retry_callback(
                             role_id,
                             task_id=task_id,
@@ -6653,6 +6873,7 @@ class APIClientManager:
                     response_format=response_format,
                     tools=tools,
                     tool_choice=tool_choice,
+                    workflow_mode_hint=workflow_mode_hint,
                 )
         if system_config.generic_mode:
             raise ProviderRepairRequiredError(
@@ -6830,6 +7051,7 @@ class APIClientManager:
         response_format: Optional[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]],
         tool_choice: Optional[Any],
+        workflow_mode_hint: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Serve one fallback call on a local server (vLLM) instead of LM Studio."""
         provider = client.provider_id
@@ -6861,6 +7083,7 @@ class APIClientManager:
             )
 
         try:
+            fallback_cache = await self._subscription_cache_kwargs(client, role_id, workflow_mode_hint)
             result = await self._with_hung_connection_watchdog(
                 client.generate_completion(
                     model=model,
@@ -6870,6 +7093,7 @@ class APIClientManager:
                     response_format=response_format,
                     tools=tools,
                     tool_choice=tool_choice,
+                    **fallback_cache,
                     retry_callback=self._provider_retry_callback(
                         role_id,
                         route_kind=route_kind,
@@ -7052,6 +7276,7 @@ class APIClientManager:
         tool_choice: Optional[Any] = None,
         has_lm_studio_fallback: bool = False,
         temperature_variant: int = 0,
+        cache_scope: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Attempt free model rotation chain: looping -> auto-selector.
@@ -7112,6 +7337,7 @@ class APIClientManager:
                             reasoning_effort=reasoning_effort,
                             tools=tools,
                             tool_choice=tool_choice,
+                            cache_scope=cache_scope,
                             retry_callback=self._provider_retry_callback(
                                 role_id,
                                 route_kind="free_rotation",

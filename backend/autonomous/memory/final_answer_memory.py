@@ -631,6 +631,13 @@ class FinalAnswerMemory:
             await self._save_state()
             logger.info("Model usage tracking initialized for Tier 3")
     
+    async def ensure_model_tracking(self, user_prompt: str) -> None:
+        """Resume Tier 3 with its saved model usage, starting a count only when none exists."""
+        async with self._lock:
+            has_tracking = self._state is not None and self._state.model_usage is not None
+        if not has_tracking:
+            await self.initialize_model_tracking(user_prompt)
+
     async def track_model_call(self, model_id: str) -> None:
         """
         Track an API call for a model.
@@ -1421,17 +1428,17 @@ class FinalAnswerMemory:
                 chapters = self._state.volume_organization.chapters
                 if 0 <= chapter_index < len(chapters):
                     chapters[chapter_index].status = "pending"
-                    chapters[chapter_index].paper_content = None
                     await self._save_state()
                     
-                    # Delete chapter paper file if exists
-                    chapter_file = self._base_dir / f"chapter_{chapter_index}_paper.txt"
+                    # Saved chapter files are keyed by the chapter's order, not its list index.
+                    chapter_order = chapters[chapter_index].order
+                    chapter_file = self._get_chapter_paper_path(chapter_order)
                     if chapter_file.exists():
                         chapter_file.unlink()
                         logger.info(f"Deleted chapter {chapter_index} paper file")
-                    
+
                     # Delete chapter outline file if exists
-                    outline_file = self._base_dir / f"chapter_{chapter_index}_outline.txt"
+                    outline_file = self._get_chapter_outline_path(chapter_order)
                     if outline_file.exists():
                         outline_file.unlink()
                         logger.info(f"Deleted chapter {chapter_index} outline file")

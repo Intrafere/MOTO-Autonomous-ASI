@@ -45,7 +45,6 @@ FINALS = {
     1: "Acotamos [[M1]] por [[M2]] para todo primo [[M3]].",
     2: "El segundo párrafo usa solo [[M1]].",
 }
-CURSOR = 3  # U4
 MAX_END = 4  # U5
 U4_OK = "- Una viñeta con [[M5]]."
 U5_OK = (
@@ -54,18 +53,19 @@ U5_OK = (
 )
 
 
+COMPLETE = {**FINALS, 3: "- Una viñeta con [[M1]].", 4: U5_OK}
+
+
 def _translate(*units, edits=(), notes=""):
     return TranslatorAttempt(
         action="translate", units=tuple(units), edits=tuple(edits), translator_notes=notes
     )
 
 
-def _precheck(attempt, *, finals=FINALS, part_state=None, max_end=MAX_END, visible=None):
-    return precheck_attempt(VIEWS, finals, part_state, attempt, max_end, plan=PLAN, visible=visible)
-
-
-def _part(attempts=(), *, start=CURSOR, end=MAX_END, locked=False):
-    return {"start": start, "end": end, "locked": locked, "attempts": list(attempts)}
+def _precheck(attempt, *, finals=FINALS, attempts=(), max_end=MAX_END, untranslated=None):
+    return precheck_attempt(
+        VIEWS, finals, attempts, attempt, plan=PLAN, max_end=max_end, untranslated=untranslated
+    )
 
 
 def _record(number, status):
@@ -230,9 +230,11 @@ def test_keep_form_parses_and_dedupes():
 def test_keep_with_empty_or_missing_list_parses_for_the_precheck(payload):
     attempt = parse_translator_attempt(json.dumps(payload))
     assert attempt.keep_attempts == ()
-    assert _precheck(attempt, part_state=_part([_record(1, "accepted")])) == [
-        'Your "keep" response names no attempts. Name the earlier attempt or attempts to keep in '
-        '"keep_attempts", or use the "translate" form.'
+    # It keeps the whole translation, which must be complete.
+    assert _precheck(attempt, finals=COMPLETE) == []
+    assert _precheck(attempt) == [
+        "The translation cannot be kept as it is yet: U4 to U5 have no translation. Use the "
+        '"translate" form for a part that includes an untranslated unit.'
     ]
 
 
@@ -365,18 +367,14 @@ def test_rejection_feedback_falls_back_to_reasoning():
         _decisions(_decision(1, "reject", reasoning=long_reasoning, feedback="  ")), [1]
     )[0]
     assert decision.reasoning == long_reasoning.strip()[:REASONING_MAX_CHARS].strip()
-    assert decision.feedback == decision.reasoning[:FEEDBACK_MAX_CHARS].strip()
+    # Only the stored reasoning is cut; the feedback keeps all of it.
+    assert decision.feedback == long_reasoning.strip()
 
 
 def test_rejection_without_feedback_or_reasoning():
     with pytest.raises(TranslationContractError) as excinfo:
         parse_validator_decisions(_decisions(_decision(2, "reject", reasoning="", feedback="")), [2])
     assert str(excinfo.value) == "feedback is required for rejected attempt 2"
-
-
-def test_feedback_is_capped():
-    decision = parse_validator_decisions(_decisions(_decision(1, "reject", feedback="f" * 5000)), [1])[0]
-    assert decision.feedback == "f" * FEEDBACK_MAX_CHARS
 
 
 @pytest.mark.parametrize("payload", [{"decisions": "accept all"}, {}, {"decisions": ["accept"]}])
@@ -419,11 +417,22 @@ def test_finals_with_persisted_string_keys():
     assert _precheck(attempt, finals=finals) == []
 
 
-def test_wrong_start():
-    problems = _precheck(_translate((5, U5_OK)))
-    assert problems == [
-        "Your part must start at unit U4, the first unit that is not translated yet; it starts at U5."
+def test_a_part_may_start_anywhere_and_cover_translated_units():
+    assert _precheck(_translate((5, U5_OK))) == []
+    assert _precheck(_translate((3, "El segundo párrafo solo usa [[M4]]."), (4, U4_OK))) == []
+    # With everything translated, any run may be translated again.
+    assert _precheck(_translate((1, "## Presentación")), finals=COMPLETE) == []
+
+
+def test_a_part_must_include_an_untranslated_unit_while_any_remain():
+    again = _translate((1, "## Presentación"))
+    assert _precheck(again) == [
+        "Every unit of your part already has a translation, but U4 to U5 have no translation yet. "
+        "Choose a part that includes at least one unit that is not translated yet."
     ]
+    # A re-check of disputed attempts passes the units missing before any of them applied.
+    assert _precheck(again, finals=COMPLETE, untranslated=(0,)) == []
+    assert "but U5 has no translation yet" in _precheck(again, finals=COMPLETE, untranslated=(4,))[0]
 
 
 def test_non_consecutive_units():
@@ -438,37 +447,33 @@ def test_non_consecutive_units():
 
 def test_units_out_of_order_are_not_consecutive():
     problems = _precheck(_translate((5, U5_OK), (4, U4_OK)))
-    assert any("start at unit U4" in problem for problem in problems)
-    assert any("after U5 comes U6, but your response gives U4" in problem for problem in problems)
+    assert any("in ascending order: your response gives U4 after U5" in problem for problem in problems)
 
 
-def test_beyond_max_end():
+def test_a_part_longer_than_one_response():
     problems = _precheck(_translate((4, U4_OK), (5, U5_OK)), max_end=3)
-    assert problems == ["Your part reaches U5, but this attempt may end no later than U4. Stop at a natural break by U4."]
+    assert problems == [
+        "Your part is too long for one response: starting at U4, it may end no later than U4, but it reaches U5."
+    ]
+    assert _precheck(_translate((4, U4_OK), (5, U5_OK)), max_end=None) == []
 
 
 def test_unit_beyond_the_document():
     problems = _precheck(_translate((4, U4_OK), (5, U5_OK), (6, "Extra.")))
-    assert problems == [
-        "Your part reaches U6, but this attempt may end no later than U5. Stop at a natural break by U5."
+    assert problems == ["Your part reaches U6, but the document ends at U5."]
+
+
+def test_an_attempt_may_only_make_edits_once_everything_is_translated():
+    edit = TranslatorEdit(1, "Introducción", "Presentación")
+    assert _precheck(_translate(edits=[edit]), finals=COMPLETE) == []
+    assert _precheck(_translate(edits=[edit])) == [
+        "Your response only makes edits, but U4 to U5 have no translation yet. Translate a part that "
+        "includes an untranslated unit; you may add edits to it."
     ]
-
-
-def test_locked_range_must_match_exactly():
-    locked = _part([_record(1, "accepted")], start=3, end=4, locked=True)
-    assert _precheck(_translate((4, U4_OK), (5, U5_OK)), part_state=locked) == []
-    problems = _precheck(_translate((4, U4_OK)), part_state=locked)
-    assert problems == [
-        "This part is units U4 to U5, which already have an accepted translation. Translate exactly "
-        "those units, in order, with none added or left out."
+    # Edits already made are left out before the check, so nothing may be left to do.
+    assert _precheck(_translate(), finals=COMPLETE) == [
+        'Your "translate" response changes nothing. Give units or new edits, or use the "keep" form.'
     ]
-    # The locked range wins over max_end.
-    assert _precheck(_translate((4, U4_OK), (5, U5_OK)), part_state=locked, max_end=3) == []
-
-
-def test_unlocked_part_state_does_not_fix_the_range():
-    unlocked = _part([_record(1, "rejected")], start=3, end=4)
-    assert _precheck(_translate((4, U4_OK)), part_state=unlocked) == []
 
 
 def test_missing_placeholder_in_unit():
@@ -560,8 +565,8 @@ def test_length_ratio():
 
 def test_problems_are_reported_together():
     attempt = _translate((5, "Corto <<<TRANSLATION"), edits=[TranslatorEdit(9, "a", "b")])
-    problems = _precheck(attempt)
-    assert any("start at unit U4" in problem for problem in problems)
+    problems = _precheck(attempt, max_end=3)
+    assert any("too long for one response" in problem for problem in problems)
     assert any(problem.startswith("U5: ") and "prompt delimiter" in problem for problem in problems)
     assert any(problem.startswith("Edit 1 (U9)") for problem in problems)
 
@@ -569,8 +574,8 @@ def test_problems_are_reported_together():
 # --- precheck_attempt: edits ---------------------------------------------------------------
 
 
-def _edit_problems(*edits, finals=FINALS, part_state=None, visible=None):
-    return _precheck(_translate((4, U4_OK), edits=edits), finals=finals, part_state=part_state, visible=visible)
+def _edit_problems(*edits, finals=FINALS):
+    return _precheck(_translate((4, U4_OK), edits=edits), finals=finals)
 
 
 def test_edit_to_a_unit_in_the_part():
@@ -579,13 +584,6 @@ def test_edit_to_a_unit_in_the_part():
         "Edit 1 (U4) targets a unit of this attempt. Put the correction in that unit's translation "
         "instead of an edit."
     ]
-
-
-def test_edit_to_a_locked_unit_outside_the_response():
-    locked = _part([_record(1, "accepted")], start=3, end=4, locked=True)
-    attempt = _translate((4, U4_OK), edits=[TranslatorEdit(5, "a", "b")])
-    problems = _precheck(attempt, part_state=locked)
-    assert any("Edit 1 (U5) targets a unit of this attempt" in problem for problem in problems)
 
 
 def test_edit_to_an_untranslated_unit():
@@ -600,15 +598,6 @@ def test_edit_to_a_unit_that_does_not_exist():
     assert _edit_problems(TranslatorEdit(40, "a", "b")) == [
         "Edit 1 (U40) names a unit that does not exist in the document."
     ]
-
-
-def test_edit_to_a_unit_outside_the_window():
-    edit = TranslatorEdit(1, "Introducción", "Introducción general")
-    assert _edit_problems(edit, visible={1, 2, 3, 4}) == [
-        "Edit 1 (U1) targets a unit that is not shown in the translation so far. Edit only units "
-        "shown there."
-    ]
-    assert _edit_problems(edit, visible={0, 3, 4}) == []
 
 
 def test_edit_with_empty_find():
@@ -689,33 +678,23 @@ def _keep(*numbers):
     return TranslatorAttempt(action="keep", keep_attempts=tuple(numbers), translator_notes="")
 
 
-ATTEMPTS = [
-    _record(1, "rejected"),
-    _record(2, "accepted"),
-    _record(3, "check_failed"),
-    _record(4, "kept"),
-]
+ATTEMPTS = [_record(1, "rejected"), _record(2, "rejected"), _record(3, "check_failed"), _record(4, "kept")]
 
 
-def test_keep_accepted_and_rejected_attempts_pass():
-    assert _precheck(_keep(2), part_state=_part(ATTEMPTS)) == []
-    assert _precheck(_keep(1, 2), part_state=_part(ATTEMPTS)) == []
+def test_rejected_attempts_can_be_disputed_at_any_time():
+    assert _precheck(_keep(1), attempts=ATTEMPTS) == []
+    assert _precheck(_keep(2, 1), attempts=ATTEMPTS, finals=COMPLETE) == []
 
 
-def test_keep_unknown_check_failed_and_kept_attempts():
-    problems = _precheck(_keep(9, 3, 4, 2), part_state=_part(ATTEMPTS))
-    assert problems == [
-        "Attempt 9 does not exist for this part. Keep only attempts shown under EARLIER ATTEMPTS AT "
-        "THIS PART.",
-        'Attempt 3 failed the automatic checks, so it cannot be kept. Keep an accepted or rejected '
-        'attempt, or use the "translate" form.',
-        "Attempt 4 was itself a keep response and has no translation to keep. Name the accepted or "
-        "rejected attempt instead.",
+def test_only_rejected_attempts_can_be_disputed():
+    assert _precheck(_keep(9, 3, 4, 2), attempts=ATTEMPTS) == [
+        'Attempt 9 is not a rejected attempt shown under EARLIER ATTEMPTS. Name only rejected attempts '
+        'shown there in "keep_attempts", or leave the list empty to keep the whole translation as it is.',
+        "Attempt 3 failed the automatic checks, so the validator cannot judge it. Correct it in the "
+        '"translate" form.',
+        'Attempt 4 is not a rejected attempt shown under EARLIER ATTEMPTS. Name only rejected attempts '
+        'shown there in "keep_attempts", or leave the list empty to keep the whole translation as it is.',
     ]
-
-
-def test_keep_without_a_part():
-    assert _precheck(_keep(1), part_state=None)[0].startswith("Attempt 1 does not exist for this part.")
 
 
 # --- attempt records -----------------------------------------------------------------------
@@ -734,7 +713,6 @@ def test_attempt_record_stores_unit_local_text_and_round_trips():
         "status": "rejected",
         "feedback": "",
         "reasoning": "",
-        "accepted_order": None,
     }
     assert attempt_from_record(json.loads(json.dumps(record)), VIEWS) == attempt
 
@@ -829,3 +807,17 @@ def test_doubled_closing_quote_gets_its_own_contract_message():
     with pytest.raises(TranslationContractError) as excinfo:
         parse_translator_attempt(raw)
     assert str(excinfo.value) == "response JSON closes a string with two quotes instead of one"
+
+
+def test_long_feedback_stays_whole_and_an_extreme_one_marks_its_cut():
+    def feedback(text, **extra):
+        raw = json.dumps({"decisions": [{"attempt": 1, "decision": "reject", "feedback": text, **extra}]})
+        return parse_validator_decisions(raw, [1])[0].feedback
+
+    listed = " ".join(f"U{number}: the term is wrong; use the standard one." for number in range(1, 100))
+    assert feedback(listed) == listed
+    assert feedback("", reasoning=listed) == listed
+    cut = feedback("x" * (FEEDBACK_MAX_CHARS + 1))
+    assert len(cut) == FEEDBACK_MAX_CHARS and cut.endswith("[feedback shortened here]")
+    # A space at the limit must not hide the cut.
+    assert feedback("x" * FEEDBACK_MAX_CHARS + " lost").endswith("[feedback shortened here]")

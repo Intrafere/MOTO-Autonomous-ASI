@@ -151,6 +151,8 @@ import {
   masterProofCountNote,
   proofCandidatesFoundText,
   MASTER_PROOF_EXPANSION_EVENT,
+  WOLFRAM_TOOL_USED_EVENT,
+  formatWolframToolUsedMessage,
   formatMasterProofExpansionMessage,
   MODEL_OUTPUT_NORMALIZED_EVENT,
   formatModelOutputNormalizedMessage,
@@ -501,6 +503,7 @@ const OPERATIONAL_ACTIVITY_EVENTS = [
 const SCOPED_ACTIVITY_EVENT_TYPES = new Set([
   'provider_retry_cooldown',
   MODEL_OUTPUT_NORMALIZED_EVENT,
+  WOLFRAM_TOOL_USED_EVENT,
   ...OPERATIONAL_ACTIVITY_EVENTS,
 ]);
 
@@ -546,6 +549,8 @@ export function buildScopedProviderActivity(notification = {}) {
         ? formatProviderRetryCooldownMessage(notification)
       : notification.event_type === MODEL_OUTPUT_NORMALIZED_EVENT
         ? formatModelOutputNormalizedMessage(notification)
+      : notification.event_type === WOLFRAM_TOOL_USED_EVENT
+        ? formatWolframToolUsedMessage(notification)
       : notification.event_type === VALIDATOR_BATCH_INTERRUPTED_EVENT
         ? formatValidatorBatchInterruptedMessage(notification)
       : OPERATIONAL_ACTIVITY_EVENTS.includes(notification.event_type)
@@ -2108,7 +2113,6 @@ function App() {
     }));
 
     [
-      'solution_path_activated',
       'solution_path_proposal_queued',
       'solution_path_proposal_reviewing',
       'solution_path_updated',
@@ -3226,12 +3230,11 @@ function App() {
       });
     }));
 
-    unsubscribers.push(websocket.on(MODEL_OUTPUT_NORMALIZED_EVENT, (data) => {
-      addScopedProviderActivity({
-        ...data,
-        event_type: MODEL_OUTPUT_NORMALIZED_EVENT,
-      });
-    }));
+    [MODEL_OUTPUT_NORMALIZED_EVENT, WOLFRAM_TOOL_USED_EVENT].forEach((eventType) => {
+      unsubscribers.push(websocket.on(eventType, (data) => {
+        addScopedProviderActivity({ ...data, event_type: eventType });
+      }));
+    });
 
     OPERATIONAL_ACTIVITY_EVENTS.forEach((eventType) => {
       unsubscribers.push(websocket.on(eventType, (data) => {

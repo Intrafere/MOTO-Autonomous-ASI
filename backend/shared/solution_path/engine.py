@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import json
+import logging
 import os
 import random
 from pathlib import Path
@@ -21,6 +22,7 @@ from backend.shared.provider_pause import (
 )
 from backend.shared.provider_route_identity import route_identity_from_error
 
+from .evidence import EvidenceContext, mark_carried, resolve_route
 from .models import (
     AuditRecord,
     DurableSolutionPathState,
@@ -34,7 +36,8 @@ from .models import (
     utc_now,
 )
 
-MIN_ACCEPTANCES = 5
+logger = logging.getLogger(__name__)
+
 MAX_AUDIT_RECORDS = 500
 MAX_PROPOSALS = 100
 MAX_REVIEW_FAILURES = 12
@@ -99,10 +102,6 @@ class SolutionPathEngine:
             self._state.prompt_hash = fingerprint
 
     @property
-    def active(self) -> bool:
-        return self._state.acceptance_count >= MIN_ACCEPTANCES
-
-    @property
     def state(self) -> DurableSolutionPathState:
         return self._state.model_copy(deep=True)
 
@@ -120,7 +119,6 @@ class SolutionPathEngine:
     async def set_acceptance_count(self, count: int) -> None:
         if count < 0:
             raise ValueError("acceptance count cannot be negative")
-        activation_payload = None
         async with self._lock:
             previous = self._state.acceptance_count
             effective_count = max(previous, count)
@@ -128,17 +126,7 @@ class SolutionPathEngine:
                 return
             self._state.acceptance_count = effective_count
             self._audit("acceptance_count_updated", detail=str(effective_count))
-            if previous < MIN_ACCEPTANCES <= effective_count:
-                activation_payload = self._event_payload(
-                    message="Progressive solution-path tracking is now active."
-                )
             await self._persist()
-        if activation_payload is not None:
-            await self._broadcast(
-                "solution_path_activated",
-                activation_payload,
-            )
-        self._ensure_worker()
 
     async def propose(
         self,
@@ -147,11 +135,14 @@ class SolutionPathEngine:
         lifecycle_generation: int | None = None,
         rationale: str = "",
         main_route: str = "",
+        clear: bool = False,
         proposer_role: str = "validator",
         source_task_id: str | None = None,
         source_phase: str | None = None,
         source_decision: str | None = None,
     ) -> PlanProposal:
+        route = route.model_copy(deep=True)
+        await self._resolve_evidence(route)
         async with self._lock:
             if self._stopped:
                 raise ValueError("solution-path lifecycle is stopped")
@@ -166,6 +157,7 @@ class SolutionPathEngine:
                 base_revision=base_revision,
                 main_route=main_route,
                 route=route,
+                clear=clear,
                 rationale=rationale,
                 proposer_role=proposer_role,
                 source_task_id=source_task_id,
@@ -184,7 +176,10 @@ class SolutionPathEngine:
             await self._persist()
             event_payload = self._event_payload(
                 proposal=proposal,
-                message="A validator-proposed solution-path update was queued for Main Submitter 1 review.",
+                message=(
+                    f"A {'Director' if proposer_role == 'director' else 'validator'}-proposed "
+                    "solution-path update was queued for Main Submitter 1 review."
+                ),
             )
         await self._broadcast("solution_path_proposal_queued", event_payload)
         self._ensure_worker()
@@ -214,6 +209,35 @@ class SolutionPathEngine:
             self._audit("engine_started")
             await self._persist()
         self._ensure_worker()
+
+    async def adopt_plan(self, plan: SolutionPlan) -> bool:
+        """Start this run from a plan another run already approved.
+
+        Only a run with no plan and no proposals adopts one, so a carried-over
+        plan never replaces work this run has reviewed or queued.
+        """
+        async with self._lock:
+            if self._stopped or self._state.plan is not None or self._state.proposals:
+                return False
+            if plan.is_empty:
+                return False
+            route = plan.route.model_copy(deep=True)
+            # The earlier session's item IDs are reused here, so its evidence
+            # stays visible but can no longer be cited.
+            mark_carried(route)
+            self._state.plan = SolutionPlan(
+                run_id=self.run_id,
+                revision=1,
+                main_route=plan.main_route,
+                route=route,
+            )
+            self._audit("plan_carried_over", plan_revision=1, detail=f"from {plan.run_id}")
+            await self._persist()
+            payload = self._event_payload(
+                message="The approved solution path was carried over from the previous episode."
+            )
+        await self._broadcast("solution_path_updated", payload)
+        return True
 
     async def clear(self) -> None:
         await self.stop()
@@ -292,13 +316,13 @@ class SolutionPathEngine:
                 return
 
     def _ensure_worker(self) -> None:
-        if self._stopped or not self.active:
+        if self._stopped:
             return
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._review_loop())
 
     async def _review_loop(self) -> None:
-        while not self._stopped and self.active:
+        while not self._stopped:
             async with self._lock:
                 proposal = next(
                     (
@@ -356,6 +380,13 @@ class SolutionPathEngine:
             )
             try:
                 decision = await reviewer(proposal_snapshot, plan_snapshot)
+                await self._resolve_evidence(decision.followup_route)
+                for edit in decision.edits:
+                    if edit.step is not None:
+                        if edit.operation == "update" and edit.step_id:
+                            # The step it replaces keeps that step's carried evidence.
+                            edit.step.step_id = edit.step_id
+                        await self._resolve_evidence(SolutionRoute(steps=[edit.step]))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -540,7 +571,9 @@ class SolutionPathEngine:
                     decision=decision.decision,
                     detail=decision.reasoning,
                     message=(
-                        "Main Submitter 1 approved an update to the current solution path."
+                        "Main Submitter 1 approved clearing the current solution path."
+                        if proposal.status == ProposalStatus.APPROVED and proposal.clear
+                        else "Main Submitter 1 approved an update to the current solution path."
                         if proposal.status == ProposalStatus.APPROVED
                         else "Main Submitter 1 rejected a proposed solution-path update."
                         if proposal.status == ProposalStatus.REJECTED
@@ -558,6 +591,19 @@ class SolutionPathEngine:
         working.repair_generation = None
         working.next_retry_at = None
         working.updated_at = utc_now()
+        edits = decision.edits
+        if working.clear:
+            if (
+                decision.followup_route is not None
+                or decision.main_route is not None
+                or any(edit.operation == "add" for edit in edits)
+            ):
+                # The reviewer replaced the clear request with a concrete route.
+                working.clear = False
+            else:
+                # A clear has no route steps, so checks or changes of steps do
+                # not apply to it and must not turn the clear into a failure.
+                edits = []
         if decision.decision == "reject":
             working.status = ProposalStatus.REJECTED
             self._commit_proposal(proposal, working)
@@ -568,7 +614,7 @@ class SolutionPathEngine:
                 working.route = decision.followup_route.model_copy(deep=True)
             if decision.main_route is not None:
                 working.main_route = decision.main_route
-            self._apply_route_edits(working.route, decision.edits)
+            self._apply_route_edits(working.route, edits)
             working = PlanProposal.model_validate(working.model_dump())
             working.status = ProposalStatus.FOLLOWUP
             self._commit_proposal(proposal, working)
@@ -578,7 +624,7 @@ class SolutionPathEngine:
             working.route = decision.followup_route.model_copy(deep=True)
         if decision.main_route is not None:
             working.main_route = decision.main_route
-        self._apply_route_edits(working.route, decision.edits)
+        self._apply_route_edits(working.route, edits)
         working = PlanProposal.model_validate(working.model_dump())
         if decision.more_edits:
             working.status = ProposalStatus.FOLLOWUP
@@ -590,13 +636,33 @@ class SolutionPathEngine:
         self._state.plan = SolutionPlan(
             run_id=self.run_id,
             revision=revision,
-            main_route=working.main_route,
-            route=working.route,
+            main_route="" if working.clear else working.main_route,
+            route=SolutionRoute() if working.clear else working.route,
             created_at=created_at,
         )
         working.status = ProposalStatus.APPROVED
         self._commit_proposal(proposal, working)
-        self._audit("proposal_approved", proposal.proposal_id, revision, decision.reasoning)
+        self._audit(
+            "plan_cleared" if working.clear else "proposal_approved",
+            proposal.proposal_id,
+            revision,
+            decision.reasoning,
+        )
+
+    async def _resolve_evidence(self, route: SolutionRoute | None) -> None:
+        """Check a model-written route's step evidence against the run's stored outputs."""
+        if route is None or not any(step.evidence for step in route.steps):
+            return
+        try:
+            await resolve_route(
+                route,
+                EvidenceContext(self._state.workflow_mode, self.run_id),
+                trusted_plan=self._state.plan,
+            )
+        except Exception:
+            logger.exception("Solution-path evidence could not be checked; dropping it")
+            for step in route.steps:
+                step.evidence = []
 
     @staticmethod
     def _commit_proposal(target: PlanProposal, source: PlanProposal) -> None:

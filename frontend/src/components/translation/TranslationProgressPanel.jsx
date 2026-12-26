@@ -6,10 +6,9 @@ import {
 } from './translatorRoleConfig';
 import { withRouteIdentity } from '../../utils/activityStyles';
 import { AUTO_TRANSLATE_NAME } from '../../hooks/useAutoTranslate';
-import { formatPartRange, translationPercent } from './translationPercent';
+import { formatPartRange, formatPercent, translationPercent } from './translationPercent';
 
 export const MAX_ACTIVITY_SHOWN = 50;
-export const ACCEPTS_TO_FINALIZE = 3;
 
 export const QUEUE_KIND_LABELS = {
   proof: 'Proof',
@@ -25,11 +24,7 @@ const RETRY_REASON_TEXT = {
   translation_validator_contract: 'the validator reply was not in the required format',
   free_models_exhausted: 'every free model is rate-limited',
   translation_loop_retry: 'an unexpected error interrupted the attempt',
-};
-
-const FINALIZE_REASON_TEXT = {
-  three_accepted: 'three accepted attempts',
-  kept_twice: 'kept twice',
+  translation_unusable_answer: 'the reply was empty or cut off at the output limit',
 };
 
 // Translate all starting, being cancelled (by the user or a cache clear), and finishing;
@@ -103,13 +98,12 @@ function wasRejudged(item) {
   return typeof item?.candidate_id === 'string' && /:rejudge\d+$/.test(item.candidate_id);
 }
 
-// A keep naming a rejected attempt is a dispute; it resets the keep streak, so a
-// status copy without the dispute flag is a dispute when its streak is 0.
+// Only a dispute names attempts (rejected ones); a plain keep confirms the translation.
 function wasDispute(item) {
   if (typeof item?.dispute === 'boolean') {
     return item.dispute;
   }
-  return count(item?.keep_streak) === 0;
+  return Array.isArray(item?.keep_attempts) && item.keep_attempts.length > 0;
 }
 
 function attemptList(numbers) {
@@ -189,7 +183,7 @@ export function describeTranslationActivity(item, languageNames = new Map()) {
       return {
         tone: 'accepted',
         text: `${language}: attempt ${attemptNumber(item)} for ${where} was ${wasRejudged(item) ? 'judged again and ' : ''}`
-          + `accepted (${count(item.accepted_count)}/${ACCEPTS_TO_FINALIZE} accepted)`,
+          + 'accepted',
         details: [],
       };
     case 'translation_attempt_rejected':
@@ -210,16 +204,17 @@ export function describeTranslationActivity(item, languageNames = new Map()) {
       }
       return {
         tone: 'kept',
-        text: `${language}: the translator kept ${attemptList(item.keep_attempts)} for ${where} `
-          + `(keeps in a row: ${count(item.keep_streak)})`,
+        text: `${language}: the translator kept its translation of ${where} as it is`,
         details: [],
       };
     case 'translation_part_finalized': {
-      const reason = FINALIZE_REASON_TEXT[item.reason];
+      const total = count(item.total_units);
+      const done = count(item.translated_units);
       return {
         tone: 'final',
-        text: `${language}: a part of ${where} is final with `
-          + `attempt ${count(item.final_attempt) || '?'}${reason ? ` (${reason})` : ''}`,
+        text: total && done >= total
+          ? `${language}: ${where} is finished`
+          : `${language}: more of ${where} is finished${total ? ` (${formatPercent(done, total)} done)` : ''}`,
         details: [],
       };
     }
@@ -259,15 +254,16 @@ export function describeTranslationActivity(item, languageNames = new Map()) {
   }
 }
 
-// "Part 12–15% · attempt 2 · 1/3 accepted · keeps in a row 0" for a running job; the range
-// is where the part sits in its document of totalUnits units.
+// "Checking 12–15% · attempt 4 · 2 accepted · kept 1 time" for a running job; the range is
+// where the units being checked sit in their document of totalUnits units. The translator
+// chooses its own part, so no range is known while it writes.
 export function describeActivePart(active, totalUnits) {
   const range = formatPartRange(active?.part_start, active?.part_end, totalUnits);
   return [
-    range ? `Part ${range}` : 'Current part',
+    count(active?.part_start) ? `Checking ${range || 'a part'}` : 'Translating',
     `attempt ${count(active?.attempt) || 1}`,
-    `${count(active?.accepted_count)}/${ACCEPTS_TO_FINALIZE} accepted`,
-    `keeps in a row ${count(active?.keep_streak)}`,
+    `${count(active?.accepted_count)} accepted`,
+    `kept ${count(active?.keep_count)} ${count(active?.keep_count) === 1 ? 'time' : 'times'}`,
   ].join(' · ');
 }
 

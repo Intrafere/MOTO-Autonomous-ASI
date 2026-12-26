@@ -17,8 +17,8 @@ Lean-4-verified-theorem flow (see RIGOR_LEAN_BUILD_PLAN.md):
         and appendix insertion.
 
 The Wolfram sub-mode that used to live here has been removed in Phase 2.
-Wolfram Alpha is now a tool available to WritingSubmitter.submit_construction
-(see Phase 3 of the build plan).
+While Wolfram Alpha is enabled, Stage 1 discovery and Stage 2 formalization may
+check calculations with the shared tool (backend/shared/wolfram_tool.py).
 """
 
 from __future__ import annotations
@@ -81,6 +81,7 @@ from backend.shared.models import (
     Submission,
 )
 from backend.shared.utils import count_tokens
+from backend.shared.wolfram_tool import WOLFRAM_USE_LEAN
 
 logger = logging.getLogger(__name__)
 
@@ -1073,6 +1074,7 @@ class HighParamSubmitter:
         reply = await self._call_llm_and_parse(
             prompt=prompt,
             task_label="rigor_discovery",
+            wolfram_use=WOLFRAM_USE_LEAN,
             provider_overflow_rebuild=(
                 (lambda: assemble_discovery(visible_rejections[1:], ""))
                 if len(visible_rejections) > 1
@@ -1833,6 +1835,7 @@ class HighParamSubmitter:
         provider_overflow_rebuild: Optional[Callable[[], Awaitable[str]]] = None,
         schema: Optional[ObjectSchema] = None,
         validate: Optional[Callable[[Any], Any]] = None,
+        wolfram_use: str = "",
     ) -> Optional[_RigorReply]:
         """Send `prompt` to the Rigor & Proofs model and return the parsed reply.
 
@@ -1869,6 +1872,7 @@ class HighParamSubmitter:
                     messages=[{"role": "user", "content": prompt}],
                     max_tokens=self.max_output_tokens,
                     _moto_context_shed_pending=provider_overflow_rebuild is not None,
+                    _moto_wolfram_use=wolfram_use,
                 )
             except ProviderContextLengthError:
                 if provider_overflow_rebuild is None:
@@ -1884,6 +1888,7 @@ class HighParamSubmitter:
                     messages=[{"role": "user", "content": prompt}],
                     max_tokens=self.max_output_tokens,
                     _moto_context_shed_pending=False,
+                    _moto_wolfram_use=wolfram_use,
                 )
         except Exception as exc:
             if _is_rigor_model_call_failure(exc):

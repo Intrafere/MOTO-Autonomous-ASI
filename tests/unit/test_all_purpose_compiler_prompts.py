@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from backend.shared.model_output_contract import ModelOutputContractError
 from backend.compiler.memory.compiler_rejection_log import CompilerRejectionLog
 from backend.compiler.memory.paper_memory import (
     PAPER_ANCHOR,
@@ -273,14 +274,18 @@ async def test_construction_parser_validates_fields_by_operation(
         AsyncMock(return_value=(json.dumps(payload), [], {})),
     )
 
+    if not accepted:
+        # An unusable edit is never reported as "nothing to write".
+        with pytest.raises(ModelOutputContractError):
+            await submitter.submit_construction()
+        return
+
     submission = await submitter.submit_construction()
 
-    assert (submission is not None) is accepted
-    if submission is not None:
-        assert submission.operation == operation
-        assert submission.old_string == old_string
-        assert submission.new_string == new_string
-        assert submission.content == expected_content
+    assert submission.operation == operation
+    assert submission.old_string == old_string
+    assert submission.new_string == new_string
+    assert submission.content == expected_content
 
 
 def test_body_construction_supports_all_purpose_solution_content() -> None:
@@ -521,3 +526,40 @@ async def test_rejection_repair_guidance_is_domain_appropriate(tmp_path: Path) -
     assert "factual, logical, technical, empirical, and methodological claims" in text
     assert "SUBMISSION PREVIEW" in text
     assert "VALIDATOR REASONING" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes, usable", [
+    ({}, True),
+    ({"reasoning": None}, True),
+    ({"new_string": ""}, True),  # a review may delete text by replacing it with nothing
+    ({"operation": "insert"}, False),
+    ({"operation": ["replace"]}, False),
+    ({"old_string": "", "new_string": ""}, False),
+    ({"needs_edit": "true"}, False),
+])
+async def test_review_reply_is_an_edit_or_a_contract_error_never_a_decline(monkeypatch, changes, usable):
+    from backend.compiler.agents import writer_submitter
+
+    submitter = _make_writer(monkeypatch)
+    events = []
+    submitter.task_tracking_callback = lambda event, task_id: events.append(event)
+    reply = {
+        "needs_edit": True, "operation": "replace", "old_string": "old",
+        "new_string": "new", "reasoning": "Fix it.", **changes,
+    }
+    monkeypatch.setattr(writer_submitter.outline_memory, "get_outline", AsyncMock(return_value="I. Introduction"))
+    monkeypatch.setattr(writer_submitter.paper_memory, "get_paper", AsyncMock(return_value="Draft"))
+    monkeypatch.setattr(writer_submitter, "count_tokens", lambda _text: 1)
+    monkeypatch.setattr(
+        writer_submitter.api_client_manager, "prewarm_assistant_memory_context", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(submitter, "_generate_with_feedback_retry", AsyncMock(
+        return_value=({"choices": [{"message": {"content": json.dumps(reply)}}]}, "prompt")
+    ))
+    if usable:
+        assert (await submitter.submit_review()).mode == "review"
+    else:
+        with pytest.raises(ModelOutputContractError):
+            await submitter.submit_review()
+    assert events == ["started", "completed"]

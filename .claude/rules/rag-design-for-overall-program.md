@@ -12,7 +12,7 @@ The RAG system in this program is very advanced, be certain that any changes you
 
 ## Canonical Direct-Injection / RAG Policy
 
-Direct injection is preferred for source content, but the allocator may offload an otherwise-fitting optional block to RAG when direct injection would starve the reserved evidence budget. Code currently keeps a 5000-token reserve for RAG/evidence in the shared context allocator.
+Direct injection comes first for source content. The shared context allocator reserves no RAG space from optional blocks unless something fails to fit (only the user prompt itself is capped, at 85% of the input budget for Aggregator submitter and validator prompts); then, if no retrieval budget would remain, otherwise-fitting optional blocks also move to RAG. LeanOJ's allocator keeps its own reserve of at most 5000 tokens.
 
 Some inputs are **mandatory direct-inject** and must never be RAG'd, summarized, compressed, truncated, excerpted, or replaced by partial views. If mandatory direct-inject context does not fit the configured model context, halt with an explicit context-overflow error and tell the user which mandatory context overflowed.
 
@@ -45,7 +45,7 @@ A stored verified proof enters model context (the verified proofs list, Assistan
 
 When a model asks to view a hidden proof, the isolated review step must show the expanded proof; if it does not fit, Assistant memory, then the proofs list, then papers, then brainstorms are each moved to retrieval in that order (5000-token evidence each), and their excerpts are cut in the same order only if the step still does not fit. Retrieval for both uses a one-off `master_proof_expansion_*` source that only a retrieval naming it can read and that is removed afterwards; it is indexed only when the shared index has clear spare room, so it can never trim real chunks, and otherwise that context is cut or left out. Declarations carried back into the task that do not fit are dropped whole, last first. A tool-call conversation (including a final turn that holds tool turns) cannot expand: each outlined individual proof is shown in full where its message alone still fits within three quarters of the role budget (the rest stays free for later tool turns), the same way on every turn, master proofs stay templates, and offers are closed. Moving Assistant memory to retrieval is reused per pack, serialized, time-limited (waiting included), not retried for a while after it fails, and skipped until the shared index has chosen its embedding model; Assistant memory also leaves a safety margin of the role budget unused.
 
-The active Progressive Solution Path is never RAG-indexed. Before five accepted brainstorm ideas it is absent; afterward, only the bounded Main Submitter 1-approved canonical revision is optional advisory direct context for relevant solving and semantic-validator calls. It may be shed before mandatory user/source/candidate/tool context when budget requires, and pending, rejected, stale, and historical revisions never enter model context. The path is not evidence and may always be ignored for a better route.
+The active Progressive Solution Path is never RAG-indexed. It is present from run start, shown as empty until a plan is approved; only the bounded Main Submitter 1-approved canonical revision is optional advisory direct context for relevant solving and semantic-validator calls. It is shed before mandatory user/source/candidate/tool context when budget requires (validators drop it together with the update instruction), and pending, rejected, stale, and historical revisions never enter model context. The path is not evidence and may always be ignored for a better route; a step's code-checked evidence labels say where it is backed, not that the cited item proves it.
 
 ### Paper-Writing / Research Offload Order
 
@@ -53,16 +53,17 @@ These priorities apply to Aggregator, Compiler, and Autonomous paper-writing wor
 
 | Mode | Mandatory direct context | Optional direct-first blocks | RAG/offload order |
 |---|---|---|---|
-| Aggregator submitter | User prompt, role/schema instructions, newest retained rejection-feedback suffix | Shared training DB, local submitter DB, user uploads | Shared Training DB → Local Submitter DB → User Upload Files |
+| Aggregator submitter | User prompt, role/schema instructions, newest retained rejection-feedback suffix, completion-review feedback (Autonomous brainstorms) | Shared training DB, user uploads | Shared Training DB → User Upload Files |
 | Aggregator validator | User prompt, role/schema instructions, submission(s) under review | Shared training DB, user uploads | Shared Training DB → User Upload Files |
-| Aggregator cleanup review | User prompt, cleanup schema/instructions | Accepted-submissions DB if it fits with reserve | Accepted-submissions DB via normal RAG fallback; cleanup never skips solely because DB is large |
-| Compiler construction/review | User prompt, current outline, retained whole-entry rejection feedback | Current paper, autonomous brainstorm/source DB when injected by the caller, acceptance logs | Reference Papers → Brainstorm/Source DB → Current Paper → Acceptance Logs |
-| Compiler outline update | User prompt, current outline, retained whole-entry rejection feedback | Current paper, acceptance logs | Current Paper → Acceptance Logs |
-| Compiler rigor | User prompt, current outline, current paper, Lean candidate/attempt context, retained whole-entry rejection feedback | Existing verified-proof summaries and recent failed-proof hints | Shared Training DB / reference evidence → Acceptance Logs → User Upload Files |
+| Aggregator cleanup review | User prompt, cleanup schema/instructions | Accepted-submissions DB if it fits, user uploads | Accepted-submissions DB via normal RAG fallback; cleanup never skips solely because DB is large |
+| Compiler construction | User prompt, current outline, current paper, brainstorm DB when injected by the caller, retained whole-entry rejection feedback | None | Aggregator database and reference papers are RAG-only evidence within the leftover budget; mandatory overflow stops |
+| Compiler review | User prompt, current outline, current paper, retained whole-entry rejection feedback | None | No RAG; mandatory overflow stops |
+| Compiler outline update | User prompt, current outline, current paper, retained whole-entry rejection feedback | None | Aggregator database and reference papers are RAG-only evidence, retrieved up to the role's full input budget and never dropped; a prompt that does not fit with that evidence and only the newest rejection entry stops |
+| Compiler rigor | User prompt, current outline, current paper, complete source brainstorm/Aggregator context, Lean candidate/attempt context, retained whole-entry rejection feedback | Existing verified-proof summaries and recent failed-proof hints | Reference papers and other indexed evidence are supplemental RAG within the leftover budget, dropped first; mandatory overflow stops |
 | Autonomous topic/title/metadata agents | User research prompt, compact metadata/candidate lists | Usually none; metadata is capped direct context | No RAG unless the specific browsing/expansion step calls for full-content fallback |
-| Autonomous brainstorm/paper context | User research prompt, topic/title/outline as applicable | Brainstorm DB when the compiler caller injects it, current paper | Reference and prior-brainstorm papers are indexed as high-priority RAG evidence; oversized direct source blocks fail or use the mode's explicit fallback |
+| Autonomous brainstorm/paper context | User research prompt, topic/title/outline as applicable, brainstorm DB when the compiler caller injects it, current paper | None | Reference and prior-brainstorm papers are indexed as high-priority RAG evidence; oversized direct source blocks fail or use the mode's explicit fallback |
 | Autonomous proof verification | User prompt, complete source content, proof candidate/formalization context | Verified proof summaries and failed-proof hints | Proof agents operate outside Chroma RAG; Lean source files are not indexed |
-| Autonomous Director review | Original goal, decision instructions, history, feedback | Whole research of every episode (papers, brainstorms, proof statements; earlier episodes' items read from their retired sessions) when it fits, else an ID map trimmed by whole entries | Opened items direct when they fit, else that item's excerpts; searches retrieve across all papers and every brainstorm, earlier episodes' included (indexed under temporary `director_search_*` sources removed after the search, pruned inline proofs left out) |
+| Autonomous Director review | Original goal, decision instructions, history, feedback | The approved Progressive Solution Path (decision only), whole research of every episode (papers, brainstorms, proof statements; earlier episodes' items read from their retired sessions) when it fits, else an ID map trimmed by whole entries | Opened items direct when they fit, else that item's excerpts; searches retrieve across all papers and every brainstorm, earlier episodes' included (indexed under temporary `director_search_*` sources removed after the search, pruned inline proofs left out) |
 | Autonomous direct answer | User prompt, answer instructions | Paper abstracts (papers allowed), verified proof block (proofs allowed), brainstorm DBs with the current topic first | A block that does not fit is left out whole; each brainstorm DB is direct when it fits, else retrieved from that topic's own source (pruned inline proofs left out); topics with too little room left are skipped and recorded |
 
 Autonomous reference papers selected for paper compilation are currently loaded into the compiler RAG context rather than always being direct-injected. Standalone browsing/selection helpers may direct-inject expanded papers when they fit and use RAG when they do not.
@@ -100,7 +101,7 @@ Cyclic variation of RAG chunk sizes for submitters only. Validator constant at 5
 - 1024 chars (205 char overlap @ 20%)
 - **Validator constant**: 512 chars (102 overlap)
 
-User-uploaded files: pre-generate ALL 4 configurations. Dynamic files (training DB, rejections, outline, paper): single config updated per submitter cycle step.
+User-uploaded files and the shared training DB: ALL 4 configurations. Compiler outline and paper: the 512-char config only. Rejection logs are never indexed.
 
 ---
 
@@ -112,10 +113,10 @@ User-uploaded files: pre-generate ALL 4 configurations. Dynamic files (training 
 
 **Embedding**: Dual-contract routing via `APIClientManager.get_embeddings()`:
 
-| Mode | Primary | Fallback | Lock |
-|------|---------|----------|------|
-| Default (`generic_mode=False`) | `text-embedding-nomic-embed-text-v1.5` via LM Studio | `openai/text-embedding-3-small` via OpenRouter | Global RAG lock acquired |
-| Generic (`generic_mode=True`) | `FastEmbedProvider` (in-process ONNX, `nomic-ai/nomic-embed-text-v1.5`) | None (fail fast if fastembed missing) | Embedding lock SKIPPED (thread-safe); ChromaDB write lock still acquired |
+| Mode | Primary | Fallback |
+|------|---------|----------|
+| Default (`generic_mode=False`) | `text-embedding-nomic-embed-text-v1.5` via LM Studio | `openai/text-embedding-3-small` via OpenRouter |
+| Generic (`generic_mode=True`) | `FastEmbedProvider` (in-process ONNX, `nomic-ai/nomic-embed-text-v1.5`) | None (fail fast if fastembed missing) |
 
 `get_embeddings()` in generic mode early-returns to `FastEmbedProvider` before the LM Studio → vLLM → OpenRouter fallback chain. A vLLM embedding model the user set up (desktop only) is tried after LM Studio and before OpenRouter, and pins its own `vllm:<model>` space.
 
@@ -134,8 +135,7 @@ User-uploaded files: pre-generate ALL 4 configurations. Dynamic files (training 
 
 ## Architecture: Concurrency
 
-- **Global RAG Lock**: ChromaDB write operations acquire lock to prevent race conditions. Embedding API calls also acquire lock in default mode.
-- **Generic mode lock skip**: FastEmbed is in-process and thread-safe — embedding calls skip the global RAG lock. ChromaDB write locking remains in both modes.
+- **Global RAG Lock**: Guards ChromaDB work to prevent race conditions. In both modes `rag_manager` computes embeddings before taking it; a caller that already holds the lock for a full rebuild keeps it while embedding.
 - **Chroma derived-state lifecycle**: `chroma_db` is derived state. Windows desktop atomically replaces prior-process Chroma state once per runtime root before the first native open and lazily re-indexes durable sources; hosted Linux retains persistent-cache behavior. Interrupted quarantines are recovered without inspecting suspect collections in the application process. A quarantine rename Windows refuses because cache files are still open is retried for about 2 seconds before failing. A new Autonomous run resets the cache before it creates its session folder, so a failed reset leaves no empty session.
 - **Transactional native boundary**: Resolve collection handles only after lifecycle initialization while holding the global RAG lock. Native lookup/write/delete sequences and corresponding in-memory chunk/LRU/BM25 commits share one owner-safe transaction; cancellation drains the worker before releasing ownership.
 - **Single data-root owner**: One backend process holds the authoritative OS-backed lease for each active data root for its full lifespan. Launcher metadata is advisory and cannot replace this lock.
@@ -165,7 +165,7 @@ User-uploaded files: pre-generate ALL 4 configurations. Dynamic files (training 
 
 **User Files (Permanent Cache)**: Pre-generates all 4 configs; NEVER evicted; supports submitter chunk size cycling.
 
-**Dynamic Files (Re-Chunked on Update)**: Shared training DB, rejection logs, outline, paper. Single config (current submitter cycle or validator constant). LRU eviction when > 10000 documents. Per-size chunk cap: oldest non-permanent chunks trimmed when any bucket exceeds 10,000 chunks.
+**Dynamic Files (Re-Chunked on Update)**: Shared training DB (all 4 configs), outline and paper (512-char validator config). LRU eviction when > 10000 documents. Per-size chunk cap: oldest non-permanent chunks trimmed when any bucket exceeds 10,000 chunks.
 
 ---
 
@@ -177,9 +177,9 @@ User-uploaded files: pre-generate ALL 4 configurations. Dynamic files (training 
 
 **Re-Chunking Triggers:**
 
-*Aggregator* (immediate after each acceptance): Acquires global RAG lock → incrementally adds only new submission → releases lock. New chunks: `rag_shared_training_update_{chunk_size}`. Historical chunks accumulate (not removed). `max_chunks_per_size = 10,000` enforced per bucket after each add; oldest non-permanent chunks trimmed on overflow.
+*Aggregator* (in the background after each acceptance): Acquires global RAG lock → removes the old shared-training sources → re-adds the live-context projection with all 4 configs → releases lock. `max_chunks_per_size = 10,000` enforced per bucket after each add; oldest non-permanent chunks trimmed on overflow.
 
-*Compiler* (every 10 aggregator acceptances): Monitors count every 30s → acquires global RAG lock → removes old chunks, re-adds entire file with all 4 configs → releases lock.
+*Compiler* (once at start): Loads the whole Aggregator database with all 4 configs. No new submissions can arrive during the run because workflow modes are mutually exclusive.
 
 ---
 
@@ -196,8 +196,8 @@ When a model is verified to count more tokens than MOTO's estimate (`token_calib
 **Context allocation algorithm**:
 1. Calculate mandatory tokens: user_prompt + json_schema + system_prompt + submission (validator) + assembly overhead
 2. `remaining_tokens = available_tokens - mandatory_tokens`
-3. For each content item in priority order: direct inject if `tokens <= remaining_tokens - 5000`, else RAG
-4. `rag_max_tokens = max(0, available_tokens - mandatory_tokens - direct_content_tokens - 200)`
+3. For each content item in priority order: direct inject if `tokens <= remaining_tokens`, else RAG
+4. If anything went to RAG: `rag_max_tokens = max(0, available_tokens - mandatory_tokens - direct_content_tokens - 500 - RAG wrapper tokens)`; when that is 0, move the remaining direct optional blocks to RAG too
 
 When the content item is the SyntheticLib4 / MOTO unified proof-search result block, treat it as the final optional rag-able block: offload all other rag-able optional sources first, then downgrade proof-search results only if the role still cannot fit the prompt with the configured output reserve.
 
@@ -231,7 +231,7 @@ When the content item is the SyntheticLib4 / MOTO unified proof-search result bl
 - Document LRU: removes oldest non-permanent document when > 10000 docs
 - Per-size chunk cap: 10,000 chunks per size bucket; oldest non-permanent trimmed on overflow; embeddings nulled before removal
 
-**Training data limits**: No shared DB size limit. Local rejections: max 5 per submitter. Observability: 1000 retrieval history, 50 gating events, 100 hard negatives.
+**Training data limits**: No shared DB size limit. Local rejections: max 5 per submitter.
 
 **User files**: NEVER evicted (permanent cache). Embedding arrays explicitly deleted before eviction.
 
@@ -241,17 +241,15 @@ When the content item is the SyntheticLib4 / MOTO unified proof-search result bl
 
 **Retrieval diagnostics**: `coverage`, `answerability`, and `needs_more_context` are calculated for logging/status. They do not currently block submissions by themselves.
 
-**Contradiction detection**: Keyword patterns ("contradicts", "conflicts with") + negation detection → pre-acceptance check → automatic rejection if found.
-
-**Debug mode**: `RAGConfig.debug_mode = True` → outputs to `logs/rag_debug.txt`.
+**Contradiction judgment**: Whether a submission contradicts itself or accepted memory is decided by the semantic Validator, never by keyword or phrase matching.
 
 ---
 
 ## Integration Points
 
-**Aggregator**: Submitters cycle 256→512→768→1024; validator constant 512. Validator runs contradiction checks.
+**Aggregator**: Submitters cycle 256→512→768→1024; validator constant 512.
 
-**Compiler**: Aggregator result loaded as user file (4 configs); outline/paper as dynamic files (512 chars); last 10 rejections/acceptances appended as text (not embedded).
+**Compiler**: Aggregator result loaded as an evictable dynamic source (4 configs); outline/paper as dynamic files (512 chars); recent rejections enter prompts as text (not embedded).
 
 **Autonomous (Part 3)**: Per-topic brainstorm databases; paper-compilation references and prior brainstorm papers are loaded as high-priority RAG evidence, while the current brainstorm DB is direct source context for construction/retroactive correction and paper-writing rigor/proof mode when available. Metadata and browsing agents use bounded summaries/abstracts when appropriate; all agents validate prompt size before LLM calls.
 
@@ -290,12 +288,12 @@ These agents use ONLY direct injection for their compact metadata decision steps
 1. User prompt and JSON context NEVER RAG'd — always direct injected (Parts 1, 2, 3)
 2. Validator always uses 512-char chunks
 3. User files pre-generate 4 configs — no re-chunking during session
-4. Dynamic files re-chunked on update — single config
+4. Dynamic files re-chunked on update — shared training DB at all 4 configs, outline/paper at 512 only
 5. Submitter cycling is independent — each maintains own cycle state
 6. No silent truncation of mandatory source context — mandatory direct-inject context fails cleanly; non-mandatory oversized content uses RAG, mode-approved compression, or explicitly documented bounded metadata fallback
 7. Evidence tracking mandatory — all facts map to source spans
 8. User files protected from eviction — permanent cache
-9. Contradiction check pre-acceptance
+9. Contradictions are judged semantically by the Validator, never by keyword matching
 10. Autonomous mode prompt validation before all LLM calls
 11. Read operations retry on HNSW index errors (3 attempts, 0.5s → 1s backoff)
 12. Document count tracks unique source names — repeated `add_text`/`add_document` with same source name does not inflate count

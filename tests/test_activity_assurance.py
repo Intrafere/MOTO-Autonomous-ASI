@@ -113,6 +113,7 @@ async def test_compiler_critique_validator_contract_failure_is_operational(monke
     coordinator.paper_title = "paper"
     coordinator.validator_model = "validator-model"
     coordinator.validator_max_tokens = 100
+    coordinator.validator_context_window = 131072
     coordinator.critique_submitter = SimpleNamespace(
         next_critique_task_id=lambda _mode: "critique_val_001"
     )

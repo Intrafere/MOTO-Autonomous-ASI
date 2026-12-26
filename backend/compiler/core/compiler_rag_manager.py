@@ -108,7 +108,7 @@ class CompilerRAGManager:
     async def load_aggregator_database(self) -> None:
         """
         Load aggregator shared training database into RAG.
-        Pre-chunked at all 4 configs (256/512/768/1024) as a user file.
+        Pre-chunked at all 4 configs (256/512/768/1024) as an evictable dynamic source.
         CRITICAL: Holds RAG lock for entire operation to prevent aggregator interruption.
         """
         if self._aggregator_db_loaded:
@@ -158,7 +158,7 @@ class CompilerRAGManager:
                         is_permanent=False,
                     )
                     
-                    logger.info(f"Aggregator database loaded as user file: {submission_count} submissions, 4 chunk configs")
+                    logger.info(f"Aggregator database loaded: {submission_count} submissions, 4 chunk configs")
                 else:
                     logger.warning(f"Aggregator database file does not exist: {aggregator_file_path}")
                 
@@ -172,8 +172,8 @@ class CompilerRAGManager:
     
     async def incremental_rerag_aggregator_database(self) -> None:
         """
-        Incrementally re-RAG aggregator database with new submissions.
-        Called every 10 aggregator acceptances by the monitoring task.
+        Re-RAG the aggregator database when its submission count changed.
+        Called by the live-context refresh after a proof prune or restore.
         Removes old chunks and re-adds the entire updated file with global lock.
         """
         try:

@@ -749,13 +749,13 @@ LINKED_EXISTING_TEST_COVERAGE = (
         result="passed",
         test_file="tests/unit/test_solution_path_engine.py",
         evidence=(
-            "test_inactive_until_five_then_persists_one_plan",
+            "test_reviews_from_run_start_and_persists_one_plan",
             "test_stale_revision_is_re_reviewed",
             "test_stale_detached_proposal_cannot_resurrect_cleared_state",
         ),
         runner="pytest",
         test_selectors=(
-            "tests/unit/test_solution_path_engine.py::test_inactive_until_five_then_persists_one_plan",
+            "tests/unit/test_solution_path_engine.py::test_reviews_from_run_start_and_persists_one_plan",
             "tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed",
             "tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state",
         ),
@@ -763,7 +763,7 @@ LINKED_EXISTING_TEST_COVERAGE = (
         real_components=("backend/shared/solution_path/engine.py",),
         faked_dependencies=("reviewer",),
         observed_transition=(
-            "no review or plan exists before the fifth acceptance; a proposal reviewed against a "
+            "a proposal is reviewed from run start and only its approval creates the plan; a proposal reviewed against a "
             "stale revision is reviewed again; a proposal from a cleared generation is refused"
         ),
     ),

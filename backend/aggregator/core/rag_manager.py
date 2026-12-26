@@ -672,7 +672,9 @@ class RAGManager:
                 chunks,
             )
 
-        all_results = []
+        # Chroma's index only recalls candidates: its distances are squared L2, so
+        # the recalled chunks are scored with the cosine similarity used everywhere else.
+        recalled: Dict[str, DocumentChunk] = {}
         chunk_by_id = {chunk.chunk_id: chunk for chunk in chunks}
         for query_embedding in query_embeddings:
             # Search with retry logic for transient HNSW errors during concurrent writes
@@ -721,22 +723,16 @@ class RAGManager:
                     raise last_error
             
             # Map back to chunks
-            for chunk_id, distance in zip(results['ids'][0], results['distances'][0]):
+            for chunk_id in results['ids'][0]:
                 chunk = chunk_by_id.get(chunk_id)
                 if chunk:
-                    # Convert distance to similarity (cosine distance -> similarity)
-                    similarity = 1.0 - distance
-                    all_results.append((chunk, similarity))
+                    recalled[chunk_id] = chunk
         
-        # Deduplicate and return top
-        seen = set()
-        unique_results = []
-        for chunk, score in sorted(all_results, key=lambda x: x[1], reverse=True):
-            if chunk.chunk_id not in seen:
-                seen.add(chunk.chunk_id)
-                unique_results.append((chunk, score))
-        
-        return unique_results[:rag_config.hybrid_recall_top_k]
+        return await asyncio.to_thread(
+            self._score_vector_candidates,
+            query_embeddings,
+            list(recalled.values()),
+        )
 
     def _score_vector_candidates(
         self,

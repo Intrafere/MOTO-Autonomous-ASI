@@ -761,6 +761,25 @@ class PreCommitErrorTests(OpenRouterStreamingHarness):
         self.assertIs(self.payload(1)["stream"], True)
         self.retry_callback.assert_not_awaited()
 
+    async def test_missing_tool_support_keeps_the_pinned_host_and_drops_tools(self) -> None:
+        refusal = "No endpoints found that support tool use."
+        tools = [{"type": "function", "function": {"name": "t", "parameters": {"type": "object"}}}]
+        self.serve(
+            json_response(404, {"error": {"code": 404, "message": refusal}}),
+            stream_response(*answer_chunks("first")),
+            stream_response(*answer_chunks("second")),
+        )
+        with mock.patch("backend.shared.openrouter_client._TOOLS_REFUSED_AT", {}):
+            first = await self.complete(provider="PinnedHost", allow_provider_auto_fallback=True, tools=tools)
+            await self.complete(provider="PinnedHost", allow_provider_auto_fallback=True, tools=tools)
+
+        self.assertEqual(extract_response_text(first), "first")
+        self.assertNotIn("_moto_openrouter_provider_auto_fallback", first)
+        self.assertIn("tools", self.payload(0))
+        for index in (1, 2):
+            self.assertNotIn("tools", self.payload(index))
+            self.assertEqual(self.payload(index)["provider"]["order"], ["PinnedHost"])
+
     async def test_auto_routing_retry_still_runs_after_the_last_pinned_attempt(self) -> None:
         def unfinished() -> Callable[[], httpx.Response]:
             return stream_response(chunk({"content": "par"}), done=False)

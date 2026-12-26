@@ -18,6 +18,7 @@ MAX_STEP_DESCRIPTION_CHARS = 8_000
 MAX_RATIONALE_CHARS = 8_000
 MAX_FEEDBACK_CHARS = 8_000
 MAX_METADATA_JSON_CHARS = 8_000
+MAX_STEP_EVIDENCE = 8
 
 
 def utc_now() -> datetime:
@@ -33,12 +34,58 @@ class StepOrdering(str, Enum):
     UNORDERED = "unordered"
 
 
+class StepEvidence(BaseModel):
+    """One stored item a step cites. Only ``ref`` comes from a model; the
+    evidence resolver fills every other field from the stored item."""
+
+    ref: str = Field(min_length=1, max_length=160)
+    kind: str = Field(default="", max_length=40)
+    strength: str = Field(default="", max_length=80)
+    title: str = Field(default="", max_length=160)
+    verified: bool = False
+    carried: bool = False
+
+
 class RouteStep(BaseModel):
     step_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1, max_length=128)
     title: str = Field(min_length=1, max_length=MAX_STEP_TITLE_CHARS)
     description: str = Field(default="", max_length=MAX_STEP_DESCRIPTION_CHARS)
     status: Literal["pending", "active", "complete", "blocked"] = "pending"
     metadata: dict[str, Any] = Field(default_factory=dict)
+    evidence: list[StepEvidence] = Field(default_factory=list)
+
+    @field_validator("evidence", mode="before")
+    @classmethod
+    def tolerant_evidence(cls, value: Any) -> list[Any]:
+        """Evidence is optional: unusable entries are dropped, never an error."""
+        if not isinstance(value, list):
+            return []
+        kept: list[Any] = []
+        for item in value:
+            if isinstance(item, StepEvidence):
+                kept.append(item)
+            elif isinstance(item, str) and 0 < len(item.strip()) <= 160:
+                kept.append({"ref": item.strip()})
+            elif (
+                isinstance(item, dict)
+                and isinstance(item.get("ref"), str)
+                and 0 < len(item["ref"].strip()) <= 160
+            ):
+                kept.append(cls._usable_evidence_fields(item))
+            if len(kept) >= MAX_STEP_EVIDENCE:
+                break
+        return kept
+
+    @staticmethod
+    def _usable_evidence_fields(item: dict[str, Any]) -> dict[str, Any]:
+        """Keep stored labels; a model's own unusable label never fails the route."""
+        entry: dict[str, Any] = {"ref": item["ref"].strip()}
+        for name, limit in (("kind", 40), ("strength", 80), ("title", 160)):
+            if isinstance(item.get(name), str):
+                entry[name] = item[name][:limit]
+        for name in ("verified", "carried"):
+            entry[name] = item.get(name) is True
+        return entry
 
     @field_validator("metadata")
     @classmethod
@@ -83,6 +130,11 @@ class SolutionPlan(BaseModel):
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
+    @property
+    def is_empty(self) -> bool:
+        """True when no route is approved, as after an approved clear."""
+        return not self.main_route.strip() and not self.route.steps
+
 
 class ProposalStatus(str, Enum):
     QUEUED = "queued"
@@ -108,6 +160,7 @@ class PlanProposal(BaseModel):
     base_revision: int = Field(ge=0)
     main_route: str = Field(default="", max_length=MAX_MAIN_ROUTE_CHARS)
     route: SolutionRoute
+    clear: bool = False
     rationale: str = Field(default="", max_length=MAX_RATIONALE_CHARS)
     status: ProposalStatus = ProposalStatus.QUEUED
     review_count: int = Field(default=0, ge=0)

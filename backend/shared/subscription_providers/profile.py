@@ -114,8 +114,8 @@ class ApiKeyProviderProfile:
     OpenAI-compatible API.
     """
 
-    # True when the provider takes a prompt-cache key derived from a stable
-    # role/run scope, so the router resolves and passes one to ``generate_completion``.
+    # True when a stable role/run scope helps the provider reuse its prompt cache (as a
+    # cache key or to pick a server), so the router passes one to ``generate_completion``.
     uses_cache_scope: bool = False
 
     def __init__(self, settings: ApiKeyProviderSettings) -> None:

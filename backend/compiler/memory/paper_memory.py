@@ -33,6 +33,149 @@ AI_SELF_REVIEW_SECTION_TITLE = "AI Self-Review and Limitations"
 AI_SELF_REVIEW_SECTION_HEADER = f"## {AI_SELF_REVIEW_SECTION_TITLE}"
 
 
+_FAKE_PLACEHOLDER_INDICATORS = ("will be replaced", "to be written", "placeholder")
+_SECTION_NAMES = {
+    "abstract": "Abstract",
+    "introduction": "Introduction",
+    "conclusion": "Conclusions?",
+}
+_SECTION_PLACEHOLDERS = {
+    "abstract": ABSTRACT_PLACEHOLDER,
+    "introduction": INTRO_PLACEHOLDER,
+    "conclusion": CONCLUSION_PLACEHOLDER,
+}
+_CONCLUSION_EQUIVALENTS = r"Conclusions?|Summary|Discussion|Final[ \t]+Remarks|Concluding[ \t]+Remarks"
+_ROMAN_NUMERALS = (
+    "I II III IV V VI VII VIII IX X XI XII XIII XIV XV XVI XVII XVIII XIX XX "
+    "XXI XXII XXIII XXIV XXV XXVI XXVII XXVIII XXIX XXX"
+).split()
+# Where a section's own text ends whatever its heading style: a system marker, or
+# the next heading that is certainly a section of the paper.
+_SECTION_END_PATTERN = re.compile(
+    r"^[ \t]*(?:"
+    r"\[HARD CODED "
+    r"|\\(?:section|chapter)\*?\{"
+    r"|\\end\{abstract\}"
+    r"|" + re.escape(AI_SELF_REVIEW_SECTION_HEADER) +
+    r"|(?:##[ \t]+)?(?:(?:I|1)\.?[ \t]+)?(?:Abstract|Introduction|Conclusion)[ \t]*$"
+    r")",
+    re.MULTILINE,
+)
+_MARKDOWN_HEADING_PATTERN = re.compile(r"^[ \t]*#{1,6}[ \t]+\S", re.MULTILINE)
+
+
+def _section_heading_pattern(section: str, *, any_title: bool) -> re.Pattern:
+    """Heading line of one required section, in plain, markdown, bold, or LaTeX form.
+
+    ``any_title`` also accepts longer titles, deeper markdown levels, bold labels,
+    and the conclusion equivalents (Summary, Discussion, ...). Body text uses those
+    too, so they only count once the section's own placeholder is gone.
+    """
+    name = _SECTION_NAMES[section]
+    if any_title and section == "conclusion":
+        name = _CONCLUSION_EQUIVALENTS
+    number = {"abstract": "", "introduction": "(?:I|1)", "conclusion": r"(?:[IVXLCDM]+|\d+)"}[section]
+    numbering = rf"(?:(?P<number>{number})\.?[ \t]+)?" if number else ""
+    tex_numbering = rf"(?:(?P<tex_number>{number})\.?[ \t]*)?" if number else ""
+    unmistakable = ""
+    if section == "abstract":
+        # An abstract may start on its heading's own line.
+        ending = r"(?:\*{1,2}|\*{0,2}[ \t]*(?:$|[.:\u2014\u2013]|--))"
+        tex_ending = r"[ \t]*"
+    elif any_title:
+        ending = r"\b(?:\*{0,2}[.:]?\*{0,2}|[^\n]{0,79}[^\n.,;])[ \t]*$"
+        tex_ending = r"[^}\n]*"
+    else:
+        # "**Conclusion.**" and "3. Conclusion: ..." are also labels inside proofs.
+        ending = r"\*{0,2}(?:[ \t]*(?:and\b|&)[^\n]{0,79}[^\n.,;])?[ \t]*$"
+        tex_ending = r"(?:[ \t]*(?:and\b|\\?&|:)[^}\n]*)?"
+        unmistakable = rf"(?=#|\*{{0,2}}{number}\.?[ \t]|(?:{name})[ \t]*$)"
+    markdown = "#{1,6}" if any_title else "#{1,2}"
+    return re.compile(
+        rf"^[ \t]*(?:{unmistakable}(?:{markdown}[ \t]*)?\*{{0,2}}{numbering}\*{{0,2}}(?:{name}){ending}"
+        rf"|\\(?:section|chapter)\*?\{{[ \t]*{tex_numbering}(?:{name}){tex_ending}\}}(?:[ \t]*\\label\{{[^}}\n]*\}})?"
+        + (r"|\\begin\{abstract\}" if section == "abstract" else "")
+        + r")",
+        re.IGNORECASE | re.MULTILINE,
+    )
+
+
+def _next_numbered_heading(section: str, number: str | None, text: str) -> int | None:
+    """Offset of the section numbered right after this one.
+
+    Only the next number in sequence counts, so prose opening with initials
+    ("V. Arnold proved ...") and lists that start at 1 stay part of the section.
+    """
+    if number and number.isdigit():
+        current = int(number)
+    elif number and number.upper() in _ROMAN_NUMERALS:
+        current = _ROMAN_NUMERALS.index(number.upper()) + 1
+    elif section == "conclusion":
+        return None
+    else:
+        current = 1
+    labels = [str(current + 1)]
+    if current < len(_ROMAN_NUMERALS):
+        labels.append(_ROMAN_NUMERALS[current])
+    heading = re.search(
+        rf"^[ \t]*(?:#{{1,2}}[ \t]+)?\*{{0,2}}(?:{'|'.join(labels)})\.[ \t]+[^\n]{{0,99}}[^\n.,;][ \t]*$",
+        text,
+        re.MULTILINE,
+    )
+    if heading is None or re.search(r"^[ \t]*(?:1|I|i)[.)][ \t]", text[:heading.start()], re.MULTILINE):
+        return None
+    return heading.start()
+
+
+def _is_stand_in(text: str) -> bool:
+    lowered = text.lower()
+    return len(text) <= 300 and any(phrase in lowered for phrase in _FAKE_PLACEHOLDER_INDICATORS)
+
+
+def is_section_written(section: str, paper_text: str) -> bool:
+    """Whether the abstract, introduction, or conclusion holds real text.
+
+    The one definition used by marker repair and by the coordinator's phase
+    checks: when they disagree, a written section gets its placeholder back and
+    the paper can never complete.
+
+    Only the section's own text counts, so the rest of the paper and the system
+    markers after a stand-in never make it look written: over 300 characters is
+    real, shorter text with placeholder wording is not, and other short text
+    needs more than 50 characters.
+    """
+    placeholder_present = _SECTION_PLACEHOLDERS[section] in paper_text
+    pattern = _section_heading_pattern(section, any_title=not placeholder_present)
+    for match in pattern.finditer(paper_text):
+        rest = paper_text[match.end():]
+        ends = []
+        fixed_end = _SECTION_END_PATTERN.search(rest)
+        if fixed_end:
+            ends.append(fixed_end.start())
+        groups = match.groupdict()
+        numbered_end = _next_numbered_heading(
+            section, groups.get("number") or groups.get("tex_number"), rest
+        )
+        if numbered_end is not None:
+            ends.append(numbered_end)
+        section_text = (rest[:min(ends)] if ends else rest).strip()
+        # A markdown heading may open a subsection as well as the next section,
+        # so it only ends the section when what came before it is a stand-in.
+        subheading = _MARKDOWN_HEADING_PATTERN.search(section_text)
+        if subheading and _is_stand_in(section_text[:subheading.start()].strip()):
+            continue
+        if len(section_text) > 50 and not _is_stand_in(section_text):
+            return True
+    return False
+
+
+def remove_section_placeholder(paper_text: str, placeholder: str) -> str:
+    """Drop one section placeholder, with its blank lines, once that section is written elsewhere."""
+    return re.sub(
+        r"\n*" + re.escape(placeholder) + r"[ \t]*\n*", "\n\n", paper_text, count=1
+    ).lstrip("\n")
+
+
 def format_live_paper_display(outline: str, paper: str) -> str:
     """The Live Paper text the compiler paper route shows: the outline, when there is one, above the paper."""
     if outline:
@@ -666,50 +809,9 @@ class PaperMemory:
             # Check for actual section content (not placeholders)
             # Use flexible patterns to detect if sections have been written
             # CRITICAL: Must distinguish between real content and fake placeholders inserted by model
-            # Helper function to check if section has REAL content (not just a fake placeholder)
-            def has_real_section_content(section_pattern: str, paper_text: str) -> bool:
-                """Check if section exists with real content, not just fake placeholder text."""
-                match = re.search(section_pattern, paper_text, re.IGNORECASE | re.MULTILINE)
-                if not match:
-                    return False
-                
-                # Get sample for keyword detection (300 chars)
-                after_header_sample = paper_text[match.end():match.end() + 300].strip()
-                
-                # Get FULL content length to check if substantial
-                full_content_after = paper_text[match.end():].strip()
-                
-                fake_placeholder_indicators = [
-                    'will be replaced',
-                    'to be written', 
-                    'placeholder',
-                    'this placeholder'
-                ]
-                has_placeholder_keywords = any(phrase in after_header_sample.lower() for phrase in fake_placeholder_indicators)
-                
-                # Decision logic:
-                # - If FULL content >300 chars: REAL (substantial, keywords don't matter)
-                # - If <300 chars WITH keywords: FAKE (short placeholder-style)
-                # - If <300 chars NO keywords: REAL if >50 chars
-                if len(full_content_after) > 300:
-                    return True  # Substantial content is always real
-                elif has_placeholder_keywords:
-                    return False  # Short with keywords = fake
-                else:
-                    return len(after_header_sample) > 50  # No keywords, check substance
-            
-            has_abstract_content = has_real_section_content(
-                r'^(?:Abstract\s*|\\(?:section|chapter)\*?\{Abstract\}|\\begin\{abstract\})\s*$',
-                paper,
-            )
-            has_intro_content = has_real_section_content(
-                r'^(?:(?:I\.?\s+)?Introduction|\\(?:section|chapter)\*?\{(?:I\.?\s*)?Introduction\})\s*$',
-                paper,
-            )
-            has_conclusion_content = has_real_section_content(
-                r'^(?:(?:[IVXLCDM]+\.?\s+|\d+\.?\s+)?Conclusion|\\(?:section|chapter)\*?\{Conclusion\})\s*$',
-                paper,
-            )
+            has_abstract_content = is_section_written("abstract", paper)
+            has_intro_content = is_section_written("introduction", paper)
+            has_conclusion_content = is_section_written("conclusion", paper)
             
             # Real section content supersedes its placeholder. If both are
             # present, rebuild below to strip the stale placeholder.
@@ -817,50 +919,9 @@ class PaperMemory:
             
             # Check for actual section content (not placeholders)
             # CRITICAL: Must distinguish between real content and fake placeholders inserted by model
-            # Helper function to check if section has REAL content (not just a fake placeholder)
-            def has_real_section_content(section_pattern: str, paper_text: str) -> bool:
-                """Check if section exists with real content, not just fake placeholder text."""
-                match = re.search(section_pattern, paper_text, re.IGNORECASE | re.MULTILINE)
-                if not match:
-                    return False
-                
-                # Get sample for keyword detection (300 chars)
-                after_header_sample = paper_text[match.end():match.end() + 300].strip()
-                
-                # Get FULL content length to check if substantial
-                full_content_after = paper_text[match.end():].strip()
-                
-                fake_placeholder_indicators = [
-                    'will be replaced',
-                    'to be written', 
-                    'placeholder',
-                    'this placeholder'
-                ]
-                has_placeholder_keywords = any(phrase in after_header_sample.lower() for phrase in fake_placeholder_indicators)
-                
-                # Decision logic:
-                # - If FULL content >300 chars: REAL (substantial, keywords don't matter)
-                # - If <300 chars WITH keywords: FAKE (short placeholder-style)
-                # - If <300 chars NO keywords: REAL if >50 chars
-                if len(full_content_after) > 300:
-                    return True  # Substantial content is always real
-                elif has_placeholder_keywords:
-                    return False  # Short with keywords = fake
-                else:
-                    return len(after_header_sample) > 50  # No keywords, check substance
-            
-            has_abstract_content = has_real_section_content(
-                r'^(?:Abstract\s*|\\(?:section|chapter)\*?\{Abstract\}|\\begin\{abstract\})\s*$',
-                paper,
-            )
-            has_intro_content = has_real_section_content(
-                r'^(?:(?:I\.?\s+)?Introduction|\\(?:section|chapter)\*?\{(?:I\.?\s*)?Introduction\})\s*$',
-                paper,
-            )
-            has_conclusion_content = has_real_section_content(
-                r'^(?:(?:[IVXLCDM]+\.?\s+|\d+\.?\s+)?Conclusion|\\(?:section|chapter)\*?\{Conclusion\})\s*$',
-                paper,
-            )
+            has_abstract_content = is_section_written("abstract", paper)
+            has_intro_content = is_section_written("introduction", paper)
+            has_conclusion_content = is_section_written("conclusion", paper)
             
             # Real section content supersedes its placeholder. If both are
             # present, rebuild below to strip the stale placeholder.

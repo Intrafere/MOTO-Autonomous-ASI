@@ -355,7 +355,7 @@ def build_topic_validation_prompt(
         for p in papers_summary:
             parts.append(f"\n- Paper ID: {p.get('paper_id', 'Unknown')}")
             parts.append(f"  Title: {p.get('title', 'N/A')}")
-            parts.append(f"  Abstract: {p.get('abstract', 'N/A')[:500]}...")
+            parts.append(f"  Abstract: {p.get('abstract', 'N/A')}")
             parts.append(f"  Word Count: {p.get('word_count', 0)}")
         parts.append("\n---\n")
     else:

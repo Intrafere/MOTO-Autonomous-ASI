@@ -28,6 +28,7 @@ from backend.shared.lean4_client import (
     LEAN_WORKSPACE_SETUP_FAILED,
     LeanWorkspaceRepairRequiredError,
 )
+from backend.shared.openrouter_client import FreeModelExhaustedError
 from backend.shared.models import (
     FailedProofCandidate,
     ProofAttemptFeedback,
@@ -206,6 +207,43 @@ async def test_stage_keeps_candidates_unprocessed_and_stops_siblings(monkeypatch
     assert final["processed_candidate_ids"] == []
     assert not final["fatal_stop_reason"]
     assert [item["candidate"]["theorem_id"] for item in final["candidates"]] == ["blocked", "sibling"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message, expected",
+    [
+        ("All free model options exhausted for role 'proof'.", FreeModelExhaustedError),
+        (
+            "Account free credits exhausted and no local fallback for role 'proof'.",
+            stage_module.ProofVerificationProviderPause,
+        ),
+    ],
+)
+async def test_only_exhausted_account_credits_pause_for_a_reset(
+    monkeypatch, lean_enabled, message, expected
+):
+    candidate = ProofCandidate(theorem_id="blocked", statement="True")
+
+    async def fake_resolve(**_kwargs):
+        return [candidate]
+
+    stage = ProofVerificationStage()
+    monkeypatch.setattr(stage, "_resolve_candidates", fake_resolve)
+    monkeypatch.setattr(
+        stage,
+        "_run_lean_pipeline_for_candidate",
+        AsyncMock(side_effect=FreeModelExhaustedError(message)),
+    )
+    monkeypatch.setattr(stage_module, "recover_lean_workspace", AsyncMock())
+    checkpoints = []
+
+    with pytest.raises(expected):
+        await _run_stage(stage, checkpoints, AsyncMock())
+
+    # Either way the unproved candidate is saved for the retry.
+    assert checkpoints[-1]["status"] == "provider_paused"
+    assert [item["candidate"]["theorem_id"] for item in checkpoints[-1]["candidates"]] == ["blocked"]
 
 
 @pytest.mark.asyncio

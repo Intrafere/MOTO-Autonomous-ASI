@@ -103,3 +103,38 @@ test('rejects a retry refresh from a different lifecycle generation', async () =
   expect(await screen.findByRole('alert')).toHaveTextContent(/run changed/i);
   expect(onSnapshotChange).not.toHaveBeenCalled();
 });
+
+test('shows each step\'s checked evidence labels', () => {
+  render(
+    <SolutionPathModal
+      snapshot={{
+        enabled: true,
+        ownership: 'active',
+        mode: 'autonomous',
+        run_id: 'run',
+        lifecycle_generation: 1,
+        revision: 2,
+        main_route: 'Main route',
+        ordering: 'ordered',
+        steps: [{
+          step_id: 's1',
+          title: 'Prove the bound',
+          status: 'complete',
+          evidence: [
+            { ref: 'F:proof_001', strength: 'Lean-verified', title: 'main_bound', verified: true },
+            { ref: 'earlier:P:paper_1', strength: 'Written up in a paper', title: 'A paper', carried: true },
+          ],
+        }, { step_id: 's2', title: 'No evidence', status: 'pending' }],
+        repairs: [],
+      }}
+      onClose={vi.fn()}
+      onSnapshotChange={vi.fn()}
+      onOpenSettings={vi.fn()}
+    />
+  );
+
+  const lists = screen.getAllByRole('list', { name: 'Evidence for this step' });
+  expect(lists).toHaveLength(1);
+  expect(lists[0]).toHaveTextContent('Lean-verified: main_bound');
+  expect(lists[0]).toHaveTextContent('Written up in a paper (earlier episode): A paper');
+});

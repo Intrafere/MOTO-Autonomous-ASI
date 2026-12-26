@@ -179,7 +179,7 @@ export default function SolutionPathModal({ snapshot, onClose, onSnapshotChange,
           <div className="solution-path-modal__empty">
             <strong>No approved route yet</strong>
             <p>{snapshot.message || 'No solution path is available yet.'}</p>
-            {snapshot.acceptance_count >= 5 && (
+            {snapshot.acceptance_count > 0 && (
               <small>{snapshot.acceptance_count} accepted brainstorm ideas</small>
             )}
           </div>
@@ -202,6 +202,22 @@ export default function SolutionPathModal({ snapshot, onClose, onSnapshotChange,
                 <div>
                   <div className="solution-path-modal__step-title">{step.title}</div>
                   {step.description && <p>{step.description}</p>}
+                  {Array.isArray(step.evidence) && step.evidence.length > 0 && (
+                    <ul className="solution-path-modal__evidence" aria-label="Evidence for this step">
+                      {step.evidence.map((item) => (
+                        <li
+                          key={item.ref}
+                          className={item.verified ? 'verified' : ''}
+                          title={item.title || item.ref}
+                        >
+                          <strong>{item.strength || 'Cited item'}</strong>
+                          {item.carried ? ' (earlier episode)' : ''}
+                          {': '}
+                          {item.title || item.ref}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   <span className="solution-path-modal__status">
                     <span aria-hidden="true">{step.status === 'complete' ? '✓ ' : ''}</span>
                     {step.status}

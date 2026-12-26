@@ -23,6 +23,7 @@ from backend.shared.models import ProofCandidate
 from backend.shared.proof_kind_policy import ProofKindPolicy
 from backend.shared.openrouter_client import FreeModelExhaustedError
 from backend.shared.utils import count_tokens
+from backend.shared.wolfram_tool import WOLFRAM_USE_LEAN
 from backend.shared.config import rag_config
 from backend.shared.prompt_feedback_budget import (
     fit_prompt_with_feedback_streams,
@@ -609,6 +610,7 @@ class ProofIdentificationAgent:
                         _moto_context_shed_pending=(
                             shed_oldest_feedback(retained_feedback) is not None
                         ),
+                        _moto_wolfram_use=WOLFRAM_USE_LEAN,
                     )
                     break
                 except ProviderContextLengthError:

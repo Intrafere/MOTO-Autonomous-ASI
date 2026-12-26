@@ -13,6 +13,7 @@ from backend.shared.json_parser import parse_json
 from backend.shared.lean4_client import LeanAxiomAudit, get_lean4_client
 from backend.shared.response_extraction import extract_message_text
 from backend.shared.model_error_utils import is_non_retryable_model_error
+from backend.shared.proof_outline import blank_comments
 from backend.shared.utils import count_tokens
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,20 @@ def find_proof_shortcuts(code: str) -> set[str]:
     return {name for name, pattern in _PROOF_SHORTCUT_PATTERNS if pattern.search(stripped)}
 
 
+# `instance` as an attribute (`attribute [local instance 100] f`) or in a
+# `deriving instance` command declares nothing of its own.
+_PROOF_DECLARATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_'.])(?:theorem|lemma|example|(?<!deriving\s)instance(?!\s*(?:\d+\s*)?[\],]))(?![A-Za-z0-9_'])"
+)
+_QUOTE_CHAR_LITERAL_RE = re.compile(r"""'\\?"'""")
+
+
+def declares_a_proof(code: str) -> bool:
+    """Whether Lean source has a theorem, lemma, example, or instance outside comments and strings."""
+    source = _QUOTE_CHAR_LITERAL_RE.sub("' '", code or "")
+    return bool(_PROOF_DECLARATION_RE.search(blank_comments(source, strings=True)))
+
+
 def validate_lean_proof_integrity(
     *,
     lean_code: str,
@@ -163,12 +178,17 @@ def classify_audited_axioms(
     axioms: tuple[str, ...] | list[str],
     *,
     allowed_baseline: str = "",
+    allow_placeholders: bool = False,
 ) -> LeanProofIntegrityResult:
-    """Judge the axioms the Lean kernel reported for an accepted source."""
+    """Judge the axioms the Lean kernel reported for an accepted source.
+
+    ``allow_placeholders`` accepts `sorryAx`, for a scaffold whose open steps are
+    still `sorry`.
+    """
     baseline_names = {name for kind, name in find_declaration_devices(allowed_baseline) if kind == "axiom"}
 
     def allowed(name: str) -> bool:
-        return name in STANDARD_LEAN_AXIOMS or any(
+        return name in STANDARD_LEAN_AXIOMS or (allow_placeholders and name == "sorryAx") or any(
             name == baseline or name.endswith(f".{baseline}") for baseline in baseline_names
         )
 
@@ -202,12 +222,28 @@ async def audit_lean_proof_axioms(
     *,
     lean_code: str,
     allowed_baseline: str = "",
+    allow_placeholders: bool = False,
+    require_proof: bool = True,
 ) -> LeanProofIntegrityResult:
-    """Kernel-level axiom audit of Lean-accepted, placeholder-free code.
+    """Kernel-level axiom audit of Lean-accepted code.
 
-    Only what Lean itself reports can reject a proof. When the audit cannot be
-    run or read, the Lean-accepted proof is kept and the gap is logged.
+    A file that proves nothing is refused first (``require_proof``): Lean accepts
+    one holding only comments, definitions, or `#check` lines. This waits until
+    Lean has accepted the file, so a failing name lookup still gets Lean's answer.
+    Otherwise only what Lean itself reports can reject a proof. When the audit
+    cannot be run or read, the Lean-accepted proof is kept and the gap is logged.
     """
+    if require_proof and not declares_a_proof(lean_code):
+        return LeanProofIntegrityResult(
+            valid=False,
+            category="forbidden_proof_shortcut",
+            reason=(
+                "LEAN PROOF INTEGRITY REJECTED: Lean accepted the file, but it proves nothing. It has no "
+                "`theorem` or `lemma` outside comments, so Lean checked no claim. State the result as a "
+                "`theorem` and prove it. If the code does contain one, check that a `--` comment is not "
+                "swallowing it because line breaks are missing."
+            ),
+        )
     audit_axioms = getattr(get_lean4_client(), "audit_axioms", None)
     audit = None
     if audit_axioms is not None:
@@ -227,7 +263,11 @@ async def audit_lean_proof_axioms(
                 "proof's axioms could not be audited. Remove any `#exit` and submit the complete file."
             ),
         )
-    return classify_audited_axioms(audit.axioms, allowed_baseline=allowed_baseline)
+    return classify_audited_axioms(
+        audit.axioms,
+        allowed_baseline=allowed_baseline,
+        allow_placeholders=allow_placeholders,
+    )
 
 
 def extract_primary_lean_theorem(lean_code: str) -> tuple[str, str]:

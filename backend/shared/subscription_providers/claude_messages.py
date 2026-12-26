@@ -12,6 +12,8 @@ Completions shape the rest of MOTO consumes.
 - Thinking is adaptive wherever the model supports it; the role's reasoning
   effort maps to ``output_config.effort``. ``auto`` sends the highest level the
   model supports, and an explicit level is never raised above the request.
+- Prompt caching: a tool loop is cached whole until its closing request; any other prompt has only the start
+  that recent calls repeated marked for caching (see ``prompt_cache``).
 - A tool-call turn is sent back with the exact blocks Claude produced (thinking
   blocks included), kept in memory only.
 - A refusal is a model outcome, not a provider failure: it returns whatever text
@@ -37,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from backend.shared.chat_log_recorder import RAW_REASONING_KEY, capture_enabled as chat_log_capture_enabled
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.openrouter_client import sanitize_provider_error_text
+from backend.shared.prompt_cache import EPHEMERAL, PromptCachePlanner
 from backend.shared.subscription_providers.errors import (
     SubscriptionAuthError,
     SubscriptionContextLimitError,
@@ -610,6 +613,8 @@ class ClaudeMessagesWire:
         self._sdk_identity: Tuple[Any, ...] = ()
         # tool_use id -> the assistant turn's exact content blocks (memory only).
         self._tool_turns: "OrderedDict[str, List[Any]]" = OrderedDict()
+        # Claude keeps a stored start for five minutes after each use.
+        self._cache_planner = PromptCachePlanner(300)
         self._tool_definitions: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
     # --- SDK clients ---------------------------------------------------------------
@@ -854,10 +859,32 @@ class ClaudeMessagesWire:
                 for name in history_tools
             ]
             request["tool_choice"] = {"type": "none"}
-        if claude_tools or history_tools:
+        if claude_tools:
             # A tool loop resends a growing prefix; cache it instead of re-billing it.
-            request["cache_control"] = {"type": "ephemeral"}
+            # The closing request that offers no tools has no later request to read it.
+            request["cache_control"] = dict(EPHEMERAL)
         return request
+
+    def _mark_repeated_start(self, request: Dict[str, Any]) -> None:
+        """Mark the part of a plain prompt that recent calls already sent.
+
+        Storing costs extra, so the end of the prompt, which changes on every call,
+        is never marked. Tool loops are cached whole by ``build_request`` and keep
+        their blocks unchanged, which replayed thinking blocks depend on.
+        """
+        first_turn = request["messages"][0] if request["messages"] else None
+        if "tools" in request or first_turn is None or first_turn["role"] != "user":
+            return
+        blocks = first_turn["content"]
+        if len(blocks) != 1 or blocks[0].get("type") != "text":
+            return
+        namespace = repr((
+            request["model"], request.get("thinking"), request.get("output_config"), request.get("system"),
+        ))
+        # A follow-up turn repeats its first prompt once, which is not worth storing.
+        plan = self._cache_planner.plan(namespace, blocks[0]["text"], store=len(request["messages"]) == 1)
+        if plan is not None:
+            first_turn["content"] = plan.blocks(blocks[0]["text"], {"cache_control": dict(EPHEMERAL)})
 
     async def generate(
         self,
@@ -894,6 +921,7 @@ class ClaudeMessagesWire:
             "tool_choice": tool_choice,
         }
         request = self.build_request(**build)
+        self._mark_repeated_start(request)
         replaying = True
         max_retries = client.settings.max_retries
         for attempt in range(max_retries):

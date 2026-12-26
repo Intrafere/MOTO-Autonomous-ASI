@@ -424,13 +424,15 @@ class CompletionReviewerAgent:
                 original_assessment=original_assessment
             )
             from backend.shared.solution_path.integration import with_validator_hook
+            max_input_tokens = rag_config.get_available_input_tokens(self.context_window, self.max_output_tokens)
             prompt = with_validator_hook(
-                prompt, getattr(self, "solution_path_manager", None)
+                prompt,
+                getattr(self, "solution_path_manager", None),
+                max_input_tokens=max_input_tokens,
             )
             
             # Validate prompt size before sending
             prompt_tokens = count_tokens(prompt)
-            max_input_tokens = rag_config.get_available_input_tokens(self.context_window, self.max_output_tokens)
             
             if prompt_tokens > max_input_tokens:
                 logger.error(f"CompletionReviewer: Self-validation prompt ({prompt_tokens} tokens) exceeds input limit")

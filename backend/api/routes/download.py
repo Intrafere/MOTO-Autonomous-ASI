@@ -49,7 +49,7 @@ class PDFRequest(BaseModel):
 
 
 _ALLOWED_PDF_TAGS = {
-    "div", "span", "p", "br", "hr",
+    "div", "span", "p", "br", "hr", "pre", "code",
     "strong", "b", "em", "i", "u", "s", "sub", "sup", "small",
     "h1", "h2", "h3", "h4", "h5", "h6",
     "ul", "ol", "li", "dl", "dt", "dd",
@@ -294,6 +294,8 @@ html, body {{
 .latex-rendered-content pre {{
     background: #f5f5f5 !important;
     border-color: #ccc !important;
+    white-space: pre-wrap !important;
+    overflow-wrap: anywhere !important;
 }}
 
 .latex-table td, .latex-table th {{

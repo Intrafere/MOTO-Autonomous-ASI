@@ -20,6 +20,15 @@ from .models import PlanProposal, ReviewDecision, SolutionPlan
 CompletionCall = Callable[[list[dict[str, str]]], Awaitable[Any]]
 
 
+def _clear_note(proposal: PlanProposal) -> str:
+    if not proposal.clear:
+        return ""
+    return (
+        "THIS PROPOSAL ASKS TO CLEAR THE CURRENT PLAN: approve to leave the solution "
+        "path empty, or reject to keep the current plan.\n\n"
+    )
+
+
 def build_review_prompt(
     *,
     user_prompt: str,
@@ -46,6 +55,7 @@ def build_review_prompt(
         f"{extra_context}\n\n"
         "CURRENT PLAN:\n"
         f"{current_plan.model_dump_json(indent=2) if current_plan else 'None'}\n\n"
+        f"{_clear_note(proposal)}"
         "PROPOSAL:\n"
         f"{proposal.model_dump_json(indent=2)}"
     )
@@ -62,6 +72,7 @@ def compact_review_prompt(
     proposal_payload = {
         "proposal_id": proposal.proposal_id,
         "base_revision": proposal.base_revision,
+        "clear": proposal.clear,
         "main_route": proposal.main_route,
         "route": proposal.route.model_dump(mode="json"),
         "rationale": proposal.rationale,
@@ -87,6 +98,7 @@ def compact_review_prompt(
         f"USER PROMPT:\n{user_prompt}\n\n"
         f"{extra_context}\n\n"
         f"CURRENT PLAN:\n{json.dumps(plan_payload, ensure_ascii=False)}\n\n"
+        f"{_clear_note(proposal)}"
         f"PROPOSAL:\n{json.dumps(proposal_payload, ensure_ascii=False)}"
     )
 

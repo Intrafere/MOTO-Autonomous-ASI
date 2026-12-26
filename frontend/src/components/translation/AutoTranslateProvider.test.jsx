@@ -373,7 +373,7 @@ describe('AutoTranslateProvider', () => {
 
     emitSocket('translation_attempt_rejected', { activity_id: 'shared', round_index: 2 });
     emitSocket('translation_attempt_kept', { activity_id: 'kept', round_index: 3 });
-    emitSocket('translation_part_finalized', { activity_id: 'final', reason: 'kept_twice' });
+    emitSocket('translation_part_finalized', { activity_id: 'final', finalized_units: 2 });
     emitSocket('translation_repair_required', { activity_id: 'repair', reason: 'context_window' });
     emitSocket('provider_retry_cooldown', { activity_id: 'other-workflow', workflow_mode: 'autonomous' });
     emitSocket('provider_retry_cooldown', {
@@ -387,7 +387,7 @@ describe('AutoTranslateProvider', () => {
     expect(ids).toEqual(['hung', 'retry', 'repair', 'final', 'kept', 'shared', 'old']);
     expect(latest.recentActivity.find((item) => item.activity_id === 'final')).toMatchObject({
       event_type: 'translation_part_finalized',
-      reason: 'kept_twice',
+      finalized_units: 2,
     });
     expect(latest.recentActivity[1]).toMatchObject({ event_type: 'provider_retry_cooldown' });
     expect(ids.filter((id) => id === 'shared')).toHaveLength(1);

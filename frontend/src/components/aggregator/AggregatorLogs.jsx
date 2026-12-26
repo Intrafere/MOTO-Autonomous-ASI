@@ -86,7 +86,6 @@ const ASSISTANT_MEMORY_EVENTS = [
   'assistant_proof_pack_failed',
 ];
 const SOLUTION_PATH_EVENTS = [
-  'solution_path_activated',
   'solution_path_proposal_queued',
   'solution_path_proposal_reviewing',
   'solution_path_updated',

@@ -194,7 +194,8 @@ const TOP_P_EXPLORATION_URL = 'https://intrafere.com/structured-brainstorming-va
 const HOW_IT_WORKS = [
   {
     title: 'Translator',
-    text: 'A translator model works through each document one part at a time and can go back to correct earlier parts.',
+    text: 'A translator model reads the whole document and chooses which part to translate next. It can translate or '
+      + 'correct any earlier part again.',
   },
   {
     title: 'Validator',
@@ -631,6 +632,8 @@ function AutoTranslateDialog({
   const repairGuidance = isRepair ? repair?.guidance || '' : '';
   const repairRoute = isRepair ? repairRouteText(repair) : '';
   const bannerVariant = statusBannerVariant(state);
+  // Documents too large for a translator model wait alone while others keep translating.
+  const setAside = !isRepair && Array.isArray(status?.set_aside) ? status.set_aside : [];
   const modelsSaved = hasSavedTranslatorModels(savedSettings);
   const rolesSignature = savedRolesSignature(savedSettings);
   const batchChecked = batch.pending ?? Boolean(savedSettings?.batch_translation);
@@ -749,6 +752,19 @@ function AutoTranslateDialog({
               </button>
             )}
           </div>
+          {setAside.length > 0 && (
+            <div className="test-result-banner auto-translate-banner auto-translate-banner--warning">
+              {setAside.map((item) => (
+                <p key={`${item.doc_hash}:${item.language_key}`} className="auto-translate-banner__detail">
+                  {item.message}
+                </p>
+              ))}
+              <p className="auto-translate-banner__detail">{setAside[0].guidance}</p>
+              <button type="button" className="secondary auto-translate-banner__retry" onClick={() => runControl('retry')}>
+                Retry
+              </button>
+            </div>
+          )}
           {controlError && <p className="settings-error" role="alert">{controlError}</p>}
 
           <div className="auto-translate-options">

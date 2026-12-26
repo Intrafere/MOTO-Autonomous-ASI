@@ -119,6 +119,7 @@ from backend.shared.model_error_utils import (
     is_transient_model_call_error,
 )
 from backend.shared.path_safety import resolve_path_within_root, validate_single_path_component
+from backend.shared.openrouter_client import FreeModelExhaustedError
 from backend.shared.provider_errors import ProviderRepairRequiredError
 from backend.shared.provider_pause import is_provider_credit_pause_error
 from backend.shared.provider_route_identity import (
@@ -2708,6 +2709,32 @@ async def _run_manual_proof_check(
                         from_provider_pause=True,
                         route_identity=pause_route_identity,
                     )
+                    return "retry_same_round", None
+                if isinstance(exc, FreeModelExhaustedError):
+                    exhausted_identity = _manual_proof_route_identity(
+                        error=exc,
+                        source_type=request.source_type,
+                        role_config=role_config,
+                    )
+                    await api_client_manager.emit_and_wait_for_retry(
+                        {
+                            **exhausted_identity,
+                            "provider": "openrouter",
+                            "provider_label": "OpenRouter free models",
+                            "retry_attempt": max(1, run_control.snapshot.current_round),
+                            "retry_after_seconds": 120,
+                            "reason": "free_models_exhausted",
+                            "error_summary": str(exc),
+                            "source_type": request.source_type,
+                            "source_id": request.source_id,
+                            "proof_run_id": run_control.snapshot.proof_run_id,
+                        },
+                        role_id=exhausted_identity["role_id"],
+                        should_stop=run_control.stop_event.is_set,
+                        error=exc,
+                    )
+                    if run_control.stop_event.is_set():
+                        return "stopped", None
                     return "retry_same_round", None
                 if isinstance(exc, RetryableProviderError):
                     async def broadcast_retry_activity(

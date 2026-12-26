@@ -1,6 +1,6 @@
 """Shared durable solution-path planning primitives."""
 
-from .engine import MIN_ACCEPTANCES, ProposalReviewer, SolutionPathEngine
+from .engine import ProposalReviewer, SolutionPathEngine
 from .models import (
     AuditRecord,
     DurableSolutionPathState,
@@ -31,7 +31,6 @@ from .registry import (
 from .reviewer import build_review_prompt, compact_review_prompt, review_with_json_retry
 
 __all__ = [
-    "MIN_ACCEPTANCES",
     "AuditRecord",
     "DurableSolutionPathState",
     "PlanProposal",

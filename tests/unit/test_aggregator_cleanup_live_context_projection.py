@@ -192,3 +192,67 @@ async def test_cleanup_without_coordinator_strips_proof_appendix(monkeypatch, ca
     assert await agent.perform_cleanup_review() is None
     assert "appendix sentinel" not in captured["allocated"][0]
     assert "SUBMISSION #2 |" in captured["allocated"][0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"should_remove": "false", "reasoning": "a string is not a decision"},
+        {"should_remove": True, "reasoning": "no target"},
+        {"reasoning": "no decision"},
+    ],
+)
+async def test_unusable_cleanup_reply_is_not_a_no_removal_decision(monkeypatch, captured, payload):
+    _patch_completion(monkeypatch, captured, payload)
+    with pytest.raises(validator_module.ModelOutputContractError):
+        await _validator(captured["memory"]).perform_cleanup_review()
+    assert len(captured["prompts"]) == 2  # the review and its one bounded repair
+
+
+@pytest.mark.asyncio
+async def test_unusable_removal_validation_is_not_a_rejection(monkeypatch, captured):
+    _patch_completion(monkeypatch, captured, {"decision": "maybe"})
+    with pytest.raises(validator_module.ModelOutputContractError):
+        await _validator(captured["memory"]).validate_removal(3, "ordinary sentinel three", "redundant")
+
+
+@pytest.mark.asyncio
+async def test_cleanup_reply_is_used_after_one_repair(monkeypatch, captured):
+    replies = iter([{"should_remove": "no"}, {"should_remove": False, "reasoning": "all useful"}])
+
+    async def generate_completion(**kwargs):
+        return _response(next(replies))
+
+    monkeypatch.setattr(
+        validator_module.api_client_manager, "generate_completion", generate_completion
+    )
+    assert await _validator(captured["memory"]).perform_cleanup_review() is None
+
+
+@pytest.mark.asyncio
+async def test_coordinator_reports_an_unusable_cleanup_reply_as_operational(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from backend.aggregator.core.coordinator import Coordinator
+    from backend.autonomous.agents import output_contract
+
+    report = AsyncMock()
+    monkeypatch.setattr(output_contract, "report_model_output_contract_failure", report)
+    coordinator = Coordinator()
+    coordinator._broadcast = AsyncMock()
+    coordinator.validator = type("Validator", (), {
+        "role_id": "aggregator_validator",
+        "model_name": "fake-model",
+        "perform_cleanup_review": AsyncMock(
+            side_effect=validator_module.ModelOutputContractError("The reply was empty")
+        ),
+    })()
+
+    await coordinator._perform_cleanup_review()
+
+    report.assert_awaited_once()
+    events = {call.args[0]: call.args[1] for call in coordinator._broadcast.await_args_list}
+    assert "cleanup_review_error" not in events
+    assert events["cleanup_review_complete"]["reason"] == "Validator reply could not be used"
+    assert events["cleanup_review_complete"]["removal_proposed"] is False

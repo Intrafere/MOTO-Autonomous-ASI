@@ -5,7 +5,11 @@ import {
   appendUniqueActivityEvents,
   hasRecentActivityDuplicate,
 } from '../utils/activityNormalization';
-import { compactLiveActivityEvent, MAX_LIVE_ACTIVITY_EVENTS } from '../utils/liveActivityPersistence';
+import {
+  compactLiveActivityEvent,
+  MAX_LIVE_ACTIVITY_EVENTS,
+  selectModelOutputNormalizedActivity,
+} from '../utils/liveActivityPersistence';
 
 // A stored manual proof check retry row on an Autonomous source, as recovery returns it.
 const retryNotification = (attempt) => ({
@@ -88,6 +92,20 @@ describe('provider activity recovery hydration', () => {
 
     expect(scoped.feed).toBe('autonomous');
     expect(scoped.event.message).toBe(message);
+  });
+
+  test('a Wolfram Alpha row goes only to the feed that owns the workflow', () => {
+    const row = (workflowMode) => buildScopedProviderActivity({
+      event_id: 'wolfram_tool_used:agg_sub1_001:abc',
+      event_type: 'wolfram_tool_used',
+      role_id: 'aggregator_submitter_1',
+      workflow_mode: workflowMode,
+      message: 'Wolfram Alpha: the model checked 2 calculations for this answer.',
+    });
+    expect(row('aggregator').feed).toBe('aggregator');
+    expect(row('autonomous').feed).toBe('autonomous');
+    expect(row('aggregator').event.message).toBe('Wolfram Alpha: the model checked 2 calculations for this answer.');
+    expect(selectModelOutputNormalizedActivity([row('aggregator').event])).toHaveLength(1);
   });
 
   test('a replayed row older than the recent window is not appended again', () => {

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from typing import Iterable, List, Optional, Sequence
 
+from backend.shared.solution_path.evidence import evidence_instruction
+
 # ---------------------------------------------------------------------------
 # Shared blocks
 # ---------------------------------------------------------------------------
@@ -157,6 +159,9 @@ You may also ask MOTO to change how models are called. Request only what the sit
 - "reset_provider_exhaustion" - clear credit or usage-limit exhaustion flags so roles try their configured providers again, when a provider limit has likely reset.
 MOTO applies a route change only when it is allowed and safe; it never invents one for you.
 
+PROGRESSIVE SOLUTION PATH (optional, any decision):
+The snapshot shows the session's advisory Progressive Solution Path, or that it is empty. You MAY include `solution_path_update` in a decide response to propose an initial path, a material revision (a stronger route, evidence that requires a substantial change, or a completed meaningful step), or clearing a path that no longer serves the original goal. Do not propose small nuances or wording changes. Its compact shape is `"solution_path_update":{{"main_route":"non-empty distilled overall route","route":{{"ordering":"ordered|parallel|mixed","steps":[...]}},"rationale":"optional"}}`; to clear, send `"solution_path_update":{{"clear":true,"rationale":"why"}}`. Main Submitter 1 reviews every proposal before it changes the path; with rescope_prompt or new_session it is reviewed in the next episode. Omit the field otherwise. It never changes your decision. {evidence_instruction()}
+
 BROWSING (only when the snapshot is not enough):
 - The snapshot lists every paper [P:id], brainstorm topic [B:id], and proof [F:id] by ID with a short summary. Items whose full text is not shown can be opened.
 - To browse, respond with "action": "browse" and either expand_items (IDs to read in full, most useful first) or retrieval_queries (short search questions answered from the full research text), or both. MOTO adds what it finds to your next prompt and asks you again.
@@ -216,6 +221,7 @@ FIELD REQUIREMENTS:
 - carry_forward: at most {carry_forward_max_words} words
 - route_changes: [] or values from this list only: {", ".join(DIRECTOR_ROUTE_CHANGES)}
 - progress_assessment and reasoning: ALWAYS required
+- solution_path_update (decide): OPTIONAL extra field; omit it unless you propose a Progressive Solution Path change
 
 EXAMPLE (keep going - engineering goal):
 {{

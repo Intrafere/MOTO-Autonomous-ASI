@@ -1037,6 +1037,34 @@ class AutonomousDirector:
             and int(item.get("episode") or 0) < current
         ]
 
+    async def carry_over_solution_plan(self) -> Any:
+        """The newest earlier episode's approved Progressive Solution Path, or None.
+
+        A new episode starts a new session, which owns a new, empty path. The path
+        is about the goal, so the newest non-empty one is carried into it.
+        """
+        from backend.shared.solution_path.models import DurableSolutionPathState
+
+        if not self.owns_run:
+            return None
+        root = Path(system_config.data_dir) / "solution_paths"
+
+        def read(session_id: str) -> Any:
+            if Path(session_id).name != session_id:
+                return None
+            try:
+                text = (root / session_id / "solution_path_state.json").read_text(encoding="utf-8")
+                plan = DurableSolutionPathState.model_validate_json(text).plan
+            except (OSError, ValueError):
+                return None
+            return plan if plan is not None and not plan.is_empty else None
+
+        for item in reversed(self.earlier_episode_sessions()):
+            plan = await asyncio.to_thread(read, str(item.get("session_id") or ""))
+            if plan is not None:
+                return plan
+        return None
+
     async def _carry_session_proofs(self) -> None:
         """Keep the retiring session's verified proof statements for later episodes' solved bar."""
         state = self._ensure_loaded()
@@ -1170,7 +1198,10 @@ class AutonomousDirector:
                     or bool(state.get("user_allowed_proofs")),
                     run_id=str(context.get("run_id") or ""),
                     current_topic_id=context.get("current_topic_id"),
-                    extra_blocks=await self._extra_blocks(kind),
+                    extra_blocks=[
+                        *await self._extra_blocks(kind),
+                        self._solution_path_block(),
+                    ],
                     earlier_proofs=list(state.get("earlier_proofs") or []),
                     earlier_episodes=self.earlier_episode_sessions(),
                 )
@@ -1203,6 +1234,12 @@ class AutonomousDirector:
             }
             state["last_review_at"] = entry["at"]
             await self._apply_route_changes_now(decision.route_changes)
+            if decision.solution_path_update is not None:
+                entry["solution_path_proposed"] = True
+                await self._propose_solution_path(
+                    decision.solution_path_update,
+                    defer=not in_run or decision.decision in {"rescope_prompt", "new_session"},
+                )
             outcome: Dict[str, Any] = {"action": "continue"}
             if decision.decision in {"rescope_prompt", "new_session"}:
                 if in_run:
@@ -1254,6 +1291,60 @@ class AutonomousDirector:
         except Exception:
             return []
         return [f"TIER 3 FINAL ANSWER JUST WRITTEN BY THE SESSION:\n{text}"] if text else []
+
+    @staticmethod
+    def _solution_path_block() -> str:
+        """The current session's approved Progressive Solution Path, for the decision only.
+
+        Advisory context, never evidence: it is left out of the candidate solution,
+        the verifier, and the adversarial check.
+        """
+        try:
+            from backend.autonomous.core.autonomous_coordinator import autonomous_coordinator
+            from backend.shared.solution_path.integration import advisory_plan_block
+
+            return advisory_plan_block(autonomous_coordinator.solution_path_manager).strip()
+        except Exception:
+            logger.exception("Director could not read the Progressive Solution Path")
+            return ""
+
+    async def _propose_solution_path(self, update: Dict[str, Any], *, defer: bool) -> None:
+        """Queue the Director's path proposal for the usual Main Submitter 1 review.
+
+        ``defer`` keeps the proposal for the next run: a new-episode decision
+        belongs to that episode's session, and after a run has ended its own
+        path manager is already stopped.
+        """
+        state = self._ensure_loaded()
+        if not defer:
+            try:
+                from backend.autonomous.core.autonomous_coordinator import autonomous_coordinator
+                from backend.shared.solution_path.integration import enqueue_optional_update
+
+                manager = autonomous_coordinator.solution_path_manager
+                if manager is not None:
+                    await enqueue_optional_update(
+                        {"solution_path_update": update},
+                        manager,
+                        proposer_role="director",
+                        source_phase="director_review",
+                    )
+                    return
+            except Exception:
+                logger.exception("Director could not queue its solution path proposal")
+                return
+        state["pending_solution_path_update"] = update
+
+    def take_pending_solution_path_update(self) -> Optional[Dict[str, Any]]:
+        """Hand a waiting Director path proposal to the session that just started."""
+        if not self.owns_run:
+            return None
+        state = self._ensure_loaded()
+        update = state.pop("pending_solution_path_update", None)
+        if update is None:
+            return None
+        self._save()
+        return update if isinstance(update, dict) else None
 
     async def _apply_route_changes_now(self, changes: List[str]) -> None:
         state = self._ensure_loaded()

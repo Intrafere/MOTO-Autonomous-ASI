@@ -269,6 +269,11 @@ class SharedTrainingMemory:
         
         return insights
     
+    def parse_submission_contents(self, file_text: str) -> List[str]:
+        """Return each accepted submission's own text from a saved database file."""
+        content, _ = self._split_proof_appendix(file_text)
+        return [insight['content'] for insight in self._parse_formatted_file(content)]
+
     async def add_accepted_submission(self, submission_content: str) -> None:
         """
         Add an accepted submission to shared training.
@@ -464,11 +469,6 @@ class SharedTrainingMemory:
         """Get number of insights in shared training."""
         async with self._lock:
             return len(self.insights)
-    
-    async def get_new_submissions_since_last_rag(self) -> List[Dict[str, str]]:
-        """Get submissions that haven't been RAG'd yet."""
-        async with self._lock:
-            return self.insights[self.last_ragged_submission_count:]
     
     async def mark_submissions_ragged(self, up_to_count: int) -> None:
         """Mark submissions as RAG'd up to specified count."""

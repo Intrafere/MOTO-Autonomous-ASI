@@ -21,7 +21,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from datetime import datetime
-import hashlib
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -29,6 +28,7 @@ import httpx
 
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.openrouter_client import sanitize_provider_error_text
+from backend.shared.prompt_cache import prompt_cache_key
 from backend.shared.subscription_providers.errors import (
     SubscriptionContextLimitError,
     SubscriptionEntitlementError,
@@ -176,8 +176,7 @@ class KimiCodeProfile(ApiKeyProviderProfile):
 
     @staticmethod
     def cache_key_for_scope(cache_scope: str) -> str:
-        digest = hashlib.sha256(f"{_CACHE_KEY_DOMAIN}\0{cache_scope}".encode("utf-8")).hexdigest()
-        return f"moto-{digest[:32]}"
+        return prompt_cache_key(_CACHE_KEY_DOMAIN, cache_scope)
 
     def apply_reasoning(self, payload: Dict[str, Any], effort: Optional[str], *, model: str, wire: str) -> None:
         if effort == "none":

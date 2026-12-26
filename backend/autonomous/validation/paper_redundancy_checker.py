@@ -11,6 +11,7 @@ import logging
 from typing import Optional, Dict, Any, List, Callable
 
 from backend.shared.api_client_manager import RetryableProviderError, api_client_manager
+from backend.shared.config import rag_config
 from backend.shared.openrouter_client import FreeModelExhaustedError
 from backend.shared.json_parser import parse_json
 from backend.shared.response_extraction import extract_message_text
@@ -82,7 +83,15 @@ class PaperRedundancyChecker:
             )
             from backend.shared.solution_path.integration import with_validator_hook
             prompt = with_validator_hook(
-                prompt, getattr(self, "solution_path_manager", None)
+                prompt,
+                getattr(self, "solution_path_manager", None),
+                max_input_tokens=(
+                    rag_config.get_available_input_tokens(
+                        self.context_window, self.max_output_tokens
+                    )
+                    if self.context_window
+                    else None
+                ),
             )
             
             # Generate task ID for tracking

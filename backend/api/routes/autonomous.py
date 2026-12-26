@@ -2649,7 +2649,7 @@ async def _delete_session_brainstorm(session_id: str, paths: Dict[str, Path], to
 @router.delete("/brainstorm/{topic_id}")
 async def delete_brainstorm(topic_id: str, confirm: bool = False, session_id: str = ""):
     """
-    Delete a brainstorm and optionally all its associated papers.
+    Delete a brainstorm. Papers written from it stay in the library.
     
     Query params:
         confirm: Must be True to execute deletion (safety check)

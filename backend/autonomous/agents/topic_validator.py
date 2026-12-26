@@ -144,13 +144,15 @@ class TopicValidatorAgent:
                 papers_summary=papers_summary,
                 proposed_action=proposed_action
             )
+        max_input_tokens = self._calculate_max_input_tokens()
         prompt = with_validator_hook(
-            prompt, getattr(self, "solution_path_manager", None)
+            prompt,
+            getattr(self, "solution_path_manager", None),
+            max_input_tokens=max_input_tokens,
         )
 
         # Validate prompt size
         prompt_tokens = count_tokens(prompt)
-        max_input_tokens = self._calculate_max_input_tokens()
 
         if prompt_tokens > max_input_tokens:
             if override_prompt:
@@ -174,7 +176,9 @@ class TopicValidatorAgent:
                 proposed_action=proposed_action
             )
             prompt = with_validator_hook(
-                prompt, getattr(self, "solution_path_manager", None)
+                prompt,
+                getattr(self, "solution_path_manager", None),
+                max_input_tokens=max_input_tokens,
             )
 
             prompt_tokens = count_tokens(prompt)

@@ -64,7 +64,9 @@ from backend.compiler.memory.paper_memory import (
     PAPER_ANCHOR,
     ABSTRACT_PLACEHOLDER,
     INTRO_PLACEHOLDER,
-    CONCLUSION_PLACEHOLDER
+    CONCLUSION_PLACEHOLDER,
+    is_section_written,
+    remove_section_placeholder,
 )
 from backend.compiler.memory.compiler_rejection_log import compiler_rejection_log
 from backend.compiler.memory.critique_memory import critique_memory
@@ -139,6 +141,9 @@ def _classify_submitter_error(err: BaseException) -> tuple[str, str]:
 
     if isinstance(err, OpenRouterInvalidResponseError):
         return ("API transport error", "API transport error")
+
+    if isinstance(err, ProviderContextLengthError):
+        return ("Context overflow", "Context overflow")
 
     if (
         "prompt too large" in msg_lower
@@ -219,15 +224,11 @@ class CompilerCoordinator:
         self.paper_version = 1  # Track version number
         self.paper_title: Optional[str] = None  # Track current paper title
         
-        # Aggregator monitoring for incremental re-RAG
-        self.aggregator_acceptances_last_rag = 0
-        
         # WebSocket broadcaster
         self.websocket_broadcaster: Optional[Callable] = None
-        
+
         # Main loop task
         self._main_task: Optional[asyncio.Task] = None
-        self._aggregator_monitor_task: Optional[asyncio.Task] = None
         
         # Per-paper model tracking for manual mode (Part 2)
         self._paper_model_tracker: Optional[PaperModelTracker] = None
@@ -401,7 +402,6 @@ class CompilerCoordinator:
         self.minuscule_edit_count = 0
         self.construction_cycle_count = 0
         self.rigor_cycle_active = False
-        self.aggregator_acceptances_last_rag = 0
         
         # Initialize memory
         await outline_memory.initialize()
@@ -597,8 +597,9 @@ class CompilerCoordinator:
         )
         
         # Initialize per-paper model tracking (for manual Part 2 mode)
-        # Only set up tracking if NOT in autonomous mode (autonomous coordinator handles its own tracking)
-        if not self.autonomous_mode:
+        # An autonomous-owned compiler never replaces its parent's own tracking callback.
+        # Autonomous mode itself is only enabled after this method returns.
+        if not (self.autonomous_mode or autonomous_proof_owner):
             self._paper_model_tracker = PaperModelTracker(
                 user_prompt=compiler_prompt,
                 paper_title=compiler_prompt  # Initial title is the compiler prompt
@@ -845,20 +846,13 @@ class CompilerCoordinator:
             await self.refresh_workflow_predictions()
             self._main_task = asyncio.create_task(self._main_workflow())
 
-            if not self.autonomous_mode:
-                self._aggregator_monitor_task = asyncio.create_task(self._monitor_aggregator_for_rerag())
-            else:
-                self._aggregator_monitor_task = None
-
             await self._broadcast("compiler_started", {"message": "Compiler started"})
             logger.info("Compiler started successfully")
         except BaseException:
             self.is_running = False
-            for task in (self._main_task, self._aggregator_monitor_task):
-                if task and not task.done():
-                    await _cancel_and_drain_task(task)
+            if self._main_task and not self._main_task.done():
+                await _cancel_and_drain_task(self._main_task)
             self._main_task = None
-            self._aggregator_monitor_task = None
             raise
 
     async def _load_rigor_source_material_context(self) -> tuple[str, str]:
@@ -892,11 +886,8 @@ class CompilerCoordinator:
     
     async def stop(self) -> None:
         """Stop the compiler system."""
-        tasks_alive = any(
-            task is not None and not task.done()
-            for task in (self._main_task, self._aggregator_monitor_task)
-        )
-        if not self.is_running and not tasks_alive:
+        task_alive = self._main_task is not None and not self._main_task.done()
+        if not self.is_running and not task_alive:
             self._notify_top_level_terminal()
             return
         
@@ -912,11 +903,7 @@ class CompilerCoordinator:
         if self._main_task:
             await _cancel_and_drain_task(self._main_task)
         self._main_task = None
-        
-        if self._aggregator_monitor_task:
-            await _cancel_and_drain_task(self._aggregator_monitor_task)
-        self._aggregator_monitor_task = None
-        
+
         await self._broadcast("compiler_stopped", {"message": "Compiler stopped"})
         logger.info("Compiler stopped")
         self._notify_top_level_terminal()
@@ -1301,6 +1288,24 @@ class CompilerCoordinator:
                 return
             await self._handle_context_overflow(e, role_id="compiler_rigor")
         except Exception as e:
+            if self.is_running and is_transient_model_call_error(e):
+                # A transient failure the router raised without a typed error.
+                logger.warning("Compiler paused for transient provider failure: %s", e)
+                await api_client_manager.wait_for_retryable_provider_error(
+                    RetryableProviderError(
+                        provider="unknown",
+                        provider_label="Compiler model provider",
+                        role_id="compiler",
+                        model="",
+                        reason="transient_provider_error",
+                        message=str(e),
+                    ),
+                    role_id="compiler",
+                    should_stop=lambda: not self.is_running,
+                )
+                if self.is_running:
+                    self._main_task = asyncio.create_task(self._main_workflow())
+                return
             logger.error(f"Compiler workflow error: {e}", exc_info=True)
             self.is_running = False
             await self._broadcast("compiler_error", {
@@ -2114,50 +2119,9 @@ INVALID:
                 current_paper = await paper_memory.get_paper()
                 
                 # Check if required sections exist using flexible patterns
-                # CRITICAL: Must distinguish between real content and fake placeholders inserted by model
-                def has_real_section_content(section_pattern: str, paper_text: str) -> bool:
-                    """Check if section exists with real content, not just fake placeholder text."""
-                    match = re.search(section_pattern, paper_text, re.IGNORECASE | re.MULTILINE)
-                    if not match:
-                        return False
-                    
-                    # Get sample for keyword detection (300 chars)
-                    after_header_sample = paper_text[match.end():match.end() + 300].strip()
-                    
-                    # Get FULL content length to check if substantial
-                    full_content_after = paper_text[match.end():].strip()
-                    
-                    fake_placeholder_indicators = [
-                        'will be replaced',
-                        'to be written', 
-                        'placeholder',
-                        'this placeholder'
-                    ]
-                    has_placeholder_keywords = any(phrase in after_header_sample.lower() for phrase in fake_placeholder_indicators)
-                    
-                    # Decision logic:
-                    # - If FULL content >300 chars: REAL (substantial, keywords don't matter)
-                    # - If <300 chars WITH keywords: FAKE (short placeholder-style)
-                    # - If <300 chars NO keywords: REAL if >50 chars
-                    if len(full_content_after) > 300:
-                        return True  # Substantial content is always real
-                    elif has_placeholder_keywords:
-                        return False  # Short with keywords = fake
-                    else:
-                        return len(after_header_sample) > 50  # No keywords, check substance
-                
-                has_conclusion = has_real_section_content(
-                    r"(?:^|\n)\s*(?:#+\s*)?(?:[IVXLCDM]+\.?\s*)?(?:Conclusion|Summary|Discussion|Final\s*Remarks|Concluding\s*Remarks)",
-                    current_paper
-                )
-                has_introduction = has_real_section_content(
-                    r"(?:^|\n)\s*(?:#+\s*)?(?:I\.?\s*)?Introduction",
-                    current_paper
-                )
-                has_abstract = has_real_section_content(
-                    r"(?:^|\n)\s*(?:#+\s*)?\*{0,2}Abstract\*{0,2}",
-                    current_paper
-                )
+                has_conclusion = is_section_written("conclusion", current_paper)
+                has_introduction = is_section_written("introduction", current_paper)
+                has_abstract = is_section_written("abstract", current_paper)
                 
                 logger.debug(f"Phase: {self.autonomous_section_phase}, has_conclusion={has_conclusion}, has_introduction={has_introduction}, has_abstract={has_abstract}")
                 
@@ -2236,26 +2200,17 @@ INVALID:
                 missing_section = ""
                 
                 if current_phase == "conclusion":
-                    has_conclusion = bool(re.search(
-                        r"(?:^|\n)\s*(?:#+\s*)?(?:[IVXLCDM]+\.?\s*)?(?:Conclusion|Summary|Discussion|Final\s*Remarks|Concluding\s*Remarks)",
-                        current_paper, re.IGNORECASE | re.MULTILINE
-                    ))
+                    has_conclusion = is_section_written("conclusion", current_paper)
                     if not has_conclusion:
                         phase_content_exists = False
                         missing_section = "Conclusion"
                 elif current_phase == "introduction":
-                    has_introduction = bool(re.search(
-                        r"(?:^|\n)\s*(?:#+\s*)?(?:I\.?\s*)?Introduction",
-                        current_paper, re.IGNORECASE | re.MULTILINE
-                    ))
+                    has_introduction = is_section_written("introduction", current_paper)
                     if not has_introduction:
                         phase_content_exists = False
                         missing_section = "Introduction"
                 elif current_phase == "abstract":
-                    has_abstract = bool(re.search(
-                        r"(?:^|\n)\s*(?:#+\s*)?\*{0,2}Abstract\*{0,2}",
-                        current_paper, re.IGNORECASE | re.MULTILINE
-                    ))
+                    has_abstract = is_section_written("abstract", current_paper)
                     if not has_abstract:
                         phase_content_exists = False
                         missing_section = "Abstract"
@@ -2385,6 +2340,16 @@ INVALID:
                             section_phase.capitalize(),
                         )
                     updated_paper = self._apply_edit(current_paper, submission)
+                    if (
+                        updated_paper is not None
+                        and phase_placeholder in updated_paper
+                        and submission.operation in ("replace", "insert_after")
+                        and is_section_written(section_phase, submission.new_string or "")
+                    ):
+                        # The edit wrote this phase's section itself. While the placeholder
+                        # stays, only a plain heading counts as that section, so a heading
+                        # such as "Concluding Remarks" would never complete the phase.
+                        updated_paper = remove_section_placeholder(updated_paper, phase_placeholder)
             else:
                 # Body section or no phase - use standard _apply_edit
                 updated_paper = self._apply_edit(current_paper, submission)
@@ -2548,15 +2513,24 @@ INVALID:
                 if success:
                     logger.info(f"Retroactive brainstorm {action} accepted and applied for topic {topic_id}")
                     
-                    # Refresh RAG with updated brainstorm content
+                    # Refresh RAG from the same model-context projection the compiler
+                    # loaded at start: no proof appendix and no pruned inline proof.
                     try:
-                        db_path = brainstorm_memory.get_database_path(topic_id)
                         from backend.aggregator.core.rag_manager import rag_manager
-                        await rag_manager.add_document(
-                            db_path,
-                            chunk_sizes=[512],
-                            is_user_file=True
+                        source_name = f"brainstorm_{topic_id}.txt"
+                        updated_content = await brainstorm_memory.get_model_context_content(
+                            topic_id,
+                            proof_database=proof_database,
+                            requesting_run_id=self.proof_context_requesting_run_id,
                         )
+                        await rag_manager.remove_document(source_name)
+                        if updated_content:
+                            await rag_manager.add_text(
+                                updated_content,
+                                source_name,
+                                chunk_sizes=[512],
+                                is_permanent=True,
+                            )
                         logger.info("RAG refreshed with updated brainstorm content")
                     except Exception as e:
                         logger.error(f"Failed to refresh RAG after brainstorm {action}: {e}")
@@ -2701,6 +2675,32 @@ INVALID:
             "protected_lean_proof": True,
         })
     
+    async def _reject_unusable_writer_reply(
+        self, mode: str, error: Exception, **details: Any
+    ) -> None:
+        """Return an unusable Writing Submitter reply to its own feedback.
+
+        The model did not say that nothing was needed, so this is never a decline.
+        """
+        reason = f"Submitter error: {error}"
+        await compiler_rejection_log.add_rejection(
+            CompilerValidationResult(
+                submission_id=str(uuid.uuid4()),
+                decision="reject",
+                reasoning=reason,
+                summary=reason[:750],
+                validation_stage="internal_error",
+            ),
+            mode,
+            "",
+        )
+        await self._broadcast("compiler_rejection", {
+            "mode": mode,
+            "reasoning": reason,
+            "validation_stage": "internal_error",
+            **details,
+        })
+
     async def _submit_and_validate_outline_update(self) -> bool:
         """Submit and validate outline update. Returns True if accepted."""
         self.current_mode = "outline_update"
@@ -2713,8 +2713,12 @@ INVALID:
                 await self._handle_context_overflow(e, role_id="compiler_writer", mode="outline_update")
                 return False
             logger.error(f"Outline update submission failed with error: {e} - skipping this cycle")
+            self.outline_rejections += 1
+            await self._reject_unusable_writer_reply("outline_update", e)
             return False
         except Exception as e:
+            if api_client_manager.is_provider_failure(e):
+                raise
             logger.error(f"Outline update submission failed with error: {e} - skipping this cycle")
             return False
         
@@ -2840,6 +2844,10 @@ INVALID:
                 await self._handle_context_overflow(e, role_id="compiler_writer", mode="review")
                 return False
             logger.error(f"{review_label.capitalize()} {label.lower()}: {e}")
+            if isinstance(e, ModelOutputContractError):
+                self.review_rejections += 1
+                await self._reject_unusable_writer_reply("review", e, review_focus=review_focus)
+                return False
             self.review_declines += 1
             await compiler_rejection_log.add_decline("review", f"{reason_prefix}: {e}")
             await self._broadcast("compiler_decline", {
@@ -4163,7 +4171,13 @@ INVALID:
             
             prompt = ''.join(parts)
             from backend.shared.solution_path.integration import with_validator_hook
-            prompt = with_validator_hook(prompt, self.solution_path_manager)
+            prompt = with_validator_hook(
+                prompt,
+                self.solution_path_manager,
+                max_input_tokens=rag_config.get_available_input_tokens(
+                    self.validator_context_window, self.validator_max_tokens
+                ),
+            )
             
             # Generate task ID
             task_id = self.critique_submitter.next_critique_task_id("critique_val")
@@ -4322,7 +4336,13 @@ INVALID:
             
             prompt = ''.join(parts)
             from backend.shared.solution_path.integration import with_validator_hook
-            prompt = with_validator_hook(prompt, self.solution_path_manager)
+            prompt = with_validator_hook(
+                prompt,
+                self.solution_path_manager,
+                max_input_tokens=rag_config.get_available_input_tokens(
+                    self.validator_context_window, self.validator_max_tokens
+                ),
+            )
             
             # Call validator
             task_id = self.critique_submitter.next_critique_task_id("critique_cleanup")
@@ -4465,46 +4485,6 @@ INVALID:
         # The _end_critique_phase already transitions to conclusion.
         logger.info("Transitioning to CONCLUSION phase (body accepted as-is)")
 
-    async def _monitor_aggregator_for_rerag(self) -> None:
-        """Monitor aggregator acceptances and trigger incremental re-RAG every 10."""
-        logger.info("Aggregator monitoring started - will check for new acceptances every 30 seconds")
-        
-        try:
-            while self.is_running:
-                try:
-                    # Import here to avoid circular dependency
-                    from backend.aggregator.memory.shared_training import shared_training_memory
-                    
-                    current_count = await shared_training_memory.get_insights_count()
-                    
-                    # Check if we have 10+ new acceptances
-                    if current_count >= self.aggregator_acceptances_last_rag + 10:
-                        logger.info(
-                            f"Aggregator monitoring: Detected {current_count - self.aggregator_acceptances_last_rag} "
-                            f"new acceptances (threshold: 10). Triggering incremental re-RAG..."
-                        )
-                        
-                        # Trigger incremental re-RAG
-                        await compiler_rag_manager.incremental_rerag_aggregator_database()
-                        
-                        # Update counter
-                        self.aggregator_acceptances_last_rag = current_count
-                        
-                        await self._broadcast("aggregator_rerag_complete", {
-                            "total_acceptances": current_count,
-                            "last_rag_at": self.aggregator_acceptances_last_rag
-                        })
-                    
-                    await asyncio.sleep(30)  # Check every 30 seconds
-                    
-                except Exception as e:
-                    logger.error(f"Aggregator monitoring error: {e}", exc_info=True)
-                    await asyncio.sleep(30)
-        
-        except asyncio.CancelledError:
-            logger.info("Aggregator monitoring stopped")
-            raise
-    
     async def _check_phase_transition(self, section_complete: bool = False) -> bool:
         """
         Check if current phase is complete and transition to next phase.
@@ -4546,10 +4526,7 @@ INVALID:
         elif current_phase == "conclusion":
             # VERIFY CONCLUSION ACTUALLY EXISTS BEFORE TRANSITIONING
             current_paper = await paper_memory.get_paper()
-            has_conclusion = bool(re.search(
-                r"(?:^|\n)\s*(?:(?:#+\s*)?(?:[IVXLCDM]+\.?\s*)?(?:Conclusion|Summary|Discussion|Final\s*Remarks|Concluding\s*Remarks)|\\(?:section|chapter)\*?\{(?:Conclusion|Summary|Discussion|Final\s*Remarks|Concluding\s*Remarks)\})",
-                current_paper, re.IGNORECASE | re.MULTILINE
-            ))
+            has_conclusion = is_section_written("conclusion", current_paper)
             
             if not has_conclusion:
                 logger.error("Cannot transition from conclusion phase: No Conclusion section found in paper")
@@ -4568,10 +4545,7 @@ INVALID:
         elif current_phase == "introduction":
             # VERIFY INTRODUCTION ACTUALLY EXISTS BEFORE TRANSITIONING
             current_paper = await paper_memory.get_paper()
-            has_introduction = bool(re.search(
-                r"(?:^|\n)\s*(?:(?:#+\s*)?(?:I\.?\s*)?Introduction|\\(?:section|chapter)\*?\{(?:I\.?\s*)?Introduction\})",
-                current_paper, re.IGNORECASE | re.MULTILINE
-            ))
+            has_introduction = is_section_written("introduction", current_paper)
             
             if not has_introduction:
                 logger.error("Cannot transition from introduction phase: No Introduction section found in paper")
@@ -4594,21 +4568,14 @@ INVALID:
             # VERIFY THE COMPLETE REQUIRED STRUCTURE BEFORE MARKING PAPER COMPLETE.
             # This flag is the authoritative parent-facing completion signal.
             current_paper = await paper_memory.get_paper()
-            has_abstract = bool(re.search(
-                r"(?:^|\n)\s*(?:(?:#+\s*)?\*{0,2}Abstract\*{0,2}|\\(?:section|chapter)\*?\{Abstract\}|\\begin\{abstract\})",
-                current_paper, re.IGNORECASE | re.MULTILINE
-            ))
-            has_introduction = bool(re.search(
-                r"(?:^|\n)\s*(?:(?:#+\s*)?(?:I\.?\s*)?Introduction|\\(?:section|chapter)\*?\{(?:I\.?\s*)?Introduction\})",
-                current_paper, re.IGNORECASE | re.MULTILINE
-            ))
-            has_conclusion = bool(re.search(
-                r"(?:^|\n)\s*(?:(?:#+\s*)?(?:[IVXLCDM]+\.?\s*)?(?:Conclusion|Summary|Discussion|Final\s*Remarks|Concluding\s*Remarks)|\\(?:section|chapter)\*?\{(?:Conclusion|Summary|Discussion|Final\s*Remarks|Concluding\s*Remarks)\})",
-                current_paper, re.IGNORECASE | re.MULTILINE
-            ))
+            has_abstract = is_section_written("abstract", current_paper)
+            has_introduction = is_section_written("introduction", current_paper)
+            has_conclusion = is_section_written("conclusion", current_paper)
             has_body = bool(re.search(
                 r"(?:^|\n)\s*(?:#+\s*)?(?:II|III|IV|V|VI|VII|VIII|IX|X)\.?\s+"
-                r"(?!(?:Conclusion|Summary|Discussion|Final\s*Remarks|Concluding\s*Remarks)\b)\S",
+                r"(?!(?:Conclusion|Summary|Discussion|Final\s*Remarks|Concluding\s*Remarks)\b)\S"
+                r"|\\(?:section|chapter)\*?\{(?!\s*(?:[IVXLCDM]+\.?\s*)?(?:Abstract|Introduction|Conclusion|Summary|"
+                r"Discussion|Final\s*Remarks|Concluding\s*Remarks)\b)",
                 current_paper, re.IGNORECASE | re.MULTILINE
             ))
             has_placeholder = any(marker in current_paper for marker in (

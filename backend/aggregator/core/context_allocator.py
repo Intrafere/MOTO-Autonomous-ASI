@@ -170,7 +170,8 @@ class ContextAllocator:
         user_files_content: Dict[str, str],
         chunk_size: int,
         context_window: int = None,
-        max_output_tokens: int = None
+        max_output_tokens: int = None,
+        completion_review_content: str = "",
     ) -> Dict[str, any]:
         """
         Allocate context for a submitter.
@@ -179,8 +180,9 @@ class ContextAllocator:
         1. User prompt (ALWAYS direct inject - added by prompt builder)
         2. JSON schema (ALWAYS direct inject - added by prompt builder)
         3. System prompt (ALWAYS direct inject - added by prompt builder)
-        4. Caller-selected rejection logs are reserved first and remain direct
-           or fail allocation (optional blocks never crowd them out)
+        4. Caller-selected rejection logs and completion-review feedback are
+           reserved first and remain direct or fail allocation (optional blocks
+           never crowd them out)
         5. Shared training → RAG if needed
         6. Local training → RAG if needed
         7. User files → RAG only if absolutely necessary
@@ -264,6 +266,20 @@ class ContextAllocator:
             remaining_tokens -= rejection_log_tokens
             logger.debug(f"Submitter: Rejection log reserved as direct context ({rejection_log_tokens} tokens)")
 
+        completion_review_formatted = ""
+        if completion_review_content:
+            completion_review_formatted = f"[COMPLETION REVIEW FEEDBACK]\n{completion_review_content}"
+            completion_review_tokens = count_tokens(completion_review_formatted)
+            if completion_review_tokens > remaining_tokens:
+                raise ContextAllocationError(
+                    "Submitter completion-review feedback does not fit as mandatory direct context.",
+                    required_tokens=available_tokens - remaining_tokens + completion_review_tokens,
+                    available_tokens=available_tokens,
+                    context_window=ctx_window,
+                    output_reserve=max_output,
+                )
+            remaining_tokens -= completion_review_tokens
+
         # Priority 1: Shared training - direct-first. Do not reserve space for
         # RAG unless some content actually fails to fit.
         if shared_training_content:
@@ -292,6 +308,8 @@ class ContextAllocator:
         # Priority 3: the already-reserved rejection log keeps its prompt position.
         if rejection_log_formatted:
             direct_parts.append(rejection_log_formatted)
+        if completion_review_formatted:
+            direct_parts.append(completion_review_formatted)
 
         # Priority 4: User files - try direct injection first (LAST priority to offload)
         user_files_str = ""

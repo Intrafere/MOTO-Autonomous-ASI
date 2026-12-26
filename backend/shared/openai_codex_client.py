@@ -27,6 +27,7 @@ from backend.shared.chat_completion_stream import iter_sse_data, split_sse_data
 from backend.shared.log_redaction import redact_log_text
 from backend.shared.oauth_pkce import generate_pkce_pair
 from backend.shared.openrouter_client import sanitize_provider_error_text
+from backend.shared.prompt_cache import prompt_cache_key
 from backend.shared.secret_store import (
     SecretStoreError,
     clear_openai_codex_oauth_tokens,
@@ -38,6 +39,8 @@ from backend.shared.provider_http import build_provider_async_client
 from backend.shared.provider_recovery.runtime import assured_retry_wait
 
 logger = logging.getLogger(__name__)
+
+_CACHE_KEY_DOMAIN = "moto-codex-prompt-cache-v1"
 
 
 class OpenAICodexError(RuntimeError):
@@ -1387,9 +1390,6 @@ class OpenAICodexClient:
         the SSE path.
         """
         request_text = self._websocket_request_text(payload)
-        handshake_complete = False
-        active_connection = None
-        last_event_at = time.monotonic()
         stall: Dict[str, float] = {"max": 0.0}
         stall_monitor = asyncio.create_task(self._monitor_event_loop_stalls(stall))
         try:
@@ -1706,6 +1706,7 @@ class OpenAICodexClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
         retry_callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        cache_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate a completion and return a Chat Completions-compatible shape."""
         requested_model = model
@@ -1721,6 +1722,13 @@ class OpenAICodexClient:
         payload["instructions"] = instructions or self.DEFAULT_INSTRUCTIONS
         # ChatGPT's Codex backend rejects standard Responses knobs such as
         # max_output_tokens and temperature; keep them compatibility-only here.
+        cache_headers: Dict[str, str] = {}
+        if cache_scope:
+            # As the Codex CLI does: the backend routes to its prompt cache by the
+            # session-id header, and the body carries the same key.
+            cache_key = prompt_cache_key(_CACHE_KEY_DOMAIN, cache_scope)
+            payload["prompt_cache_key"] = cache_key
+            cache_headers["session-id"] = cache_key
         reasoning_metadata = None
         if str(reasoning_effort or "").strip().lower() in {"auto", "maximum", "highest"}:
             reasoning_metadata = await self._model_reasoning_metadata(requested_model)
@@ -1745,7 +1753,7 @@ class OpenAICodexClient:
                 data, status_code, response_text = await self._stream_completion_with_retry(
                     f"{self.CODEX_BASE_URL}/responses",
                     payload=payload,
-                    headers=self._headers(tokens, accept_stream=True),
+                    headers={**self._headers(tokens, accept_stream=True), **cache_headers},
                     retry_callback=retry_callback,
                     retry_model=requested_model,
                     request_attempt_start=request_attempt_start,
@@ -1872,6 +1880,8 @@ class OpenAICodexClient:
                 "total_tokens": total_tokens,
             },
         }
+        if usage.get("input_tokens_details"):
+            result["usage"]["prompt_tokens_details"] = usage["input_tokens_details"]
         if chat_log_capture_enabled():
             reasoning = responses_reasoning_items(
                 data if data.get("output") else {"output": data.get("_moto_streamed_output") or []}

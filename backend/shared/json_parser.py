@@ -451,6 +451,117 @@ def _json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> JsonObject:
     return result
 
 
+# Reply fields that hold Lean source rather than prose, in any JSON object. Tactic
+# steps come as strings in a list or as objects with a `tactic`/`command` string.
+LEAN_SOURCE_FIELDS: frozenset[str] = frozenset(
+    {"lean_code", "theorem_header", "tactics", "tactic_steps", "tactic", "command"}
+)
+# LaTeX commands that start like a JSON "\\n" escape. In Lean source only the
+# whole command counts, so "\\nuniverse u" is a line break and then "universe u",
+# and only inside a comment: in code "\\nu + 1" is a line break and then "u + 1".
+_NEWLINE_LATEX_WORD = r"(?:u|eq|eg|ot|otin|abla|ewline|mid|leq|geq)(?![A-Za-z])"
+_DOUBLED_LEAN_ESCAPE_RE = re.compile(rf'\\(?:(n)(?!{_NEWLINE_LATEX_WORD})|(r)(?![A-Za-z])|(t)(?![A-Za-z])|(["\\]))')
+_DOUBLED_LEAN_BREAK_RE = re.compile(rf"\\n(?!{_NEWLINE_LATEX_WORD})")
+# Character literals such as '\n' (not the prime of a name like h'), escapes, strings.
+_LEAN_STRING_RE = re.compile(r"""(?<![\w'])'(?:\\.|[^'\\])'|\\.|"(?:\\.|[^"\\])*\"""", re.DOTALL)
+
+
+def _lean_field_value_spans(content: str, lean_fields: frozenset[str]) -> list[tuple[int, int]]:
+    """Locate the JSON string (or string-only array) values of Lean source fields."""
+    if not lean_fields:
+        return []
+    keys = "|".join(re.escape(name) for name in sorted(lean_fields))
+    string = r'"(?:[^"\\]|\\.)*"'
+    pattern = rf'"(?:{keys})"\s*:\s*({string}|\[(?:[\s,]|{string})*\])'
+    return [match.span(1) for match in re.finditer(pattern, content, re.DOTALL)]
+
+
+_JSON_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
+
+
+def _escape_lean_comment_latex(span: str, newline_words: str) -> str:
+    r"""Keep ``\n`` LaTeX commands literal in the comments of Lean source strings.
+
+    ``span`` is the raw JSON value of a Lean source field. A ``\n`` that starts a
+    whole LaTeX word is that command only inside a ``--`` or ``/- -/`` comment;
+    anywhere else it is a line break followed by code, and is left as it is.
+    """
+    token = re.compile(rf"(?<!\\)\\n(?P<latex>(?:{newline_words})(?![A-Za-z]))?|/-|-/|--")
+
+    def escape_string(string_match: re.Match[str]) -> str:
+        block_depth = 0
+        line_comment = False
+
+        def visit(match: re.Match[str]) -> str:
+            nonlocal block_depth, line_comment
+            text = match.group(0)
+            if text == "/-":
+                if not line_comment:
+                    block_depth += 1
+            elif text == "-/":
+                if block_depth:
+                    block_depth -= 1
+            elif text == "--":
+                if not block_depth:
+                    line_comment = True
+            elif match.group("latex") and (block_depth or line_comment):
+                return "\\" + text
+            else:
+                line_comment = False
+            return text
+
+        return token.sub(visit, string_match.group(0))
+
+    return _JSON_STRING_RE.sub(escape_string, span)
+
+
+def restore_doubled_lean_line_breaks(code: str) -> str:
+    """Undo one extra level of escaping in Lean source that lost its line breaks.
+
+    A model that escapes its code twice sends one long line with the characters
+    ``\\n`` where line breaks belong, so the first ``--`` comments out the rest
+    of the file. Code that has any real line break, or whose only ``\\n`` is
+    inside a string or character literal or a LaTeX command such as ``\\nu``, is
+    unchanged.
+    """
+    if "\n" in code.strip() or "\\n" not in code:
+        return code
+    outside_strings = _LEAN_STRING_RE.sub(
+        lambda match: match.group(0) if match.group(0).startswith("\\") else '""', code
+    )
+    if not _DOUBLED_LEAN_BREAK_RE.search(outside_strings):
+        return code
+
+    def decode(match: re.Match[str]) -> str:
+        if match.group(1):
+            return "\n"
+        if match.group(2):
+            return ""
+        return "  " if match.group(3) else match.group(4)
+
+    logger.info("Restored doubled-escaped line breaks in a Lean source field (%d chars)", len(code))
+    return _DOUBLED_LEAN_ESCAPE_RE.sub(decode, code)
+
+
+def _restore_lean_fields(value: Any, lean_fields: frozenset[str]) -> None:
+    """Restore doubled line breaks in every Lean source field of a parsed reply."""
+    if isinstance(value, list):
+        for item in value:
+            _restore_lean_fields(item, lean_fields)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if key in lean_fields and isinstance(item, str):
+                value[key] = restore_doubled_lean_line_breaks(item)
+            elif key in lean_fields and isinstance(item, list):
+                value[key] = [
+                    restore_doubled_lean_line_breaks(entry) if isinstance(entry, str) else entry
+                    for entry in item
+                ]
+                _restore_lean_fields(value[key], lean_fields)
+            else:
+                _restore_lean_fields(item, lean_fields)
+
+
 _JSON_WHITESPACE = " \t\r\n"
 _JSON_STRUCTURAL = "{}[],:"
 # A stray run may never contain characters that could belong to JSON structure,
@@ -672,6 +783,7 @@ def sanitize_json_response(
     escape_newline_latex_commands: bool = True,
     allow_repairs: bool = True,
     repairs: Optional[list] = None,
+    lean_fields: frozenset[str] = LEAN_SOURCE_FIELDS,
 ) -> str:
     """
     Sanitize JSON response to handle LaTeX expressions and invalid escape sequences.
@@ -715,6 +827,9 @@ def sanitize_json_response(
             normalization. Repairs run only when it is supplied, so a caller
             that cannot publish them (``model_output_normalized``) never gets
             them silently.
+        lean_fields: Names of reply fields holding Lean source. There a
+            ``\\n`` escape is a LaTeX command only when the whole word is one
+            (\\nu, not \\nuniverse) and it sits inside a Lean comment.
 
     Returns:
         Sanitized JSON string ready for parsing
@@ -1101,21 +1216,35 @@ def sanitize_json_response(
             entry for entry in dangerous_latex_commands if not entry[0].startswith(r'(?<!\\)\\n')
         ]
 
-    sanitized = content
-    
     # Apply pre-escaping for dangerous LaTeX commands
     # We do this BEFORE any json.loads() attempt to prevent misinterpretation
-    pre_escaped = sanitized
-    pre_escape_applied = False
-    for pattern, replacement in dangerous_latex_commands:
-        if re.search(pattern, pre_escaped):
-            pre_escaped = re.sub(pattern, replacement, pre_escaped)
-            pre_escape_applied = True
-    
-    if pre_escape_applied:
+    newline_prefix = r'(?<!\\)\\n'
+    newline_words = "|".join(
+        pattern[len(newline_prefix):]
+        for pattern, _replacement in dangerous_latex_commands
+        if pattern.startswith(newline_prefix)
+    )
+
+    def pre_escape(text: str, *, lean_source: bool) -> str:
+        if lean_source and newline_words:
+            text = _escape_lean_comment_latex(text, newline_words)
+        for pattern, replacement in dangerous_latex_commands:
+            if lean_source and pattern.startswith(newline_prefix):
+                continue
+            text = re.sub(pattern, replacement, text)
+        return text
+
+    pieces: list[str] = []
+    position = 0
+    for start, end in _lean_field_value_spans(content, lean_fields):
+        pieces.append(pre_escape(content[position:start], lean_source=False))
+        pieces.append(pre_escape(content[start:end], lean_source=True))
+        position = end
+    pieces.append(pre_escape(content[position:], lean_source=False))
+    sanitized = "".join(pieces)
+
+    if sanitized != content:
         logger.debug("Pre-escaped dangerous LaTeX commands that start with JSON escape chars")
-    
-    sanitized = pre_escaped
     
     # Fast path: try parsing as-is first (AFTER pre-escaping dangerous LaTeX)
     try:
@@ -1320,6 +1449,7 @@ def parse_json(
     escape_newline_latex_commands: bool = True,
     allow_repairs: bool = True,
     repairs: Optional[list] = None,
+    lean_fields: frozenset[str] = LEAN_SOURCE_FIELDS,
 ) -> dict:
     """
     Parse JSON response from LLM with sanitization.
@@ -1336,6 +1466,8 @@ def parse_json(
             JSON the model wrote correctly.
         repairs: Optional list receiving one ``OutputRepair`` per applied
             syntax normalization; repairs run only when it is supplied.
+        lean_fields: Names of reply fields holding Lean source, whose line
+            breaks are kept (or restored when the model escaped them twice).
 
     Returns:
         Parsed JSON dict. Every object is a ``JsonObject`` (a plain ``dict``
@@ -1373,8 +1505,10 @@ def parse_json(
             escape_newline_latex_commands=escape_newline_latex_commands,
             allow_repairs=allow_repairs,
             repairs=repairs,
+            lean_fields=lean_fields,
         )
         result = json.loads(sanitized_content, object_pairs_hook=_json_object_pairs_hook)
+        _restore_lean_fields(result, lean_fields)
     except ValueError as e:
         # Handle explicit "No JSON found" errors from sanitization
         if "No JSON found" in str(e):

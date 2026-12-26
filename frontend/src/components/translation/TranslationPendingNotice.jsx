@@ -85,11 +85,18 @@ export function translationPendingMessage(translation, state, { translateAllHint
     translated = 0,
     total = 0,
     queuePosition = null,
+    waitingReason = '',
   } = translation.overall;
   if (status === 'loading' && !total) {
     return {
       variant: 'pending',
       text: `Checking for ${language ? `a ${language}` : 'a'} translation. Showing the original until it is ready.`,
+    };
+  }
+  if (status === 'pending' && waitingReason) {
+    return {
+      variant: 'repair',
+      text: `${waitingReason} Change the translator models in ${AUTO_TRANSLATE_NAME} (Agent Tools panel).`,
     };
   }
   const done = formatPercent(translated, total);

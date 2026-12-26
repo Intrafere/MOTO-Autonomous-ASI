@@ -16,7 +16,7 @@ from backend.shared.models import (
     ProofRunSnapshot,
     ProofRuntimeConfigSnapshot,
 )
-from backend.shared.openrouter_client import CreditExhaustionError
+from backend.shared.openrouter_client import CreditExhaustionError, FreeModelExhaustedError
 from backend.shared.provider_errors import (
     ProviderRepairRequiredError,
     ProviderRouteError,
@@ -456,6 +456,21 @@ class ManualProofRetryIdentityTests(unittest.IsolatedAsyncioTestCase):
             persisted["proof_run_provider_paused"],
             f"{AUTO_IDENTITY} Round 1 paused for provider credits",
         )
+
+
+    async def test_free_model_cooldown_waits_and_retries_without_a_credit_pause(self):
+        events, _persisted, provider_events, control = await self._run(
+            [FreeModelExhaustedError("All free model options exhausted for role 'proof'.")]
+        )
+
+        self.assertNotIn("proof_run_provider_paused", dict(events))
+        cooldown = dict(provider_events)["provider_retry_cooldown"]
+        self.assertEqual(cooldown["reason"], "free_models_exhausted")
+        self.assertEqual(cooldown["workflow_mode"], "manual_proof_check")
+        self.assertEqual(cooldown["retry_after_seconds"], 120)
+        # The second try ran, so the check did not end on the cooldown.
+        self.assertNotEqual(control.snapshot.status, "error")
+        self.assertFalse(dict(events).get("proof_check_complete", {}).get("had_error"))
 
 
 class ManualAggregatorProofEventMessageTests(unittest.TestCase):

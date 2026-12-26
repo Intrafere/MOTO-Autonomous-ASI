@@ -196,6 +196,26 @@ class ClaudeApiRequestTests(ClaudeHarness):
         self.assertNotIn("tools", body)
         self.assertNotIn("cache_control", body)
 
+    async def test_only_a_start_repeated_by_recent_calls_is_cached(self) -> None:
+        self.use(lambda request: messages_response())
+        start = "a stable instruction line\n" * 400
+        prompts = [start + letter * 3000 for letter in "abc"]
+        for prompt in prompts:
+            # Calls too close together would not find the stored start readable yet.
+            with mock.patch("backend.shared.prompt_cache._STORE_SETTLE_SECONDS", 0):
+                await self.complete(messages=[{"role": "user", "content": prompt}])
+        contents = [self.body(index)["messages"][0]["content"] for index in range(3)]
+        self.assertEqual(contents[0], [{"type": "text", "text": prompts[0]}])
+        for content, prompt in zip(contents[1:], prompts[1:]):
+            self.assertEqual("".join(block["text"] for block in content), prompt)
+            self.assertEqual(content[0]["cache_control"], {"type": "ephemeral"})
+            self.assertNotIn("cache_control", content[-1])
+        self.assertEqual(contents[1][0], contents[2][0])
+        # A tool loop is cached whole, and its first turn keeps its single block.
+        await self.complete(messages=[{"role": "user", "content": prompts[0]}], tools=[LOOKUP_TOOL])
+        self.assertEqual(self.body(3)["messages"][0]["content"], [{"type": "text", "text": prompts[0]}])
+        self.assertEqual(self.body(3)["cache_control"], {"type": "ephemeral"})
+
     async def test_auto_effort_sends_the_model_maximum_and_output_cap_is_respected(self) -> None:
         self.use(lambda request: messages_response())
         await self.complete(reasoning_effort="auto", max_tokens=500_000)
@@ -269,6 +289,8 @@ class ClaudeApiRequestTests(ClaudeHarness):
         ])
         self.assertEqual(body["tools"][0]["input_schema"], LOOKUP_TOOL["function"]["parameters"])
         self.assertEqual(body["tool_choice"], {"type": "none"})
+        # Nothing follows the closing request, so storing its prompt would only cost more.
+        self.assertNotIn("cache_control", body)
 
     async def test_rejected_replayed_thinking_is_retried_once_without_it(self) -> None:
         signature_error = messages_error(

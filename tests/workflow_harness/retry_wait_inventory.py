@@ -260,13 +260,6 @@ WAIT_POLICIES: tuple[WaitPolicy, ...] = (
         WaitClassification.NON_RETRY,
         "Normal delay between critique attempts.",
     ),
-    *_scope_policies(
-        "backend/compiler/core/compiler_coordinator.py",
-        "CompilerCoordinator._monitor_aggregator_for_rerag",
-        2,
-        WaitClassification.NON_RETRY,
-        "Periodic Aggregator monitoring cadence, including recovery to the next poll.",
-    ),
     _policy(
         "backend/autonomous/core/autonomous_coordinator.py",
         "AutonomousCoordinator._enforce_runtime_limit",

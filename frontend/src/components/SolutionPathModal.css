@@ -23,6 +23,9 @@
 .solution-path-modal__step.status-blocked .solution-path-modal__marker { background: #ef6f7d; }
 .solution-path-modal__step-title { font-weight: 700; }
 .solution-path-modal__step p { margin: 5px 0 8px; color: #c8c8d8; line-height: 1.45; }
+.solution-path-modal__evidence { list-style: none; margin: 0 0 8px; padding: 0; font-size: .85em; color: #c8c8d8; }
+.solution-path-modal__evidence li { margin: 2px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.solution-path-modal__evidence li.verified strong { color: #7fd99a; }
 .solution-path-modal__empty { color: #c8c8d8; }
 .solution-path-modal__repair-count { color: #ffd7a3; background: rgba(239, 151, 60, .18) !important; }
 .solution-path-modal__repair {

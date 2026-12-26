@@ -19,12 +19,13 @@ import TranslationHelp from './TranslationHelp';
 
 const LOG_CONTEXT = 'Auto Top-p Translate settings';
 
-export const TRANSLATOR_MODELS_EXPLANATION = 'The translator works through each document in order, one logical part at a '
-  + 'time, and can correct earlier parts. Each part keeps improving until the validator has accepted three attempts, '
-  + 'or the translator confirms twice in a row that an accepted attempt is already perfect.';
+export const TRANSLATOR_MODELS_EXPLANATION = 'The translator sees the whole document and chooses which part to translate '
+  + 'in each attempt. It can translate or correct any earlier part again. A document is finished once every paragraph '
+  + 'has been confirmed three times, by attempts the validator accepted or by the translator keeping the translation as '
+  + 'it is. Both models need a context window large enough for the whole original and its translation.';
 
-export const TRANSLATOR_ROLES_HELP = `The ${TRANSLATOR_SUBMITTER_TITLE} writes each part of the translation and can `
-  + `go back to fix earlier parts. The ${TRANSLATOR_VALIDATOR_TITLE} checks every attempt against the original and `
+export const TRANSLATOR_ROLES_HELP = `The ${TRANSLATOR_SUBMITTER_TITLE} writes the translation and can go `
+  + `back to improve any part. The ${TRANSLATOR_VALIDATOR_TITLE} checks every attempt against the original and `
   + 'sends specific feedback when it rejects one. These roles are set only here: they never use Boost or '
   + 'Supercharge, and their model calls are left out of workflow token totals and paper model credits.';
 

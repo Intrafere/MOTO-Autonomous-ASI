@@ -274,7 +274,7 @@ ACTIVITY_POLICIES: tuple[ActivityPolicy, ...] = (
     _policy(_RAG, "RAGManager._vector_search", _EMIT, _RETRY, EXEMPT, "ChromaDB index-race storage retry; no model route exists."),
     _policy(_PROOFS_ROUTE, "_run_manual_proof_check.execute_round", "broadcast_fn", "proof_run_provider_resumed", ATTRIBUTED, "Resume line reuses the identity-bearing retry payload and prefixes it with with_route_identity."),
     _policy(_PROOFS_ROUTE, "_run_manual_proof_check.execute_round.broadcast_retry_activity", "broadcast_fn", "proof_retry_scheduled|proof_retry_started", ATTRIBUTED, "Forwards the manager seam's identity-bearing retry payload; the started line is prefixed with with_route_identity."),
-    _policy(_PROOFS_ROUTE, "_run_manual_proof_check.execute_round", _EMIT, _RETRY, ATTRIBUTED, "Transient manual proof retry merges _manual_proof_route_identity and passes the error."),
+    *_policies(_PROOFS_ROUTE, "_run_manual_proof_check.execute_round", _EMIT, _RETRY, 2, ATTRIBUTED, "Free-model cooldown and transient manual proof retries merge _manual_proof_route_identity and pass the error."),
     _policy(_PROOFS_ROUTE, "_broadcast_manual_aggregator_proof_event", "websocket.broadcast_event", DYNAMIC_EVENT, EXEMPT, _PASS_THROUGH),
     _policy(_PROOFS_ROUTE, "_broadcast_manual_aggregator_proof_event", "event_log.add_event", DYNAMIC_EVENT, ATTRIBUTED, "Persisted manual Aggregator proof lines are composed by _manual_aggregator_proof_event_message, which prefixes provider events with route identity."),
     _policy(_TITLE_SELECTOR, "PaperTitleSelectorAgent.select_title", _EMIT, _RETRY, ATTRIBUTED, "Failed title generation passes the last generation error, whose typed route supplies identity when present."),
@@ -287,8 +287,8 @@ ACTIVITY_POLICIES: tuple[ActivityPolicy, ...] = (
     _policy(_AUTONOMOUS, "AutonomousCoordinator._broadcast_stopped_once", "asyncio.to_thread", "auto_research_stopped", ATTRIBUTED, "Model-error stop record names the terminal event's effective model and provider plus its typed route identity."),
     _policy(_AUTONOMOUS, "AutonomousCoordinator._broadcast_stopped_once", "_broadcast", "auto_research_stopped", ATTRIBUTED, "The model-error stop broadcast merges the attributed stored record; lifecycle-only stops are not provider-error activity."),
     *_policies(_AUTONOMOUS, "AutonomousCoordinator._run_research_loop", _EMIT, _RETRY, 8, EXEMPT, "Paper compilation retry after a failed child workflow; child provider errors publish their own attributed activity."),
-    _policy(_AUTONOMOUS, "AutonomousCoordinator._run_research_loop", "_broadcast", "free_models_exhausted", ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE),
-    _policy(_AUTONOMOUS, "AutonomousCoordinator._run_research_loop", _EMIT, _RETRY, ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE, occurrence=9),
+    _policy(_AUTONOMOUS, "AutonomousCoordinator._wait_after_free_models_exhausted", "_broadcast", "free_models_exhausted", ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE),
+    _policy(_AUTONOMOUS, "AutonomousCoordinator._wait_after_free_models_exhausted", _EMIT, _RETRY, ATTRIBUTED, _FREE_EXHAUSTED_ERROR_ROUTE),
     *(
         _policy(_AUTONOMOUS, scope, "_mark_terminal_stop", "provider_repair_required", EXEMPT, "Terminal-reason literal, not a publication; the stop forwards the child Aggregator fatal payload attributed at Coordinator._handle_provider_repair_required.")
         for scope in (
@@ -394,6 +394,8 @@ ACTIVITY_POLICIES: tuple[ActivityPolicy, ...] = (
     _policy(_TRANSLATION, "TranslationService._wait_after_free_models_exhausted", _EMIT, _RETRY, ATTRIBUTED, _FREE_ROTATION_ROUTE),
     _policy(_TRANSLATION, "TranslationService._wait_after_unexpected_error", _EMIT, _RETRY, ATTRIBUTED, _ERROR_SUPPLIES_ROUTE),
     _policy(_TRANSLATION, "TranslationService._enter_repair", "_broadcast", "translation_repair_required", ATTRIBUTED, "Repair payload merges route_identity_for_role for the failing translator or validator role and its error."),
+    _policy(_TRANSLATION, "TranslationService._set_document_aside", "_broadcast", "translation_repair_required", ATTRIBUTED, "Notice for one document too large for a role's context window merges route_identity_for_role for that role and its error."),
+    _policy(_TRANSLATION, "TranslationService._wait_after_unusable_answer", _EMIT, _RETRY, ATTRIBUTED, "Empty or cut-off reply backoff merges route_identity_for_role for the translator or validator role that answered."),
     *_policies("backend/shared/xai_grok_client.py", "XAIGrokClient._post_with_retry", "assured_retry_wait", _RETRY, 2, ATTRIBUTED, _ADAPTER_ROUTE),
 )
 

@@ -1,4 +1,5 @@
 import pytest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from backend.aggregator.core.context_allocator import ContextAllocationError
@@ -631,6 +632,75 @@ async def test_allocation_overflow_drops_creativity_before_feedback(monkeypatch)
     assert len(seen) == 2
     assert seen[-1][0] is False
     assert "reason-0" in seen[-1][1] and "reason-1" in seen[-1][1]
+
+
+@pytest.mark.asyncio
+async def test_completion_reviews_reach_submitters_and_shed_before_rejections(monkeypatch) -> None:
+    reviews = ("review-0", "review-1")
+    agent = SubmitterAgent(
+        submitter_id=1,
+        model_name="model-a",
+        user_prompt="Solve the target",
+        user_files_content={},
+        context_window=32_000,
+        max_output_tokens=2_000,
+        coordinator=SimpleNamespace(
+            submitter_temperature_variant=lambda _submitter_id: 0,
+            get_projected_shared_training_content=AsyncMock(return_value=""),
+            get_completion_review_guidance=AsyncMock(return_value=reviews),
+            validator_model="model-v",
+        ),
+    )
+    _patch_submitter_dependencies(monkeypatch, agent, [])
+    monkeypatch.setattr(
+        agent.local_memory, "get_rejection_entries", AsyncMock(return_value=_feedback_entries(2))
+    )
+    seen = []
+
+    async def allocate(**kwargs):
+        seen.append((kwargs["completion_review_content"], kwargs["rejection_log_content"]))
+        return {"direct": kwargs["completion_review_content"], "rag_context": None}
+
+    monkeypatch.setattr(submitter_module.context_allocator, "allocate_submitter_context", allocate)
+    route = ProviderRouteIdentity(provider="test", model="model-a")
+    generate = AsyncMock(
+        side_effect=[
+            ProviderContextLengthError("too large", route=route),
+            ProviderContextLengthError("too large", route=route),
+            _completion('{"submission_type":"idea","submission":"A mechanism.","reasoning":"Direct."}'),
+        ]
+    )
+    monkeypatch.setattr(submitter_module.api_client_manager, "generate_completion", generate)
+
+    assert await agent._generate_submission() is not None
+
+    assert "review-0" in seen[0][0] and "review-1" in seen[0][0]
+    assert "review-0" not in seen[1][0] and "reason-0" in seen[1][1]
+    assert "review-1" in seen[2][0]
+    assert "reason-0" not in seen[2][1] and "reason-1" in seen[2][1]
+    flags = [call.kwargs["_moto_context_shed_pending"] for call in generate.await_args_list]
+    assert flags == [True, True, False]
+
+
+@pytest.mark.asyncio
+async def test_completion_guidance_keeps_direction_and_drops_overturned_reasoning(monkeypatch) -> None:
+    from backend.autonomous.memory.autonomous_rejection_logs import autonomous_rejection_logs
+
+    entries = [
+        {"decision": "continue_brainstorm", "reasoning": "gap in step 2", "suggested_additions": "close it"},
+        {"decision": "write_paper", "reasoning": "exhausted", "suggested_additions": ""},
+        {"decision": "write_paper", "reasoning": "exhausted", "suggested_additions": "try duality"},
+    ]
+    monkeypatch.setattr(
+        autonomous_rejection_logs, "get_completion_feedback", AsyncMock(return_value=entries)
+    )
+
+    guidance = await autonomous_rejection_logs.get_submitter_completion_guidance("topic_001")
+
+    assert guidance == (
+        "Reviewer reasoning: gap in step 2\nSuggested additions: close it",
+        "Suggested additions: try duality",
+    )
 
 
 def test_creativity_emphasis_is_optional_rigorous_and_non_fabricating() -> None:

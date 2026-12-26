@@ -3551,7 +3551,7 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Fall back to openrouter/free when every free model is busy.")
     skills = settings_actions.add_parser("skills", parents=[common], help="Optional skills (stop the workflow first).")
     skills.add_argument("--session-history", dest="session_history", choices=["on", "off"], help="Session History Memory.")
-    skills.add_argument("--wolfram", choices=["on", "off"], help="Wolfram Alpha checks while writing papers.")
+    skills.add_argument("--wolfram", choices=["on", "off"], help="Wolfram Alpha calculation checks while brainstorming, proving, and writing papers.")
     skills.add_argument("--syntheticlib4", choices=["on", "off"], help="SyntheticLib4 proof corpus.")
 
     retry = add("retry", cmd_retry, "Resume work that paused for a fixable reason.")

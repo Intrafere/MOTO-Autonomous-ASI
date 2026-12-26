@@ -17,6 +17,8 @@ import {
   masterProofCountNote,
   proofCandidatesFoundText,
   MASTER_PROOF_EXPANSION_EVENT,
+  WOLFRAM_TOOL_USED_EVENT,
+  formatWolframToolUsedMessage,
   formatMasterProofExpansionMessage,
   MODEL_OUTPUT_NORMALIZED_EVENT,
   formatModelOutputNormalizedMessage,
@@ -288,7 +290,6 @@ function CompilerLogs({ providerActivity = [] }) {
     websocket.on('assistant_proof_pack_updated', handleAssistantProofPackUpdated);
     websocket.on('assistant_proof_pack_failed', handleAssistantProofPackFailed);
     const solutionPathEvents = [
-      'solution_path_activated',
       'solution_path_proposal_queued',
       'solution_path_proposal_reviewing',
       'solution_path_updated',
@@ -688,6 +689,9 @@ function CompilerLogs({ providerActivity = [] }) {
     }
     if (type === MASTER_PROOF_EXPANSION_EVENT) {
       return formatMasterProofExpansionMessage(data);
+    }
+    if (type === WOLFRAM_TOOL_USED_EVENT) {
+      return formatWolframToolUsedMessage(data);
     }
     if (type === MODEL_OUTPUT_NORMALIZED_EVENT) {
       return formatModelOutputNormalizedMessage(data);

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
+import { prependDisclaimer } from '../../utils/disclaimerHelper';
 import PaperProofViewer, { PaperProofMetrics } from '../PaperProofViewer';
 import './ArchiveViewerModal.css';
 
@@ -237,7 +238,7 @@ function BrainstormDetailView({ brainstorm, onBack }) {
         </div>
         <div>
           <h3 className="archive-section-heading">Brainstorm Database</h3>
-          <pre className="archive-pre-content">{brainstorm.content}</pre>
+          <pre className="archive-pre-content">{prependDisclaimer(brainstorm.content, 'brainstorm')}</pre>
         </div>
       </div>
     </div>

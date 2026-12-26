@@ -10,11 +10,21 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+class SolutionPathEvidenceResponse(BaseModel):
+    ref: str
+    kind: str = ""
+    strength: str = ""
+    title: str = ""
+    verified: bool = False
+    carried: bool = False
+
+
 class SolutionPathStepResponse(BaseModel):
     step_id: str
     title: str
     description: str = ""
     status: Literal["pending", "active", "complete", "blocked"] = "pending"
+    evidence: List[SolutionPathEvidenceResponse] = Field(default_factory=list)
 
 
 class SolutionPathRepairResponse(BaseModel):
@@ -235,7 +245,7 @@ async def get_solution_path() -> SolutionPathResponse:
         )
         if plan is None or route is None:
             return SolutionPathResponse(
-                enabled=bool(getattr(manager, "active", False)),
+                enabled=True,
                 ownership=ownership,
                 mode=mode,
                 run_id=getattr(state, "run_id", None),
@@ -266,6 +276,17 @@ async def get_solution_path() -> SolutionPathResponse:
                     title=str(step.title),
                     description=str(getattr(step, "description", "")),
                     status=str(getattr(step, "status", "pending")),
+                    evidence=[
+                        SolutionPathEvidenceResponse(
+                            ref=str(item.ref),
+                            kind=str(item.kind),
+                            strength=str(item.strength),
+                            title=str(item.title),
+                            verified=bool(item.verified),
+                            carried=bool(item.carried),
+                        )
+                        for item in getattr(step, "evidence", None) or []
+                    ],
                 )
                 for step in getattr(route, "steps", [])
             ],
