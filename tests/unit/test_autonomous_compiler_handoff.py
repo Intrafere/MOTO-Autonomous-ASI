@@ -58,10 +58,10 @@ async def test_child_completion_requires_full_structure_and_explicit_signal(monk
     coordinator.autonomous_section_phase = "abstract"
 
     paper = (
-        "# Abstract\nResult.\n\n"
-        "# I. Introduction\nContext.\n\n"
+        "# Abstract\nThe method solves the stated problem with bounded error.\n\n"
+        "# I. Introduction\nThe problem matters because earlier methods diverge.\n\n"
         "# II. Method\nBody.\n\n"
-        "# III. Conclusion\nConclusion.\n"
+        "# III. Conclusion\nThe bounded error holds for every admissible input studied.\n"
     )
     monkeypatch.setattr(compiler_module.paper_memory, "get_paper", _async_value(paper))
     monkeypatch.setattr(compiler_module.paper_memory, "get_word_count", _async_value(8))
@@ -80,9 +80,9 @@ async def test_child_completion_rejects_missing_body(monkeypatch):
     coordinator.autonomous_section_phase = "abstract"
 
     paper = (
-        "# Abstract\nResult.\n\n"
-        "# I. Introduction\nContext.\n\n"
-        "# III. Conclusion\nConclusion.\n"
+        "# Abstract\nThe method solves the stated problem with bounded error.\n\n"
+        "# I. Introduction\nThe problem matters because earlier methods diverge.\n\n"
+        "# III. Conclusion\nThe bounded error holds for every admissible input studied.\n"
     )
     monkeypatch.setattr(compiler_module.paper_memory, "get_paper", _async_value(paper))
     monkeypatch.setattr(compiler_module.paper_memory, "get_word_count", _async_value(6))

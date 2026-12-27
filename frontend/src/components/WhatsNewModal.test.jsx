@@ -15,37 +15,49 @@ afterEach(() => {
 
 describe('release highlights', () => {
   it('remembers acknowledgement independently for each version', () => {
-    expect(hasSeenRelease('1.1.14')).toBe(false);
-    markReleaseSeen('1.1.14');
-    expect(hasSeenRelease('1.1.14')).toBe(true);
     expect(hasSeenRelease('1.1.15')).toBe(false);
+    markReleaseSeen('1.1.15');
+    expect(hasSeenRelease('1.1.15')).toBe(true);
+    expect(hasSeenRelease('1.1.16')).toBe(false);
   });
 
   it('shows readable highlights, a safe GitHub link, and dismiss controls', () => {
     const onClose = vi.fn();
-    render(<WhatsNewModal version="1.1.15" onClose={onClose} />);
+    render(<WhatsNewModal version="1.1.16" onClose={onClose} />);
     expect(screen.getByRole('dialog').getAttribute('aria-modal')).toBe('true');
-    expect(screen.getByRole('heading', { name: 'What’s New with MOTO v1.1.15?' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'What’s New with MOTO v1.1.16?' })).toBeTruthy();
     expect(screen.getByRole('link', { name: /Explore MOTO on GitHub/ }).getAttribute('href')).toBe(MOTO_GITHUB_URL);
     fireEvent.click(screen.getByRole('button', { name: 'Got it' }));
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it('leads 1.1.15 with Save & Restart and no stale notes', () => {
-    render(<WhatsNewModal version="1.1.15" onClose={() => {}} />);
-    expect(releaseNotes['1.1.14']).toBeUndefined();
+  it('leads 1.1.16 with its main features and no stale notes', () => {
+    render(<WhatsNewModal version="1.1.16" onClose={() => {}} />);
+    expect(releaseNotes['1.1.15']).toBeUndefined();
     const headings = screen.getAllByRole('heading', { level: 3 });
     expect(headings.map((heading) => heading.textContent)).toEqual([
-      'Save & Restart',
-      'Conditional theorems are checked',
-      'Send older research back to Lean 4',
-      'Proof checks pick up where they left off',
-      'Choose which model selects proofs',
+      'Wolfram Alpha in every solving mode',
+      'Lower cost for repeated prompts',
+      'A stronger Progressive Solution Path',
+      'Better translations',
       'Changes',
       'Fixes',
     ]);
-    expect(document.getElementById('whats-new-summary').textContent).toMatch(/hypotheses of a conditional theorem/);
-    expect(screen.getByText('Lean hypothesis check').tagName).toBe('STRONG');
+    expect(document.getElementById('whats-new-summary').textContent).toMatch(/Wolfram Alpha/);
+    expect(screen.getByText('Prompt caching').tagName).toBe('STRONG');
+  });
+
+  it('shows the holiday greeting as text beside a decorative drawing', () => {
+    render(<WhatsNewModal version="1.1.16" onClose={() => {}} />);
+    const banner = screen.getByText('Happy Holidays').closest('.holiday-banner');
+    expect(within(banner).getByText('and a Happy New Year 2027!')).toBeTruthy();
+    expect(banner.querySelector('svg').getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('shows no holiday banner for a release without one', () => {
+    releaseNotes[FIXTURE_VERSION] = { summary: 'Fixture summary.', sections: [] };
+    render(<WhatsNewModal version={FIXTURE_VERSION} onClose={() => {}} />);
+    expect(screen.queryByText('Happy Holidays')).toBeNull();
   });
 
   it('illustrates a master-proof feature section accessibly', () => {
@@ -110,7 +122,7 @@ describe('release highlights', () => {
     document.body.appendChild(trigger);
     trigger.focus();
     const onClose = vi.fn();
-    const { unmount } = render(<WhatsNewModal version="1.1.15" onClose={onClose} />);
+    const { unmount } = render(<WhatsNewModal version="1.1.16" onClose={onClose} />);
     const close = screen.getByRole('button', { name: "Close What's New" });
     expect(document.activeElement).toBe(close);
     fireEvent.keyDown(close, { key: 'Tab', shiftKey: true });
@@ -127,7 +139,7 @@ describe('release highlights', () => {
     const alreadyInert = document.createElement('div');
     alreadyInert.inert = true;
     document.body.append(background, alreadyInert);
-    const { unmount } = render(<WhatsNewModal version="1.1.15" onClose={() => {}} />);
+    const { unmount } = render(<WhatsNewModal version="1.1.16" onClose={() => {}} />);
     expect(background.inert).toBe(true);
     background.focus();
     expect(document.activeElement).toBe(screen.getByRole('button', { name: "Close What's New" }));

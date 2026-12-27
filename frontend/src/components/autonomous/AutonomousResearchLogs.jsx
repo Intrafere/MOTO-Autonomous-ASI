@@ -23,6 +23,8 @@ import {
   formatProofCheckCompleteText,
   isProofCheckErrorEvent,
   MODEL_OUTPUT_NORMALIZED_EVENT,
+  WOLFRAM_TOOL_USED_EVENT,
+  formatWolframToolUsedMessage,
   formatModelOutputNormalizedMessage,
   MODEL_OUTPUT_CONTRACT_FAILED_EVENT,
   VALIDATOR_OUTPUT_CONTRACT_FAILED_EVENT,
@@ -317,6 +319,8 @@ const AutonomousResearchLogs = ({ stats, events }) => {
         return formatHungConnectionMessage(data);
       case MODEL_OUTPUT_NORMALIZED_EVENT:
         return formatModelOutputNormalizedMessage(data);
+      case WOLFRAM_TOOL_USED_EVENT:
+        return formatWolframToolUsedMessage(data);
       case MODEL_OUTPUT_CONTRACT_FAILED_EVENT:
       case VALIDATOR_OUTPUT_CONTRACT_FAILED_EVENT:
       case 'compiler_warning':
@@ -371,6 +375,7 @@ const AutonomousResearchLogs = ({ stats, events }) => {
     }
     if (
       eventName === MODEL_OUTPUT_NORMALIZED_EVENT ||
+      eventName === WOLFRAM_TOOL_USED_EVENT ||
       eventName === 'proof_framing_decided' ||
       eventName === 'proof_check_started' ||
       eventName === 'proof_novelty_assessment_started' ||

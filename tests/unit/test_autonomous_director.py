@@ -1710,6 +1710,34 @@ async def test_a_candidate_solution_overflow_is_a_failed_claim_with_feedback(har
 
 
 @pytest.mark.asyncio
+async def test_a_path_proposal_after_an_episode_ended_waits_for_the_next_run(harness, monkeypatch) -> None:
+    from backend.autonomous.core.autonomous_coordinator import autonomous_coordinator
+
+    director = harness.director
+    director.note_episode_started(_user_request())
+    update = {"main_route": "Reduce to the compact case", "route": {"steps": [{"title": "Prove it"}]}}
+
+    class _Agent:
+        async def decide(self, **_kwargs):
+            return DirectorDecision(
+                decision="continue_session", next_prompt="", carry_forward="",
+                route_changes=[], progress_assessment="Going well.", reasoning="r",
+                solution_path_update=update,
+            )
+
+    class _StoppedManager:
+        async def propose(self, *_args, **_kwargs):
+            raise AssertionError("the ended run's path manager is already stopped")
+
+    monkeypatch.setattr(autonomous_coordinator, "director_role_configs", lambda: {"director": object()})
+    monkeypatch.setattr(autonomous_coordinator, "director_run_context", lambda: {"run_id": "r1"})
+    monkeypatch.setattr(autonomous_coordinator, "solution_path_manager", _StoppedManager())
+    monkeypatch.setattr(director, "_agent", lambda _configs: _Agent())
+    assert await director._consult("proof_truncation", in_run=False) == {"action": "continue"}
+    assert director._ensure_loaded()["pending_solution_path_update"] == update
+
+
+@pytest.mark.asyncio
 async def test_no_scheduled_review_while_the_research_progresses(harness, monkeypatch) -> None:
     director = harness.director
     director.note_episode_started(_user_request())
@@ -2112,3 +2140,111 @@ async def test_a_user_start_when_not_stopped_for_repair_still_begins_a_new_direc
     state = director._ensure_loaded()
     assert state["episode"] == 1
     assert state["history"] == [] and state["episode_sessions"] == []
+
+
+def test_the_director_snapshot_block_shows_the_solution_path_or_that_it_is_empty(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.autonomous.core.autonomous_coordinator import autonomous_coordinator
+    from backend.autonomous.core.autonomous_director import AutonomousDirector
+    from backend.shared.solution_path.models import RouteStep, SolutionPlan, SolutionRoute
+
+    plan = SolutionPlan(
+        run_id="run",
+        main_route="Reduce to the compact case",
+        route=SolutionRoute(steps=[RouteStep(title="Prove the reduction")]),
+    )
+
+    def manager(*, with_plan: bool):
+        return SimpleNamespace(state=SimpleNamespace(plan=plan if with_plan else None))
+
+    monkeypatch.setattr(autonomous_coordinator, "solution_path_manager", None)
+    assert AutonomousDirector._solution_path_block() == ""
+    monkeypatch.setattr(autonomous_coordinator, "solution_path_manager", manager(with_plan=False))
+    assert "currently empty" in AutonomousDirector._solution_path_block()
+    monkeypatch.setattr(autonomous_coordinator, "solution_path_manager", manager(with_plan=True))
+    block = AutonomousDirector._solution_path_block()
+    assert block.startswith("[ADVISORY PROGRESSIVE SOLUTION PATH]")
+    assert "Reduce to the compact case" in block and "Prove the reduction" in block
+
+
+@pytest.mark.asyncio
+async def test_a_new_episode_carries_the_newest_earlier_non_empty_solution_path(tmp_path, monkeypatch) -> None:
+    from backend.autonomous.core.autonomous_director import AutonomousDirector
+    from backend.shared.config import system_config
+    from backend.shared.solution_path.models import (
+        DurableSolutionPathState,
+        RouteStep,
+        SolutionPlan,
+        SolutionRoute,
+    )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(system_config, "data_dir", str(tmp_path))
+
+        def save(session_id: str, plan) -> None:
+            folder = tmp_path / "solution_paths" / session_id
+            folder.mkdir(parents=True)
+            state = DurableSolutionPathState(run_id=session_id, plan=plan)
+            (folder / "solution_path_state.json").write_text(state.model_dump_json(), encoding="utf-8")
+
+        save("ep1", SolutionPlan(run_id="ep1", main_route="Older", route=SolutionRoute(steps=[RouteStep(title="a")])))
+        save("ep2", SolutionPlan(run_id="ep2", main_route="Newer", route=SolutionRoute(steps=[RouteStep(title="b")])))
+        save("ep3", SolutionPlan(run_id="ep3", revision=2, route=SolutionRoute()))
+
+        director = AutonomousDirector()
+        sessions = [{"episode": n, "session_id": f"ep{n}"} for n in (1, 2, 3)]
+        patch.setattr(AutonomousDirector, "earlier_episode_sessions", lambda self: list(sessions))
+        patch.setattr(AutonomousDirector, "owns_run", property(lambda self: True))
+        carried = await director.carry_over_solution_plan()
+        assert carried.main_route == "Newer"
+
+        patch.setattr(AutonomousDirector, "owns_run", property(lambda self: False))
+        assert await director.carry_over_solution_plan() is None
+
+
+def test_a_decision_keeps_an_optional_solution_path_proposal_apart() -> None:
+    update = {"main_route": "Reduce to the compact case", "route": {"steps": [{"title": "Prove it"}]}}
+    decision = parse_director_reply(_decide(solution_path_update=update), role=ROLE, browse_allowed=False)
+    assert decision.solution_path_update == update
+    assert "solution_path_update" not in decision.to_payload()
+    # A malformed proposal never invalidates the decision.
+    malformed = parse_director_reply(_decide(solution_path_update="clear it"), role=ROLE, browse_allowed=False)
+    assert malformed.decision == "continue_session" and malformed.solution_path_update is None
+
+
+@pytest.mark.asyncio
+async def test_the_director_path_proposal_is_queued_for_review_now_or_in_the_next_episode(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.autonomous.core.autonomous_coordinator import autonomous_coordinator
+    from backend.autonomous.core.autonomous_director import AutonomousDirector
+
+    proposals = []
+
+    class Manager:
+        state = SimpleNamespace(plan=None, lifecycle_generation=1)
+
+        async def propose(self, route, **kwargs):
+            proposals.append((route, kwargs))
+            return "queued"
+
+    update = {"main_route": "Reduce to the compact case", "route": {"steps": [{"title": "Prove it"}]}}
+    state: dict = {}
+    director = AutonomousDirector()
+    monkeypatch.setattr(AutonomousDirector, "_ensure_loaded", lambda self: state)
+    monkeypatch.setattr(AutonomousDirector, "_save", lambda self: None)
+    monkeypatch.setattr(AutonomousDirector, "owns_run", property(lambda self: True))
+    monkeypatch.setattr(autonomous_coordinator, "solution_path_manager", Manager())
+
+    await director._propose_solution_path(update, defer=False)
+    assert len(proposals) == 1
+    route, kwargs = proposals[0]
+    assert route.steps[0].title == "Prove it"
+    assert kwargs["proposer_role"] == "director" and kwargs["clear"] is False
+    assert "pending_solution_path_update" not in state
+
+    await director._propose_solution_path(update, defer=True)
+    assert len(proposals) == 1 and state["pending_solution_path_update"] == update
+    assert director.take_pending_solution_path_update() == update
+    assert director.take_pending_solution_path_update() is None

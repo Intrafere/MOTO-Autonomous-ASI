@@ -106,6 +106,6 @@ The compiler continuously reads from the aggregator's shared training database (
 
 ## Tools Available to Submitters
 
-- **Wolfram Alpha (construction mode only)**: When `system_config.wolfram_alpha_enabled=true`, the writing submitter may invoke the `wolfram_alpha_query` OpenAI-compatible tool up to 20 times per construction submission. See `WOLFRAM_TOOL_SCHEMA` in `writer_submitter.py`. Audit trail attached to `CompilerSubmission.metadata["wolfram_calls"]`. Not available in `outline_create`, `outline_update`, `review`, or rigor mode.
+- **Wolfram Alpha (construction and rigor)**: When `system_config.wolfram_alpha_enabled=true`, the writing submitter may invoke the `wolfram_alpha_query` OpenAI-compatible tool up to 20 times per construction submission. See `WOLFRAM_TOOL_SCHEMA` in `writer_submitter.py`. Audit trail attached to `CompilerSubmission.metadata["wolfram_calls"]`. Rigor theorem discovery and Lean formalization use the shared role tool in `backend/shared/wolfram_tool.py`. Not available in `outline_create`, `outline_update`, `review`, or rigor placement.
 - **Lean 4 (rigor mode only)**: The rigor loop uses `ProofFormalizationAgent.prove_candidate(max_attempts=5)` from `backend/autonomous/agents/proof_formalization_agent.py` backed by the Lean 4 toolchain + Mathlib workspace. Verified proofs are persisted in the shared `proof_database` (same store used by autonomous mode). Novel proofs are automatically injected into the highest-priority direct-injection block on subsequent submitter instantiations.
 

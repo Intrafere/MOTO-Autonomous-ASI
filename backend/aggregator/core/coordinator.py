@@ -5,8 +5,9 @@ Manages the overall aggregator workflow.
 import asyncio
 import json
 import uuid
-from typing import List, Optional, Dict, Callable, Any
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 import logging
+from types import SimpleNamespace
 from pathlib import Path
 import aiofiles
 
@@ -49,7 +50,10 @@ from backend.shared.context_overflow import (
 )
 from backend.shared.atomic_json import atomic_write_text
 from backend.shared.activity import normalize_activity_payload
-from backend.shared.model_output_contract import wait_after_repeated_contract_failure
+from backend.shared.model_output_contract import (
+    ModelOutputContractError,
+    wait_after_repeated_contract_failure,
+)
 from backend.aggregator.agents.submitter import SubmitterAgent, free_model_exhaustion_route_identity
 from backend.aggregator.agents.validator import (
     BatchValidationInterruptedError,
@@ -64,6 +68,9 @@ from backend.aggregator.memory.event_log import event_log
 from backend.aggregator.memory.local_training import LocalTrainingMemory
 
 logger = logging.getLogger(__name__)
+
+# Submission metadata mark: the accepted entry is already in the brainstorm database.
+_BRAINSTORM_ENTRY_ADDED = "brainstorm_entry_added"
 
 # Operational Live Activity: a validator reply that could not be used as decisions.
 VALIDATOR_CONTRACT_EVENT = "validator_output_contract_failed"
@@ -162,9 +169,6 @@ class Coordinator:
         self._rechunk_follow_up_requested = False
         self._rechunk_callback_set = False
         
-        # Chunk size cycling for incremental re-chunking
-        self.current_rechunk_index = 0
-        
         # Single-model mode detection
         self.single_model_mode = False
         self.submitter_configs: List[SubmitterConfig] = []
@@ -202,6 +206,11 @@ class Coordinator:
         self.max_total_acceptances: Optional[int] = None
         self.acceptance_count_offset: int = 0
         self.acceptance_cap_callback: Optional[Callable[[int], Any]] = None
+        self._completion_review_guidance_provider: Optional[
+            Callable[[], Awaitable[Sequence[str]]]
+        ] = None
+        # Keeps a proof being saved while the brainstorm stops alive until done.
+        self._proof_rescue_task: Optional[asyncio.Task] = None
         self._acceptance_cap_reached = False
         self.top_level_terminal_callback: Optional[Callable[[], Any]] = None
 
@@ -311,6 +320,7 @@ class Coordinator:
         validator_max_call_seconds: Optional[int] = None,
         creativity_emphasis_boost_enabled: bool = False,
         enable_cleanup_review: bool = True,
+        enable_wolfram_tool: bool = True,
         max_total_acceptances: Optional[int] = None,
         acceptance_count_offset: int = 0,
         acceptance_cap_callback: Optional[Callable[[int], Any]] = None,
@@ -324,6 +334,9 @@ class Coordinator:
         local_rejection_log_template: Optional[str] = None,
         reset_local_rejection_logs_on_start: bool = False,
         assistant_workflow_mode_override: Optional[str] = None,
+        completion_review_guidance_provider: Optional[
+            Callable[[], Awaitable[Sequence[str]]]
+        ] = None,
     ) -> None:
         """
         Initialize the coordinator with configuration.
@@ -367,6 +380,9 @@ class Coordinator:
                 ``{submitter_id}``.
             reset_local_rejection_logs_on_start: Clear the scoped local
                 rejection files before loading them.
+            completion_review_guidance_provider: Returns the parent workflow's
+                completion-review feedback (whole entries, oldest first). Every
+                submitter prompt reads it afresh.
         """
         logger.info("Initializing coordinator...")
         
@@ -376,6 +392,7 @@ class Coordinator:
         self.max_total_acceptances = max_total_acceptances
         self.acceptance_count_offset = max(0, acceptance_count_offset)
         self.acceptance_cap_callback = acceptance_cap_callback
+        self._completion_review_guidance_provider = completion_review_guidance_provider
         self._acceptance_cap_reached = False
         self._individual_validations_pending = 0
         self.validator_contract_failures = 0
@@ -570,6 +587,7 @@ class Coordinator:
                 reset_local_rejection_log_on_initialize=reset_local_rejection_logs_on_start,
                 assistant_workflow_mode_override=assistant_workflow_mode_override,
                 solution_path_manager=solution_path_manager,
+                enable_wolfram_tool=enable_wolfram_tool,
             )
             await submitter.initialize()
             # Set callback to add submissions to queue
@@ -896,9 +914,16 @@ class Coordinator:
             for task in (self._main_task, self._validator_task, self._rechunk_task)
         )
 
+    async def _drain_proof_rescue(self) -> None:
+        """Let verified proofs being saved by a stop finish before it returns."""
+        task = self._proof_rescue_task
+        if task is not None and not task.done():
+            await asyncio.shield(task)
+
     async def stop(self) -> None:
         """Stop the aggregator system."""
         if not self.has_live_work:
+            await self._drain_proof_rescue()
             self._notify_top_level_terminal()
             return
         
@@ -919,6 +944,8 @@ class Coordinator:
                 await _cancel_and_drain_task(self._validator_task)
             self._validator_task = None
         
+        await self._drain_proof_rescue()
+
         # Cancel re-chunking task if running
         if self._rechunk_task and not self._rechunk_task.done():
             logger.info("Cancelling background re-chunking task...")
@@ -999,13 +1026,7 @@ class Coordinator:
                 self._note_validations_done(len(submissions))
 
                 # Process results
-                for submission, result in zip(submissions, results):
-                    if result.decision == "accept" or self._is_verified_brainstorm_proof_submission(submission):
-                        await self._handle_acceptance(submission, result)
-                        if self._acceptance_cap_reached:
-                            break
-                    else:
-                        await self._handle_rejection(submission, result)
+                await self._process_validation_results(submissions, results)
                 
                 # Check and update pause state after validation batch
                 await self._check_and_update_pause_state()
@@ -1179,13 +1200,7 @@ class Coordinator:
                     in_flight_submissions = []
                     self._note_validations_done(len(submissions))
 
-                    for submission, result in zip(submissions, results):
-                        if result.decision == "accept" or self._is_verified_brainstorm_proof_submission(submission):
-                            await self._handle_acceptance(submission, result)
-                            if self._acceptance_cap_reached:
-                                break
-                        else:
-                            await self._handle_rejection(submission, result)
+                    await self._process_validation_results(submissions, results)
                 
                 # Check and update pause state after validation batch
                 await self._check_and_update_pause_state()
@@ -1526,7 +1541,9 @@ class Coordinator:
         
         # Add to shared training
         await shared_training_memory.add_accepted_submission(submission.content)
-        await self._register_accepted_brainstorm_proof(submission)
+        if isinstance(submission.metadata, dict):
+            submission.metadata[_BRAINSTORM_ENTRY_ADDED] = True
+        await self._register_brainstorm_proof(submission, accepted=True)
         
         # Notify submitter
         submitter = next((s for s in self.submitters if s.submitter_id == submission.submitter_id), None)
@@ -1639,14 +1656,11 @@ class Coordinator:
         if self._main_task and self._main_task is not current_task and not self._main_task.done():
             self._main_task.cancel()
 
-    @staticmethod
-    def _is_verified_brainstorm_proof_submission(submission: Submission) -> bool:
-        proof_payload = (submission.metadata or {}).get("brainstorm_lean_proof")
-        return (
-            isinstance(proof_payload, dict)
-            and bool(str(proof_payload.get("theorem_statement") or "").strip())
-            and bool(str(proof_payload.get("lean_code") or "").strip())
-        )
+    async def get_completion_review_guidance(self) -> Tuple[str, ...]:
+        """Return the parent workflow's current completion-review feedback."""
+        if self._completion_review_guidance_provider is None:
+            return ()
+        return tuple(await self._completion_review_guidance_provider())
 
     def _brainstorm_proof_source_id(self) -> str:
         """Derive a stable proof source id from the active brainstorm database path."""
@@ -1658,8 +1672,21 @@ class Coordinator:
         except Exception:
             return "manual_aggregator"
 
-    async def _register_accepted_brainstorm_proof(self, submission: Submission) -> None:
-        """Store Lean-verified brainstorm proofs in the proof database."""
+    async def _register_brainstorm_proof(
+        self,
+        submission: Submission,
+        *,
+        accepted: bool,
+        review: bool = True,
+        source_id: str = "",
+    ) -> None:
+        """Store a Lean-verified brainstorm proof in the proof database.
+
+        Lean accepted the proof, so it is kept and novelty-rated even when the
+        Validator keeps the submission out of the brainstorm database. Only an
+        accepted proof links to a ``brainstorm_submission_N`` entry.
+        ``review=False`` stores it without a novelty review.
+        """
         proof_payload = (submission.metadata or {}).get("brainstorm_lean_proof")
         if not isinstance(proof_payload, dict):
             return
@@ -1670,6 +1697,19 @@ class Coordinator:
         lean_code = str(proof_payload.get("lean_code") or "")
         if not theorem_statement or not lean_code.strip():
             return
+
+        if accepted:
+            sequence = self.total_acceptances
+            theorem_id = f"brainstorm_submission_{sequence}"
+            verification_notes = "Lean 4 accepted this brainstorm proof before validator acceptance."
+            proof_label = f"Brainstorm submission {sequence}"
+        else:
+            sequence = self.total_rejections
+            theorem_id = f"brainstorm_rejected_{submission.submission_id}"
+            verification_notes = (
+                "Lean 4 accepted this brainstorm proof; the validator did not add it to the brainstorm."
+            )
+            proof_label = "Proof kept out of the brainstorm"
 
         try:
             from backend.autonomous.core.proof_registration import register_verified_lean_proof
@@ -1684,12 +1724,12 @@ class Coordinator:
                 if attempts and attempts[-1].compile_receipt
                 else None
             )
-            source_id = self._brainstorm_proof_source_id()
+            source_id = source_id or self._brainstorm_proof_source_id()
             scoped_proof_database = (
                 manual_proof_database if source_id == "manual_aggregator" else proof_database
             )
             source_title = (self.validator.user_prompt if self.validator else "")[:300]
-            registration = await register_verified_lean_proof(
+            registration_args = dict(
                 proof_database=scoped_proof_database,
                 user_prompt=self.validator.user_prompt if self.validator else "",
                 theorem_statement=theorem_statement,
@@ -1697,15 +1737,19 @@ class Coordinator:
                 validator_model=self.validator_model,
                 validator_context=rag_config.validator_context_window,
                 validator_max_tokens=rag_config.validator_max_output_tokens,
-                task_id=f"agg_proof_novelty_{self.total_acceptances:03d}",
+                task_id=(
+                    f"agg_proof_novelty_{sequence:03d}"
+                    if accepted
+                    else f"agg_proof_novelty_rejected_{sequence:03d}"
+                ),
                 role_id="aggregator_validator",
                 source_type="brainstorm",
                 source_id=source_id,
                 source_title=source_title,
-                theorem_id=f"brainstorm_submission_{self.total_acceptances}",
+                theorem_id=theorem_id,
                 theorem_name=str(proof_payload.get("theorem_name") or ""),
                 formal_sketch=str(proof_payload.get("formal_sketch") or ""),
-                verification_notes="Lean 4 accepted this brainstorm proof before validator acceptance.",
+                verification_notes=verification_notes,
                 attempt_count=int(proof_payload.get("attempt_count") or len(attempts)),
                 attempts=attempts,
                 compile_receipt=compile_receipt,
@@ -1717,17 +1761,108 @@ class Coordinator:
                     "submitter_id": submission.submitter_id,
                     "trigger": "brainstorm_inline",
                 },
-                proof_label=f"Brainstorm submission {self.total_acceptances}",
+                proof_label=proof_label,
             )
+            if accepted and review:
+                registration = await register_verified_lean_proof(**registration_args)
+            else:
+                registration = await self._register_rejected_proof(registration_args, review=review)
             submission.metadata["proof_id"] = registration.record.proof_id
         except Exception as exc:
             logger.warning(
-                "Accepted Lean brainstorm proof registration failed for submission %s: %s",
+                "Lean brainstorm proof registration failed for submission %s: %s",
                 submission.submission_id,
                 exc,
                 exc_info=True,
             )
     
+    async def _register_rejected_proof(
+        self, registration_args: Dict[str, Any], *, review: bool
+    ) -> Any:
+        """Register a verified proof that may not get a finished novelty review.
+
+        A proof the brainstorm does not hold, or one whose acceptance a stop
+        interrupted: without that review it is stored conservatively instead of
+        being lost.
+        """
+        from backend.autonomous.core.proof_registration import register_verified_lean_proof
+
+        if review:
+            try:
+                return await register_verified_lean_proof(**registration_args)
+            except Exception as exc:
+                logger.warning("Novelty review of a rejected Lean proof failed: %s", exc)
+        for proof in await registration_args["proof_database"].get_all_proofs():
+            if (
+                proof.theorem_id == registration_args["theorem_id"]
+                and proof.lean_code == registration_args["lean_code"]
+            ):
+                return SimpleNamespace(record=proof)
+        return await register_verified_lean_proof(
+            **registration_args,
+            novelty_classification=(
+                "not_novel",
+                "The novelty review did not finish. This Lean-verified proof was "
+                "stored conservatively as not_novel.",
+            ),
+        )
+
+    async def _process_validation_results(
+        self,
+        submissions: List[Submission],
+        results: List[ValidationResult],
+    ) -> None:
+        """Apply a batch's decisions in order.
+
+        A stop or the acceptance cap can end the batch early. Verified proofs in
+        the unhandled rest are still stored, since nothing else holds a copy.
+        """
+        pending = list(zip(submissions, results))
+        try:
+            while pending:
+                submission, result = pending[0]
+                if result.decision == "accept":
+                    await self._handle_acceptance(submission, result)
+                    # An acceptance the cap turned away stays pending, so its
+                    # verified proof is still stored below.
+                    if (
+                        (submission.metadata or {}).get(_BRAINSTORM_ENTRY_ADDED)
+                        or not self._acceptance_cap_reached
+                    ):
+                        pending.pop(0)
+                    if self._acceptance_cap_reached:
+                        break
+                else:
+                    await self._handle_rejection(submission, result)
+                    pending.pop(0)
+        finally:
+            unhandled = [
+                submission
+                for submission, _result in pending
+                if (submission.metadata or {}).get("brainstorm_lean_proof")
+                and not (submission.metadata or {}).get("proof_id")
+            ]
+            if unhandled:
+                # Shielded and kept: a stop cancels this loop, not the saving.
+                # The source is fixed now: the parent switches it after a stop.
+                self._proof_rescue_task = asyncio.create_task(
+                    self._store_unreviewed_proofs(unhandled, self._brainstorm_proof_source_id())
+                )
+                await asyncio.shield(self._proof_rescue_task)
+
+    async def _store_unreviewed_proofs(
+        self, submissions: List[Submission], source_id: str
+    ) -> None:
+        for submission in submissions:
+            # A stop during an acceptance leaves the entry in the brainstorm
+            # without its proof record: store it linked to that entry.
+            await self._register_brainstorm_proof(
+                submission,
+                accepted=bool((submission.metadata or {}).get(_BRAINSTORM_ENTRY_ADDED)),
+                review=False,
+                source_id=source_id,
+            )
+
     async def _handle_rejection(self, submission: Submission, result: ValidationResult) -> None:
         """Handle rejected submission."""
         self.total_rejections += 1
@@ -1791,6 +1926,8 @@ class Coordinator:
         
         # Save stats
         await self._save_stats()
+
+        await self._register_brainstorm_proof(submission, accepted=False)
 
     async def _cancel_validator_after_fatal_stop(self) -> None:
         """Cancel the validator loop when another task stops the run for a fatal error.
@@ -2013,6 +2150,7 @@ class Coordinator:
         Called every 7 acceptances to check if any previously accepted submission
         should now be removed due to redundancy, contradictions, etc.
         """
+        removal_proposal = None
         try:
             self.cleanup_reviews_performed += 1
             
@@ -2159,6 +2297,22 @@ class Coordinator:
             
             logger.info(f"CLEANUP DEBUG: ================== COORDINATOR CLEANUP REVIEW END (Success={removal_success}) ==================")
             
+        except ModelOutputContractError as e:
+            # Not a "no removal" decision: the reply stayed unusable after one repair.
+            from backend.autonomous.agents.output_contract import report_model_output_contract_failure
+
+            await report_model_output_contract_failure(
+                self.validator.role_id,
+                e,
+                model=self.validator.model_name,
+                outcome="This cleanup review was skipped and every submission was kept.",
+            )
+            await self._broadcast("cleanup_review_complete", {
+                "review_number": self.cleanup_reviews_performed,
+                "removal_proposed": removal_proposal is not None,
+                "removal_executed": False,
+                "reason": "Validator reply could not be used"
+            })
         except Exception as e:
             logger.error(f"CLEANUP DEBUG: EXCEPTION in _perform_cleanup_review: {e}", exc_info=True)
             logger.error(f"Cleanup review failed: {e}", exc_info=True)
@@ -2208,75 +2362,14 @@ class Coordinator:
         return True
     
     async def _rechunk_training_data(self) -> None:
-        """Background task for incremental re-chunking training data with global lock."""
+        """Background task that rebuilds shared-training RAG after an acceptance."""
         try:
-            if self.proof_database_store is not None:
-                await self._rebuild_shared_training_rag_after_cleanup()
-                return
-            async with rag_operation_lock.operation("Aggregator immediate re-chunk"):
-                logger.info("Background incremental re-chunking started...")
-            
-            # Get only new submissions since last RAG
-                new_submissions = await shared_training_memory.get_new_submissions_since_last_rag()
-            
-                if not new_submissions:
-                    logger.info("Incremental re-chunking: No new submissions to process")
-                    await self._broadcast("rechunk_complete", {
-                        "chunk_size": None,
-                        "new_submissions": 0,
-                        "mode": "incremental"
-                    })
-                    return
-            
-                logger.info(f"Incremental re-chunking: Processing {len(new_submissions)} new submissions")
-            
-            # DESIGN NOTE: Incremental re-chunking intentionally accumulates chunks over time.
-            # Each batch is added with source name "rag_shared_training_update_{chunk_size}".
-            # This accumulation is INTENTIONAL because:
-            # - RAG retrieves most relevant chunks regardless of which batch they're from
-            # - MAX_CHUNKS_PER_SIZE (10,000 per size) caps growth to prevent unbounded memory
-            # - Keeps all historical data available for semantic search
-            # - Simpler than periodic full re-chunk with no risk of data loss during cleanup
-            
-            # Determine chunk size using coordinator-level cycling
-                chunk_size = rag_config.submitter_chunk_intervals[self.current_rechunk_index]
-                self.current_rechunk_index = (self.current_rechunk_index + 1) % len(rag_config.submitter_chunk_intervals)
-                logger.info(f"Incremental re-chunking: Using chunk_size={chunk_size}")
-            
-            # Add each new submission as text chunks
-            # Combine all new submissions into single text to add
-                combined_new_content = "\n\n".join([
-                    f"{'=' * 80}\nSUBMISSION #{sub.get('number') or idx+self.last_ragged_submission_count} | Accepted: {sub.get('timestamp', 'Unknown')}\n{'=' * 80}\n\n{sub['content']}\n"
-                    for idx, sub in enumerate(new_submissions)
-                ])
-            
-            # Add the combined new submissions with current chunk size
-                await rag_manager.add_text(
-                    combined_new_content,
-                    f"rag_shared_training_update_{chunk_size}",
-                    chunk_sizes=[chunk_size],
-                    is_permanent=False
-                )
-            
-            # Mark submissions as RAG'd
-                current_count = await shared_training_memory.get_insights_count()
-                await shared_training_memory.mark_submissions_ragged(current_count)
-            
-                logger.info(f"Incremental re-chunking COMPLETE - {len(new_submissions)} submissions added, chunk_size={chunk_size}")
-            
-            # Broadcast success
-                await self._broadcast("rechunk_complete", {
-                    "chunk_size": chunk_size,
-                    "new_submissions": len(new_submissions),
-                    "total_submissions": current_count,
-                    "mode": "incremental"
-                })
-            
+            await self._rebuild_shared_training_rag_after_cleanup()
         except asyncio.CancelledError:
-            logger.info("Incremental re-chunking cancelled (newer update triggered)")
+            logger.info("Shared-training re-chunking cancelled")
             raise  # Re-raise to properly clean up task
         except Exception as e:
-            logger.error(f"Incremental re-chunking FAILED: {e}", exc_info=True)
+            logger.error(f"Shared-training re-chunking FAILED: {e}", exc_info=True)
             await self._broadcast("rechunk_error", {
                 "error": "Incremental re-chunking failed",
                 "message": "Incremental re-chunking failed but system continues"
@@ -2287,12 +2380,11 @@ class Coordinator:
                 self._rechunk_task = asyncio.create_task(self._rechunk_training_data())
     
     async def _rebuild_shared_training_rag_after_cleanup(self) -> None:
-        """Full RAG rebuild of shared-training content after a cleanup removal.
-        
-        The normal incremental rechunk path is append-only and cannot remove
-        deleted content from RAG. After a prune we must drop all shared-training
-        RAG sources and re-add the current (post-removal) file so retrieval
-        results stay consistent with the live database.
+        """Full RAG rebuild of shared-training content.
+
+        Used after every acceptance, cleanup removal, and proof prune/restore:
+        drop all shared-training RAG sources and re-add the current file's
+        live-context projection so retrieval stays consistent with the database.
         """
         current_path = Path(shared_training_memory.file_path)
         current_count = await shared_training_memory.get_insights_count()

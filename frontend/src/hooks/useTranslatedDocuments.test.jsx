@@ -264,7 +264,7 @@ describe('useTranslatedDocuments', () => {
       parts: { theorem_statement: '$x^2$' },
     });
     expect(result.current.overall).toEqual({
-      status: 'pending', translated: 4, total: 7, queuePosition: 3, requestable: true,
+      status: 'pending', translated: 4, total: 7, queuePosition: 3, waitingReason: '', requestable: true,
     });
     expect(result.current.language).toBe('es');
     expect(result.current.languageName).toBe('Spanish');
@@ -283,8 +283,26 @@ describe('useTranslatedDocuments', () => {
     await flushPromises();
 
     expect(result.current.overall).toEqual({
-      status: 'complete', translated: 7, total: 7, queuePosition: null, requestable: false,
+      status: 'complete', translated: 7, total: 7, queuePosition: null, waitingReason: '', requestable: false,
     });
+  });
+
+  test('a view waits for the user only when no pending document can translate on its own', async () => {
+    const documents = [proofDoc('stuck'), proofDoc('waiting')];
+    const reply = (other) => ({
+      success: true,
+      documents: [
+        statusFor(documents[0], { status: 'pending', translated_units: 1, total_units: 5, waiting_reason: 'Too large.' }),
+        statusFor(documents[1], other),
+      ],
+    });
+    translationAPI.registerDocuments.mockResolvedValue(reply({ status: 'pending', total_units: 2 }));
+    const { result } = renderHook(() => useTranslatedDocuments(documents), { wrapper });
+    await advance(400);
+    await flushPromises();
+    expect(result.current.byKey['proof:autonomous:run:stuck'].waitingReason).toBe('Too large.');
+    expect(result.current.overall.waitingReason).toBe('');
+    expect(result.current.forKey('proof:autonomous:run:stuck').overall.waitingReason).toBe('Too large.');
   });
 
   test('re-looks-up only matching pending hashes on progress and ignores other languages', async () => {
@@ -376,7 +394,7 @@ describe('useTranslatedDocuments', () => {
     expect(result.current.byKey['proof:autonomous:run:a']).toMatchObject({ queuePosition: 0, translated: 1 });
     expect(result.current.byKey['proof:autonomous:run:c']).toMatchObject({ queuePosition: 1 });
     expect(result.current.overall).toEqual({
-      status: 'pending', translated: 3, total: 6, queuePosition: 0, requestable: true,
+      status: 'pending', translated: 3, total: 6, queuePosition: 0, waitingReason: '', requestable: true,
     });
 
     translationAPI.lookupDocuments.mockImplementation(async ({ docHashes }) => ({
@@ -391,7 +409,7 @@ describe('useTranslatedDocuments', () => {
     await advance(800);
     await flushPromises();
     expect(result.current.overall).toEqual({
-      status: 'complete', translated: 6, total: 6, queuePosition: null, requestable: false,
+      status: 'complete', translated: 6, total: 6, queuePosition: null, waitingReason: '', requestable: false,
     });
 
     // Nothing left to translate: queue changes no longer cause lookups.

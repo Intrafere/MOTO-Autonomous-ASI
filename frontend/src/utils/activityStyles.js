@@ -268,8 +268,6 @@ const formatSolutionPathEventBase = (event = '', data = {}) => {
   if (data.message) return data.message;
   const queued = Number(data.queued_proposals || 0);
   switch (event) {
-    case 'solution_path_activated':
-      return 'Progressive solution-path tracking is now active.';
     case 'solution_path_proposal_queued':
       return `A solution-path update was queued for Main Submitter 1 review${queued ? ` (${queued} queued)` : ''}.`;
     case 'solution_path_proposal_reviewing':
@@ -540,6 +538,14 @@ export const formatMasterProofExpansionMessage = (data = {}) => withRouteIdentit
   data,
 );
 
+// A role checked calculations with Wolfram Alpha before answering (counts only).
+export const WOLFRAM_TOOL_USED_EVENT = 'wolfram_tool_used';
+
+export const formatWolframToolUsedMessage = (data = {}) => withRouteIdentity(
+  data.message || 'Wolfram Alpha: the model checked a calculation for this answer.',
+  data,
+);
+
 // A model reply MOTO accepted after a visible, guarded normalization (a
 // mislabeled field or stray characters in its JSON). The backend composes the
 // sentence; the fallback only covers payloads that arrive without one.
@@ -753,8 +759,6 @@ const isFailedProofRoundEvent = (event = '', data = {}) => (
 export const getActivityIcon = (event = '', item = {}) => {
   if (isFailedProofRoundEvent(event, item?.data || item || {})) return '!';
   switch (event) {
-    case 'solution_path_activated':
-      return '◇';
     case 'solution_path_proposal_queued':
       return '+';
     case 'solution_path_proposal_reviewing':
@@ -816,6 +820,8 @@ export const getActivityIcon = (event = '', item = {}) => {
       return '⧗';
     case MASTER_PROOF_EXPANSION_EVENT:
       return '⤢';
+    case WOLFRAM_TOOL_USED_EVENT:
+      return '∑';
     case MODEL_OUTPUT_NORMALIZED_EVENT:
       return 'ℹ';
     case MODEL_OUTPUT_CONTRACT_FAILED_EVENT:
@@ -1102,7 +1108,11 @@ export const getActivityClass = (event = '', item = {}) => {
     return 'activity-warning';
   }
 
-  if (event === MASTER_PROOF_EXPANSION_EVENT || event === MODEL_OUTPUT_NORMALIZED_EVENT) {
+  if (
+    event === MASTER_PROOF_EXPANSION_EVENT
+    || event === WOLFRAM_TOOL_USED_EVENT
+    || event === MODEL_OUTPUT_NORMALIZED_EVENT
+  ) {
     return 'activity-info';
   }
 
@@ -1156,7 +1166,6 @@ export const getActivityClass = (event = '', item = {}) => {
   if (
     event === 'assistant_proof_pack_updated' ||
     event === 'proof_novelty_assessment_started' ||
-    event === 'solution_path_activated' ||
     event === 'solution_path_proposal_queued' ||
     event === 'solution_path_proposal_reviewing'
   ) {

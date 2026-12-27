@@ -10,6 +10,8 @@ import {
   formatEmptyProofDiscoveryMessage,
   formatHungConnectionMessage,
   MASTER_PROOF_EXPANSION_EVENT,
+  WOLFRAM_TOOL_USED_EVENT,
+  formatWolframToolUsedMessage,
   formatMasterProofExpansionMessage,
   MODEL_OUTPUT_NORMALIZED_EVENT,
   formatModelOutputNormalizedMessage,
@@ -439,7 +441,6 @@ test('dedupes proof activity by notification or run identity while preserving sc
 
 test('styles and formats every solution-path lifecycle event', () => {
   const expectations = {
-    solution_path_activated: ['◇', 'activity-info'],
     solution_path_proposal_queued: ['+', 'activity-info'],
     solution_path_proposal_reviewing: ['◎', 'activity-info'],
     solution_path_updated: ['✓', 'activity-success'],
@@ -826,6 +827,14 @@ test('a stored master proof is recognised by its kind and reports its steps', ()
   expect(formatMasterProofBadge({ proof_kind: 'master_proof' })).toBe('Master proof');
   expect(isMasterProof({ proof_kind: 'individual', solver: 'Lean 4' })).toBe(false);
   expect(isMasterProof({})).toBe(false);
+});
+
+test('Wolfram Alpha activity keeps the backend sentence and is informational', () => {
+  expect(getActivityIcon(WOLFRAM_TOOL_USED_EVENT)).toBe('∑');
+  expect(getActivityClass(WOLFRAM_TOOL_USED_EVENT, { data: {} })).toBe('activity-info');
+  expect(formatWolframToolUsedMessage({
+    message: 'Wolfram Alpha: the model checked 2 calculations for this answer.',
+  })).toBe('Wolfram Alpha: the model checked 2 calculations for this answer.');
 });
 
 test('master proof expansion activity keeps the backend sentence and is informational', () => {

@@ -2257,6 +2257,10 @@ class ProofVerificationStage:
                         except FreeModelExhaustedError as exc:
                             await cancel_and_drain(set(done_tasks) - {future})
                             await save_checkpoint("provider_paused")
+                            if not is_provider_credit_pause_error(exc):
+                                # A cooldown ends by itself; only exhausted account
+                                # credits need the pause that waits for a reset.
+                                raise
                             raise ProofVerificationProviderPause(
                                 str(exc),
                                 remaining_unprocessed_candidates(),
@@ -2854,6 +2858,8 @@ class ProofVerificationStage:
                 error=exc,
             )
             await save_checkpoint("provider_paused")
+            if is_provider_credit_pause_error(exc):
+                raise ProofVerificationProviderPause(str(exc)) from exc
             raise
         except LeanWorkspaceRepairRequiredError as exc:
             await broadcast_candidate_list_interrupted(

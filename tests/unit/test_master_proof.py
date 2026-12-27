@@ -478,6 +478,38 @@ class MasterProofSolverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._kinds()[-1], "completed")
         self.assertTrue((self.directory / "master_proof_key.lean").is_file())
 
+    async def test_forbidden_axiom_in_a_step_is_feedback_for_that_step(self):
+        audited = []
+
+        async def audit(*, lean_code, allowed_baseline="", allow_placeholders=False):
+            audited.append(allow_placeholders)
+            bad = "FORBIDDEN" in lean_code
+            return SimpleNamespace(valid=not bad, reason="uses axiom `cheat`" if bad else "")
+
+        agent = _ScriptedAgent(
+            scaffold=[
+                _scaffold_submission(SCAFFOLD + "-- FORBIDDEN\n"),
+                _scaffold_submission(),
+            ],
+            obligations={
+                "step_one": [
+                    _proof("lemma step_one (n : Nat) : n + 0 = n := by\n  exact FORBIDDEN"),
+                    _proof(STEP_ONE_PROOF),
+                ],
+                "step_two": [_proof(STEP_TWO_PROOF)],
+            },
+        )
+        with patch.object(master_proof_module, "audit_lean_proof_axioms", audit):
+            outcome = await self._solver(agent).run()
+
+        self.assertTrue(outcome.success)
+        self.assertNotIn("FORBIDDEN", outcome.lean_code)
+        self.assertEqual(len(self.state.scaffold_attempts), 1)
+        self.assertEqual(agent.seen_errors["step_one"], [[], ["uses axiom `cheat`"]])
+        rejected = [p for kind, p in self.events if kind == "attempt_failed"]
+        self.assertEqual([p["failure_kind"] for p in rejected], ["integrity_rejected"] * 2)
+        self.assertTrue(audited and all(audited))
+
     async def test_sorry_can_expand_repeatedly_and_children_get_fresh_budgets(self):
         expand_one = _proof(
             "lemma aux_a (n : Nat) : n = n := by\n  sorry\n\n" + STEP_ONE_PROOF

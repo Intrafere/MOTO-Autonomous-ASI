@@ -177,6 +177,7 @@ async def test_submitter_main_call_and_json_repair_retry_send_the_copy_number(mo
     coordinator = SimpleNamespace(
         submitter_temperature_variant=lambda submitter_id: 2 if submitter_id == 3 else 0,
         get_projected_shared_training_content=mock.AsyncMock(return_value=""),
+        get_completion_review_guidance=mock.AsyncMock(return_value=()),
         validator_model="a/model",
     )
     agent = SubmitterAgent(

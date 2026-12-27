@@ -20,6 +20,7 @@ from backend.shared.model_error_utils import is_non_retryable_model_error
 from backend.shared.model_output_contract import report_model_output_normalizations
 from backend.shared.models import LeanCompileReceipt, ProofAttemptFeedback
 from backend.shared.prompt_feedback_budget import project_lean_feedback
+from backend.shared.wolfram_tool import WOLFRAM_USE_LEAN
 
 logger = logging.getLogger(__name__)
 
@@ -523,6 +524,7 @@ async def verify_brainstorm_proof_candidate(
                 model=model_id,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=max_tokens,
+                _moto_wolfram_use=WOLFRAM_USE_LEAN,
             )
             if not response or not response.get("choices"):
                 raise ValueError("Proof repair model returned no choices.")

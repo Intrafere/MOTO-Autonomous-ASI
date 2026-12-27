@@ -19,7 +19,11 @@ from backend.compiler.agents.high_param_submitter import HighParamSubmitter
 from backend.compiler.agents.writer_submitter import WritingSubmitter
 from backend.shared.config import system_config
 from backend.shared.models import ContextPack
-from backend.shared.provider_errors import ProviderContextLengthError, ProviderRouteIdentity
+from backend.shared.provider_errors import (
+    ProviderContextLengthError,
+    ProviderRepairRequiredError,
+    ProviderRouteIdentity,
+)
 
 
 def _context_error() -> ProviderContextLengthError:
@@ -259,3 +263,71 @@ async def test_tool_loop_forwards_shed_pending_on_every_turn(writer, monkeypatch
         task_id="comp_writer_002", initial_prompt="prompt"
     )
     assert _shed_flags(generate) == [False]
+
+
+# ------------------------------------------- provider failures are never "no work"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["submit_construction", "submit_review"])
+async def test_writer_raises_repair_required_failures(method, monkeypatch):
+    monkeypatch.setattr(system_config, "wolfram_alpha_enabled", False)
+    monkeypatch.setattr(system_config, "compiler_writer_context_window", 32000)
+    monkeypatch.setattr(system_config, "compiler_writer_max_output_tokens", 2000)
+    monkeypatch.setattr(writer_module.outline_memory, "get_outline", AsyncMock(return_value="OUTLINE"))
+    monkeypatch.setattr(writer_module.paper_memory, "get_paper", AsyncMock(return_value="PAPER"))
+    monkeypatch.setattr(
+        writer_module.compiler_rag_manager,
+        "retrieve_for_mode",
+        AsyncMock(return_value=ContextPack(text="", source_map={}, evidence=[])),
+    )
+    failure = ProviderRepairRequiredError(
+        provider="xai_grok_oauth",
+        provider_label="xAI Grok",
+        role_id="compiler_writer",
+        model="grok",
+        reason="spending_limit",
+        message="Raise the spending limit.",
+    )
+    monkeypatch.setattr(
+        writer_module.api_client_manager, "generate_completion", AsyncMock(side_effect=failure)
+    )
+    submitter = WritingSubmitter(model_name="writer", user_prompt="write it")
+
+    with pytest.raises(ProviderRepairRequiredError):
+        await getattr(submitter, method)()
+
+
+def test_provider_context_rejection_is_a_context_overflow():
+    from backend.compiler.core.compiler_coordinator import _classify_submitter_error
+
+    assert _classify_submitter_error(_context_error())[0] == "Context overflow"
+
+
+@pytest.mark.asyncio
+async def test_untyped_transient_failure_waits_and_restarts_the_compiler(monkeypatch):
+    from backend.compiler.core import compiler_coordinator as coordinator_module
+
+    coordinator = coordinator_module.CompilerCoordinator()
+    coordinator.is_running = True
+    coordinator._broadcast = AsyncMock()
+    failure = RuntimeError("Strict boost call failed for task t: OpenRouter connection failed")
+    monkeypatch.setattr(
+        coordinator_module.outline_memory, "get_outline", AsyncMock(side_effect=failure)
+    )
+    monkeypatch.setattr(
+        coordinator_module.paper_memory, "get_paper", AsyncMock(side_effect=failure)
+    )
+
+    async def stop_while_waiting(*_args, **_kwargs):
+        coordinator.is_running = False
+
+    wait = AsyncMock(side_effect=stop_while_waiting)
+    monkeypatch.setattr(
+        coordinator_module.api_client_manager, "wait_for_retryable_provider_error", wait
+    )
+
+    await coordinator._main_workflow()
+
+    wait.assert_awaited_once()
+    assert "compiler_error" not in [call.args[0] for call in coordinator._broadcast.await_args_list]

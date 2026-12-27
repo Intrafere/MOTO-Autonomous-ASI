@@ -539,6 +539,11 @@ class OpenAICompatibleClient(SubscriptionApiKeyClient):
         endpoint = self.endpoint(endpoint_id)
         return endpoint.model(model_id) if endpoint is not None else None
 
+    def offers_tools(self, routed: str) -> bool:
+        """False when the user turned tool calling off or the endpoint refused it."""
+        settings = self.model_settings(routed)
+        return (settings is None or settings.supports_tools) and routed not in self._tools_refused
+
     def _store_endpoints(self, endpoints: Tuple[EndpointConfig, ...]) -> None:
         from backend.shared.config import system_config
         from backend.shared.runtime_settings import save_openai_compatible_runtime_settings

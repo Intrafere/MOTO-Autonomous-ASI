@@ -259,7 +259,7 @@ class TranslationQueueItem(BaseModel):
 
 
 class TranslationActiveItem(BaseModel):
-    """A running job and the part it is translating (1-based unit numbers)."""
+    """A running job and the units of the attempt being checked (1-based; 0 while the translator chooses them)."""
 
     doc_hash: str
     doc_title: str
@@ -267,12 +267,24 @@ class TranslationActiveItem(BaseModel):
     part_start: int
     part_end: int
     attempt: int
-    accepted_count: int
-    keep_streak: int
+    accepted_count: int = Field(description="Accepted attempts at the document so far.")
+    keep_count: int = Field(description="How often the translator kept the translation as it is.")
 
 
 class TranslationRepairState(BaseModel):
     reason: str
+    message: str
+    guidance: str
+    role_id: str
+    route_identity: str
+
+
+class TranslationSetAsideItem(BaseModel):
+    """A document that waits alone because it does not fit a translator model's context window."""
+
+    doc_hash: str
+    doc_title: str
+    language_key: str
     message: str
     guidance: str
     role_id: str
@@ -303,7 +315,7 @@ class TranslationUsage(BaseModel):
     completion_tokens: int
     accepted_attempts: int
     rejected_attempts: int
-    finalized_parts: int
+    finalized_parts: int = Field(description="How many attempts finished at least one unit.")
     check_failures: int
 
 
@@ -326,6 +338,10 @@ class TranslationStatusResponse(BaseModel):
     queue: List[TranslationQueueItem] = Field(max_length=STATUS_QUEUE_LIMIT)
     active: List[TranslationActiveItem]
     repair: Optional[TranslationRepairState] = None
+    set_aside: List[TranslationSetAsideItem] = Field(
+        default_factory=list,
+        description="Documents waiting for a larger context window while others may keep translating (first 20).",
+    )
     translate_all: TranslationTranslateAllStatus
     usage: TranslationUsage
     recent_activity: List[Dict[str, Any]]
@@ -406,6 +422,9 @@ class TranslationDocumentStatus(BaseModel):
     automatic: bool = Field(
         default=False,
         description="A checked mode's current run includes this document, so it translates automatically.",
+    )
+    waiting_reason: str = Field(
+        default="", description="Why this pending document waits for the user; empty when it is not blocked."
     )
 
 

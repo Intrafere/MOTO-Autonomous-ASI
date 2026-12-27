@@ -191,6 +191,48 @@ async def test_well_formed_batch_reply_still_returns_one_decision_per_submission
     assert len(calls) == 1
 
 
+# Wording a keyword filter once rejected before the Validator model saw it.
+_REFUTATION_PHRASES = [
+    "Assume a zero exists; this contradicts Lemma 2.",
+    "The bound is inconsistent with the 1998 numerical data.",
+    "The evidence does not support the converse.",
+    "This is not true for n = 2, so the hypothesis n > 2 is needed.",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", _REFUTATION_PHRASES)
+async def test_refutation_wording_is_judged_by_the_validator_model(monkeypatch, content):
+    accept = {"decision": "accept", "reasoning": "Sound argument.", "summary": ""}
+    agent, calls = _validator(monkeypatch, accept)
+    submission = _submission(1).model_copy(update={"content": content})
+
+    [result] = await agent.validate_batch([submission])
+
+    assert result.decision == "accept"
+    assert len(calls) == 1
+    assert content in calls[0]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_refutation_wording_stays_in_the_validated_batch(monkeypatch):
+    agent, calls = _validator(
+        monkeypatch,
+        {"decisions": [_decision(n, "accept") for n in (1, 2, 3)]},
+    )
+    submissions = [
+        _submission(n).model_copy(update={"content": _REFUTATION_PHRASES[n - 1]})
+        for n in (1, 2, 3)
+    ]
+
+    results = await agent.validate_batch(submissions)
+
+    assert [result.decision for result in results] == ["accept"] * 3
+    assert len(calls) == 1
+    for submission in submissions:
+        assert submission.content in calls[0]["messages"][0]["content"]
+
+
 @pytest.mark.asserts_law("model_output.normalizations_visible_and_guarded")
 @pytest.mark.asyncio
 async def test_batch_mislabeled_reasoning_key_is_relabeled_and_reported(monkeypatch):

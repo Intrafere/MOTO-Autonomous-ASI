@@ -68,7 +68,7 @@ decision is not a contract failure: it is published as `validator_batch_interrup
 submitter prompt starts with at most the newest five whole rejection entries and
 removes the oldest one at a time only as needed after complete-prompt token counting
 (including provider context rejection). Retained entries are reserved before optional
-shared/local training, which offloads to RAG first, and the Creativity Emphasis block
+shared training, which offloads to RAG first, and the Creativity Emphasis block
 is skipped before any entry is removed. The newest entry remains mandatory direct
 feedback; if it still does not fit, the normal context-overflow lifecycle stops the
 affected workflow.
@@ -81,7 +81,7 @@ User prompt ALWAYS direct injected. Context allocation is direct-first and offlo
 
 ### CONTEXT DISTRIBUTION RULES
 
-Direct injection first, with the allocator preserving the canonical RAG/evidence reserve documented in `rag-design-for-overall-program.md`. Halt with error if user prompt exceeds the mandatory direct-context budget.
+Direct injection first; no RAG space is reserved from optional blocks unless something fails to fit (see `rag-design-for-overall-program.md`). Halt with error if user prompt exceeds the mandatory direct-context budget.
 
 No context carryover between prompts (only system-intended DB/submission transfers).
 
@@ -91,11 +91,13 @@ All Aggregator offload order and source-exclusion rules are centralized in `rag-
 
 User selects model per role. Multiple roles can share a model. Models load with user-set context sizes. Aggregator settings also expose one shared `aggregator_assistant` memory-search LLM role for optional verified Lean proof-history support; it cannot redirect or mathematically reinterpret an unrelated parent goal, and returning no support is valid. Built-in/default profiles set Assistant equal to the primary Validator, and Session History Memory disabled greys Assistant out. Assistant may provide up to 7 prior verified proofs, reuses useful packs for two eligible receiver reads before refresh, skips true no-external-history targets because it only performs proof-memory retrieval for now, uses run-scoped cooldown for repeated zero-useful or stagnant retrieval, shuts down only for repeated zero-useful retrieval in the current run, hides skip/backoff/shutdown turns while showing Assistant model-output failures in live activity, and never injects into validator prompts.
 
-Per-role Supercharge is optional. When enabled for a submitter or validator, `api_client_manager.generate_completion()` answers that role call through successive steps, like a brainstorm: the role answers, the Aggregator Validator (`aggregator_validator`; a Supercharged Validator checks itself) accepts or rejects with feedback, and the role then improves on its accepted answer or asks to keep it, until its Acceptance Depth (default 3, any positive integer, set beside the checkbox) is accepted; the latest accepted answer is returned. Every step uses the role's own temperature. Answers and the newest five rejections shown back are sanitized visible text; private thought/channel/control transcript text must never be fed back as feedback, brainstorm memory, or Supercharge context. If Boost applies to that role/task, all internal Supercharge calls use the Boost config first. Tool-call requests bypass Supercharge. This never changes submitter scheduling or the workflow Validator's own queue decisions.
+Per-role Supercharge is optional. When enabled for a submitter or validator, `api_client_manager.generate_completion()` answers that role call through successive steps, like a brainstorm: the role answers, the Aggregator Validator (`aggregator_validator`; a Supercharged Validator checks itself) accepts or rejects with feedback, and the role then improves on its accepted answer or asks to keep it, until its Acceptance Depth (default 3, any positive integer, set beside the checkbox) is accepted; the latest accepted answer is returned. Every step uses the temperature of the call it answers (a duplicate copy keeps its spread value). Answers and the newest five rejections shown back are sanitized visible text; private thought/channel/control transcript text must never be fed back as feedback, brainstorm memory, or Supercharge context. If Boost applies to that role/task, all internal Supercharge calls use the Boost config first. Tool-call requests bypass Supercharge. This never changes submitter scheduling or the workflow Validator's own queue decisions.
 
 Each role sends its own temperature, which is none (the model's default) unless the user sets one. Only submitters that are extra copies of the same model (same provider, model, host, and temperature) are spread from it, in submitter order, as `api-key-controls.md` Per-Role Temperature describes; submitters running different models keep their own settings. This includes single-model mode.
 
 When developer-enabled `creativity_emphasis_boost_enabled` is true, every fifth valid submission slot per Aggregator submitter uses the normal submitter prompt plus a small Creativity Emphasis Boost block. This block may encourage extreme creativity, near-solutions, or adjacent solutions only when apparent, appearing true, and potentially very helpful; validators are unchanged, and accepted/rejected WebSocket payloads mark `creativity_emphasized`. The extra block must be budgeted before prompt assembly; if it would overflow the configured context, skip the block for that slot and run the normal prompt.
+
+While Wolfram Alpha is enabled, submitters may check calculations with it before submitting (`api-key-controls.md` Wolfram Alpha tool); the validator and topic/title exploration children never do.
 
 ## Single-Model Mode
 When ALL submitters AND validator use the same LM Studio model → single-model mode (every other provider serves parallel calls, so a shared model there keeps the parallel workflow):
@@ -120,7 +122,7 @@ Accepted submissions database: never truncated. Live preview shows exact non-tru
 
 ## Progressive Solution Path
 
-Manual Aggregator owns one durable Progressive Solution Path for the whole manual Aggregator→Compiler run. It is absent from prompts and UI until the fifth accepted brainstorm event; acceptance counting is monotonic across Stop/Start, remains distinct from cleanup-reduced retained database size, and does not include validation, proof, or paper events. Normal Manual Aggregator owns this count; parent-controlled child Aggregators share the manager without count authority. After activation, the current Main Submitter 1-approved canonical revision proposed by the semantic validator is optional advisory direct context.
+Manual Aggregator owns one durable Progressive Solution Path for the whole manual Aggregator→Compiler run. It is present from run start and shown in prompts even when empty; parent-controlled child Aggregators share the manager without owning another. The current Main Submitter 1-approved canonical revision proposed by the semantic validator is optional advisory direct context.
 
 Only the existing semantic validator may originate an optional update, as a separately parsed addition to its normal JSON, and only for material route/goal/evidence changes or meaningful step status—not routine nuance. Malformed or omitted path data cannot change the primary decision. Proposals are durably queued without blocking validation and are transactionally reviewed by a dedicated role copied exactly from Main Submitter 1. Only completely valid approved revisions become canonical; hard failures enter explicit user-repair state and resume only through the generation-fenced retry action. Stop/crash preserves the plan and pending work; explicit manual Clear removes it and is serialized against same-run reacquisition.
 
@@ -130,7 +132,7 @@ Every 7th tracked acceptance (`total_acceptances % 7 == 0`, minimum 7 before fir
 
 **Phase 1**: Validator reviews the accepted-submissions database and identifies AT MOST ONE for removal (redundant, contradicted, superseded, or provides no unique value). If the complete database fits, it is direct-injected in full. If it does not fit, cleanup must use the normal direct-first/RAG fallback path instead of skipping or truncating; the review is then evidence-bounded by retrieved context.
 
-**Phase 2** (only if removal proposed): Validator self-validates its removal proposal. Conservative default: if uncertain, reject removal. If validated: execute removal + full RAG rebuild (all shared-training sources are dropped and re-indexed from the post-removal file so deleted content is no longer retrievable).
+**Phase 2** (only if removal proposed): Validator self-validates its removal proposal. Conservative default: if uncertain, reject removal. A reply that stays unusable after one bounded repair is operational (`model_output_contract_failed`), never a "no removal" decision: that review is skipped and every submission is kept. If validated: execute removal + full RAG rebuild (all shared-training sources are dropped and re-indexed from the post-removal file so deleted content is no longer retrievable).
 
 **Cleanup toggle**: `enable_cleanup_review` (default True) can be set False at `Coordinator.initialize()` to disable cleanup for short-lived mini-brainstorm phases (topic exploration, title exploration).
 
@@ -142,7 +144,7 @@ Every 7th tracked acceptance (`total_acceptances % 7 == 0`, minimum 7 before fir
 
 ## RAG Refresh
 
-New submission acceptance → synchronously persists to accepted memory and asynchronously triggers incremental RAG refresh (no full re-RAG). Submitters see fresh direct memory on the next API call; RAG-only fallback freshness can lag briefly while the background refresh completes.
+New submission acceptance → synchronously persists to accepted memory and asynchronously triggers a background rebuild of the shared-training RAG source at all four chunk sizes from the live-context projection. Submitters see fresh direct memory on the next API call; RAG-only fallback freshness can lag briefly while the background refresh completes.
 
 Proof live-context pruning projects linked inline Lean-proof submissions out of both direct accepted memory and Aggregator RAG for the owning run. Prune/restore replaces stale incremental RAG sources from the same projection; canonical accepted memory remains complete.
 

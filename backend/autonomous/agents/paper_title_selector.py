@@ -447,13 +447,14 @@ class PaperTitleSelectorAgent:
                 title_reasoning=title_reasoning
             )
             from backend.shared.solution_path.integration import with_validator_hook
-            prompt = with_validator_hook(
-                prompt, getattr(self, "solution_path_manager", None)
-            )
-
             max_input_tokens = rag_config.get_available_input_tokens(
                 self.validator_context_window,
                 self.validator_max_output_tokens,
+            )
+            prompt = with_validator_hook(
+                prompt,
+                getattr(self, "solution_path_manager", None),
+                max_input_tokens=max_input_tokens,
             )
             prompt_tokens = count_tokens(prompt)
             if prompt_tokens > max_input_tokens:

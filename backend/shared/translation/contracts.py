@@ -7,7 +7,7 @@ Pre-checks run before the semantic validator and return actionable feedback for
 the translator; they are never recorded as validator decisions.
 
 Units are numbered from 1 (``UnitView.number``) in model-facing text and in
-parsed responses; job state, finals, and part ranges use occurrence indexes
+parsed responses; job state and finals use occurrence indexes
 (``UnitView.occurrence``, which is the unit number minus 1).
 """
 from __future__ import annotations
@@ -33,7 +33,9 @@ from .segmentation import (
 
 TRANSLATOR_NOTES_MAX_CHARS = 1200
 REASONING_MAX_CHARS = 2000
-FEEDBACK_MAX_CHARS = 900
+# A safety bound on one feedback entry, far above a normal one; a cut is marked.
+FEEDBACK_MAX_CHARS = 8000
+FEEDBACK_CUT_MARK = " [feedback shortened here]"
 PROBE_NAME_MAX_CHARS = 60
 PROBE_MAX_LANGUAGES = 300
 LENGTH_RATIO_MIN = 0.2
@@ -49,7 +51,7 @@ STATUS_KEPT = "kept"
 
 _PLACEHOLDER_SHAPE_RE = re.compile(r"\[\[(?:MOTO|M)\d+\]\]")
 # Markup of the model-facing document views; a translation must not copy it.
-_VIEW_MARKUP_RE = re.compile(r"<<U\d+>>|\[KEPT AS IS")
+_VIEW_MARKUP_RE = re.compile(r"<<U\d+>>|\[KEPT AS IS|\[END KEPT AS IS\]")
 _NUMERIC_RE = re.compile(r"^\d+$", re.ASCII)
 _MAX_LISTED_TOKENS = 12
 _MAX_LISTED_MARKER_MISMATCHES = 5
@@ -124,6 +126,14 @@ def _optional_text(value: Any, limit: int) -> str:
     if not isinstance(value, str):
         value = str(value)
     return value.strip()[:limit].strip()
+
+
+def bounded_feedback(value: Any) -> str:
+    """One feedback entry, whole unless it passes the safety bound, where the cut is marked."""
+    text = "" if value is None else str(value).strip()
+    if len(text) <= FEEDBACK_MAX_CHARS:
+        return text
+    return text[: FEEDBACK_MAX_CHARS - len(FEEDBACK_CUT_MARK)].rstrip() + FEEDBACK_CUT_MARK
 
 
 def _as_number(value: Any) -> Optional[int]:
@@ -214,8 +224,9 @@ def _parse_keep_attempts(raw: Any) -> Tuple[int, ...]:
 def parse_translator_attempt(raw_text: str) -> TranslatorAttempt:
     """Parse one translator response in the "translate" or "keep" form.
 
-    An empty unit translation or an empty ``keep_attempts`` list parses; the
-    pre-check reports it as actionable feedback.
+    An empty unit translation parses; the pre-check reports it as actionable
+    feedback. An empty ``keep_attempts`` list keeps the whole translation as it
+    is. ``units`` may be empty only when the response makes edits.
     """
     payload = _load_json_object(raw_text)
     action = payload.get("action")
@@ -239,10 +250,12 @@ def parse_translator_attempt(raw_text: str) -> TranslatorAttempt:
             'a "translate" response must not name keep_attempts; use the "keep" form to keep '
             "earlier attempts"
         )
+    edits = _parse_edits(payload.get("edits"))
+    edits_only = bool(edits) and not _is_present(payload.get("units"))
     return TranslatorAttempt(
         action=ACTION_TRANSLATE,
-        units=_parse_units(payload.get("units")),
-        edits=_parse_edits(payload.get("edits")),
+        units=() if edits_only else _parse_units(payload.get("units")),
+        edits=edits,
         translator_notes=notes,
     )
 
@@ -280,9 +293,9 @@ def parse_validator_decisions(
                 f'decision for attempt {number} must be "accept" or "reject"'
             )
         reasoning = _optional_text(item.get("reasoning"), REASONING_MAX_CHARS)
-        feedback = _optional_text(item.get("feedback"), FEEDBACK_MAX_CHARS)
+        feedback = bounded_feedback(item.get("feedback"))
         if decision == "reject" and not feedback:
-            feedback = reasoning[:FEEDBACK_MAX_CHARS].strip()
+            feedback = bounded_feedback(item.get("reasoning"))
             if not feedback:
                 raise TranslationContractError(f"feedback is required for rejected attempt {number}")
         decisions.append(
@@ -335,7 +348,6 @@ def attempt_record(
         "status": status,
         "feedback": "",
         "reasoning": "",
-        "accepted_order": None,
     }
 
 
@@ -398,6 +410,19 @@ def disputing_keep(
         and _judgment_key(other) < key
     ]
     return max(disputes, key=_judgment_key, default=None)
+
+
+def unit_ranges(occurrences: Iterable[int]) -> str:
+    """Name occurrence indexes as unit ranges, such as "U1 to U4, U9"."""
+    ranges: list[list[int]] = []
+    for occurrence in sorted(set(occurrences)):
+        if ranges and occurrence == ranges[-1][1] + 1:
+            ranges[-1][1] = occurrence
+        else:
+            ranges.append([occurrence, occurrence])
+    return ", ".join(
+        f"U{start + 1}" if start == end else f"U{start + 1} to U{end + 1}" for start, end in ranges
+    )
 
 
 def _plural(count: int, singular: str, plural: str) -> str:
@@ -542,61 +567,56 @@ def _match_count(text: str, find: str) -> int:
     return count
 
 
-def _keep_problems(part_state: Optional[Mapping[str, Any]], attempt: TranslatorAttempt) -> list[str]:
+def _without_translation(untranslated: Collection[int]) -> str:
+    """Such as "U3 has no translation" or "U3 to U5 have no translation"."""
+    return f"{unit_ranges(untranslated)} {'has' if len(untranslated) == 1 else 'have'} no translation"
+
+
+def _keep_problems(
+    attempts: Iterable[Mapping[str, Any]], attempt: TranslatorAttempt, untranslated: Collection[int]
+) -> list[str]:
     if not attempt.keep_attempts:
+        if not untranslated:
+            return []
         return [
-            'Your "keep" response names no attempts. Name the earlier attempt or attempts to keep '
-            'in "keep_attempts", or use the "translate" form.'
+            f"The translation cannot be kept as it is yet: {_without_translation(untranslated)}. Use "
+            'the "translate" form for a part that includes an untranslated unit.'
         ]
-    statuses = {
-        _as_number(entry.get("number")): str(entry.get("status") or "")
-        for entry in ((part_state or {}).get("attempts") or [])
-        if isinstance(entry, Mapping)
-    }
+    statuses = {_as_number(entry.get("number")): entry.get("status") for entry in attempts}
     problems: list[str] = []
     for number in attempt.keep_attempts:
         status = statuses.get(number)
-        if status in {STATUS_ACCEPTED, STATUS_REJECTED}:
+        if status == STATUS_REJECTED:
             continue
         if status == STATUS_CHECK_FAILED:
             problems.append(
-                f"Attempt {number} failed the automatic checks, so it cannot be kept. Keep an "
-                'accepted or rejected attempt, or use the "translate" form.'
-            )
-        elif status == STATUS_KEPT:
-            problems.append(
-                f"Attempt {number} was itself a keep response and has no translation to keep. "
-                "Name the accepted or rejected attempt instead."
+                f"Attempt {number} failed the automatic checks, so the validator cannot judge it. "
+                'Correct it in the "translate" form.'
             )
         else:
             problems.append(
-                f"Attempt {number} does not exist for this part. Keep only attempts shown under "
-                "EARLIER ATTEMPTS AT THIS PART."
+                f"Attempt {number} is not a rejected attempt shown under EARLIER ATTEMPTS. Name only "
+                'rejected attempts shown there in "keep_attempts", or leave the list empty to keep the '
+                "whole translation as it is."
             )
     return problems
 
 
 def _range_problems(
     occurrences: Sequence[int],
-    locked_range: Optional[Tuple[int, int]],
-    cursor: int,
-    max_end: int,
+    unit_count: int,
+    untranslated: Collection[int],
+    max_end: Optional[int],
 ) -> list[str]:
-    if locked_range is not None:
-        start, end = locked_range
-        if list(occurrences) == list(range(start, end + 1)):
-            return []
-        return [
-            f"This part is units U{start + 1} to U{end + 1}, which already have an accepted "
-            "translation. Translate exactly those units, in order, with none added or left out."
-        ]
+    """Check the run of units an attempt chose; ``max_end`` is the last unit that fits its output."""
     problems: list[str] = []
-    if occurrences[0] != cursor:
-        problems.append(
-            f"Your part must start at unit U{cursor + 1}, the first unit that is not translated "
-            f"yet; it starts at U{occurrences[0] + 1}."
-        )
     for previous, current in zip(occurrences, occurrences[1:]):
+        if current <= previous:
+            problems.append(
+                f"List each unit of a part once, in ascending order: your response gives U{current + 1} "
+                f"after U{previous + 1}."
+            )
+            break
         if current != previous + 1:
             problems.append(
                 f"The units of a part must be consecutive and in order: after U{previous + 1} "
@@ -605,10 +625,17 @@ def _range_problems(
             )
             break
     last = max(occurrences)
-    if last > max_end:
+    if last >= unit_count:
+        problems.append(f"Your part reaches U{last + 1}, but the document ends at U{unit_count}.")
+    elif max_end is not None and last > max_end:
         problems.append(
-            f"Your part reaches U{last + 1}, but this attempt may end no later than "
-            f"U{max_end + 1}. Stop at a natural break by U{max_end + 1}."
+            f"Your part is too long for one response: starting at U{occurrences[0] + 1}, it may end "
+            f"no later than U{max_end + 1}, but it reaches U{last + 1}."
+        )
+    if untranslated and not set(untranslated).intersection(occurrences):
+        problems.append(
+            f"Every unit of your part already has a translation, but {_without_translation(untranslated)} "
+            "yet. Choose a part that includes at least one unit that is not translated yet."
         )
     return problems
 
@@ -619,7 +646,6 @@ def _edit_problems(
     sources: Mapping[str, str],
     finals: Mapping[int, str],
     part: Collection[int],
-    visible: Optional[Collection[int]],
 ) -> list[str]:
     """Check edits in order; later edits of a unit apply to the text left by earlier ones."""
     problems: list[str] = []
@@ -641,12 +667,6 @@ def _edit_problems(
             problems.append(
                 f"{label} targets a unit that is not translated yet. Edit only units that already "
                 "have a translation."
-            )
-            continue
-        if visible is not None and occurrence not in visible:
-            problems.append(
-                f"{label} targets a unit that is not shown in the translation so far. Edit only "
-                "units shown there."
             )
             continue
         if not edit.find:
@@ -693,38 +713,43 @@ def _edit_problems(
 def precheck_attempt(
     views: Sequence[UnitView],
     finals: Mapping[Any, str],
-    part_state: Optional[Mapping[str, Any]],
+    attempts: Iterable[Mapping[str, Any]],
     attempt: TranslatorAttempt,
-    max_end: int,
     *,
     plan: DocumentPlan,
-    visible: Optional[Collection[int]] = None,
+    max_end: Optional[int] = None,
+    untranslated: Optional[Collection[int]] = None,
 ) -> list[str]:
     """Return deterministic, actionable problems with ``attempt``; [] when it passes.
 
-    ``finals`` maps occurrence indexes to unit-local final translations,
-    ``part_state`` is the job's persisted part (or None before the first
-    attempt), ``max_end`` is the last occurrence index an unlocked part may
-    reach, and ``visible`` optionally lists the occurrence indexes shown in a
-    windowed view (edits may only target those).
+    ``finals`` maps occurrence indexes to unit-local current translations and
+    ``attempts`` holds the job's stored attempt records. ``max_end`` is the
+    last occurrence index the attempt may reach from the unit it starts at
+    (None: no limit). ``untranslated`` lists the occurrences without a
+    translation when they differ from those missing in ``finals``.
     """
+    final_texts = occurrence_texts(finals)
+    if untranslated is None:
+        untranslated = [view.occurrence for view in views if view.occurrence not in final_texts]
     if attempt.action == ACTION_KEEP:
-        return _keep_problems(part_state, attempt)
+        return _keep_problems(attempts, attempt, untranslated)
 
     by_occurrence = {view.occurrence: view for view in views}
     sources = {segment.source_hash: segment.masked_text for segment in plan.segments}
-    final_texts = occurrence_texts(finals)
     occurrences = [number - 1 for number, _ in attempt.units]
-    if not occurrences:
-        return ['Your "translate" response has no units. Translate every unit of the part.']
-
-    locked_range: Optional[Tuple[int, int]] = None
-    if part_state and part_state.get("locked"):
-        locked_range = (int(part_state["start"]), int(part_state["end"]))
-    cursor = next(
-        (view.occurrence for view in views if view.occurrence not in final_texts), len(views)
-    )
-    problems = _range_problems(occurrences, locked_range, cursor, max_end)
+    problems: list[str] = []
+    if occurrences:
+        problems.extend(_range_problems(occurrences, len(views), untranslated, max_end))
+    elif untranslated:
+        problems.append(
+            f"Your response only makes edits, but {_without_translation(untranslated)} yet. Translate a "
+            "part that includes an untranslated unit; you may add edits to it."
+        )
+    elif not attempt.edits:
+        problems.append(
+            'Your "translate" response changes nothing. Give units or new edits, or use the "keep" '
+            "form."
+        )
 
     for number, text in attempt.units:
         view = by_occurrence.get(number - 1)
@@ -735,12 +760,7 @@ def precheck_attempt(
             f"U{number}: {problem}" for problem in _unit_problems(source, view.global_tokens, text)
         )
 
-    part = set(occurrences)
-    if locked_range is not None:
-        part.update(range(locked_range[0], locked_range[1] + 1))
-    problems.extend(
-        _edit_problems(attempt, by_occurrence, sources, final_texts, part, visible)
-    )
+    problems.extend(_edit_problems(attempt, by_occurrence, sources, final_texts, set(occurrences)))
     return problems
 
 

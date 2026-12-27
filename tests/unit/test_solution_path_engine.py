@@ -7,6 +7,7 @@ from backend.shared.solution_path import (
     RouteEdit,
     RouteStep,
     SolutionPathEngine,
+    SolutionPlan,
     SolutionRoute,
     StepOrdering,
 )
@@ -18,7 +19,7 @@ def route(title: str, ordering: StepOrdering = StepOrdering.ORDERED) -> Solution
 
 @pytest.mark.asserts_law("solution_path.activation_review_fenced")
 @pytest.mark.asyncio
-async def test_inactive_until_five_then_persists_one_plan(tmp_path):
+async def test_reviews_from_run_start_and_persists_one_plan(tmp_path):
     calls = []
 
     async def reviewer(proposal, plan):
@@ -26,14 +27,10 @@ async def test_inactive_until_five_then_persists_one_plan(tmp_path):
         return ReviewDecision(decision="approve")
 
     engine = SolutionPathEngine(tmp_path, "run-a", reviewer)
-    await engine.propose(route("first"))
-    await engine.set_acceptance_count(4)
-    await asyncio.sleep(0)
-    assert calls == []
     assert engine.state.plan is None
-
-    await engine.set_acceptance_count(5)
+    await engine.propose(route("first"))
     await engine.wait_idle()
+    assert len(calls) == 1
     assert engine.state.plan.route.steps[0].title == "first"
     assert engine.state.plan.revision == 1
 
@@ -43,7 +40,7 @@ async def test_inactive_until_five_then_persists_one_plan(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_acceptance_count_is_monotonic_and_activation_emits_once(tmp_path, monkeypatch):
+async def test_acceptance_count_is_monotonic_and_emits_no_event(tmp_path, monkeypatch):
     events = []
 
     async def reviewer(proposal, plan):
@@ -65,7 +62,7 @@ async def test_acceptance_count_is_monotonic_and_activation_emits_once(tmp_path,
         engine.set_acceptance_count(6),
     )
     assert engine.state.acceptance_count == 7
-    assert events.count("solution_path_activated") == 1
+    assert events == []
 
 
 @pytest.mark.asyncio
@@ -171,13 +168,11 @@ async def test_scoped_lifecycle_queue_review_and_update_events(tmp_path, monkeyp
         events.append((event, payload))
 
     monkeypatch.setattr(engine, "_broadcast", capture)
-    await engine.set_acceptance_count(5)
     await engine.propose(route("event route"))
     await engine.wait_idle()
 
     names = [event for event, _ in events]
     assert names == [
-        "solution_path_activated",
         "solution_path_proposal_queued",
         "solution_path_proposal_reviewing",
         "solution_path_updated",
@@ -206,16 +201,15 @@ async def test_scoped_lifecycle_queue_review_and_update_events(tmp_path, monkeyp
         }
         assert payload["workflow_mode"] == "autonomous"
         assert payload["run_id"] == "run-events"
-        assert payload["acceptance_count"] == 5
+        assert payload["acceptance_count"] == 0
         assert payload["prompt_hash"] is None
         assert isinstance(payload["revision"], int)
         assert isinstance(payload["queued_proposals"], int)
         assert isinstance(payload["reviewing_proposals"], int)
         assert isinstance(payload["message"], str)
-    assert events[0][1]["proposal_id"] is None
-    assert events[1][1]["proposal_status"] == "queued"
-    assert events[2][1]["proposal_status"] == "reviewing"
-    assert events[3][1]["proposal_status"] == "approved"
+    assert events[0][1]["proposal_status"] == "queued"
+    assert events[1][1]["proposal_status"] == "reviewing"
+    assert events[2][1]["proposal_status"] == "approved"
 
 
 @pytest.mark.asyncio
@@ -598,11 +592,12 @@ async def test_broadcast_delivers_events_with_activity_workflow(tmp_path, monkey
     engine = SolutionPathEngine(
         tmp_path, "run-broadcast", reviewer, workflow_mode="leanoj"
     )
-    await engine.set_acceptance_count(5)
+    await engine.propose(route("broadcast route"))
+    await engine.wait_idle()
 
-    activated = dict(delivered)["solution_path_activated"]
-    assert activated["activity_workflow"] == "leanoj"
-    assert activated["activity_run_id"] == "run-broadcast"
+    queued = dict(delivered)["solution_path_proposal_queued"]
+    assert queued["activity_workflow"] == "leanoj"
+    assert queued["activity_run_id"] == "run-broadcast"
 
 
 @pytest.mark.asyncio
@@ -722,3 +717,80 @@ def test_route_structure_and_metadata_are_bounded():
         SolutionRoute(steps=[RouteStep(title=str(index)) for index in range(33)])
     with pytest.raises(ValidationError):
         RouteStep(title="x", metadata={"payload": "y" * 9000})
+
+
+@pytest.mark.asyncio
+async def test_a_clear_is_reviewed_and_leaves_an_empty_plan_at_a_new_revision(tmp_path):
+    decisions = ["approve", "reject", "approve"]
+    seen = []
+
+    async def reviewer(proposal, plan):
+        seen.append(proposal.clear)
+        return ReviewDecision(decision=decisions[len(seen) - 1])
+
+    engine = SolutionPathEngine(tmp_path, "run-clear", reviewer)
+    await engine.propose(route("first"), main_route="Main route")
+    await engine.wait_idle()
+    assert engine.state.plan.revision == 1
+
+    await engine.propose(SolutionRoute(), clear=True)
+    await engine.wait_idle()
+    assert engine.state.plan.revision == 1 and not engine.state.plan.is_empty
+
+    await engine.propose(SolutionRoute(), clear=True)
+    await engine.wait_idle()
+    assert seen == [False, True, True]
+    assert engine.state.plan.revision == 2 and engine.state.plan.is_empty
+    assert SolutionPathEngine(tmp_path, "run-clear", reviewer).state.plan.is_empty
+
+
+@pytest.mark.asyncio
+async def test_a_reviewer_route_replaces_a_clear_request(tmp_path):
+    async def reviewer(proposal, plan):
+        if proposal.clear:
+            return ReviewDecision(decision="approve", followup_route=route("kept"), main_route="Kept")
+        return ReviewDecision(decision="approve")
+
+    engine = SolutionPathEngine(tmp_path, "run-clear-replaced", reviewer)
+    await engine.propose(route("first"), main_route="Main route")
+    await engine.propose(SolutionRoute(), clear=True)
+    await engine.wait_idle()
+    plan = engine.state.plan
+    assert plan.main_route == "Kept" and plan.route.steps[0].title == "kept"
+
+
+@pytest.mark.asyncio
+async def test_adopt_plan_only_fills_a_run_with_no_plan_or_proposals(tmp_path):
+    async def reviewer(proposal, plan):
+        return ReviewDecision(decision="approve")
+
+    earlier = SolutionPlan(run_id="earlier", revision=7, main_route="Carried", route=route("carried"))
+    engine = SolutionPathEngine(tmp_path, "run-adopt", reviewer)
+    assert await engine.adopt_plan(SolutionPlan(run_id="earlier", route=SolutionRoute())) is False
+    assert await engine.adopt_plan(earlier) is True
+    plan = engine.state.plan
+    assert (plan.run_id, plan.revision, plan.main_route) == ("run-adopt", 1, "Carried")
+    assert await engine.adopt_plan(earlier) is False
+
+    busy = SolutionPathEngine(tmp_path, "run-adopt-busy", reviewer)
+    await busy.propose(route("own"), main_route="Own")
+    await busy.wait_idle()
+    assert await busy.adopt_plan(earlier) is False
+    assert busy.state.plan.main_route == "Own"
+
+
+@pytest.mark.asyncio
+async def test_an_approved_clear_ignores_step_checks(tmp_path):
+    async def reviewer(proposal, plan):
+        if proposal.clear:
+            return ReviewDecision(
+                decision="approve",
+                edits=[RouteEdit(operation="check", step_id=plan.route.steps[0].step_id)],
+            )
+        return ReviewDecision(decision="approve")
+
+    engine = SolutionPathEngine(tmp_path, "run-clear-checked", reviewer)
+    await engine.propose(route("first"), main_route="Main route")
+    await engine.propose(SolutionRoute(), clear=True)
+    await engine.wait_idle()
+    assert engine.state.plan.revision == 2 and engine.state.plan.is_empty

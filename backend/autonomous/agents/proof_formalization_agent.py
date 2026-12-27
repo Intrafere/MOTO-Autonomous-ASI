@@ -37,6 +37,7 @@ from backend.shared.prompt_feedback_budget import fit_prompt_with_feedback
 from backend.shared.proof_search.tool_adapter import execute_search_lean_proofs
 from backend.shared.proof_search.assistant_coordinator import assistant_proof_search_coordinator
 from backend.shared.utils import count_tokens
+from backend.shared.wolfram_tool import WOLFRAM_USE_LEAN
 from backend.shared.config import rag_config, system_config
 from backend.autonomous.prompts.proof_prompts import (
     build_compact_proof_formalization_prompt,
@@ -53,11 +54,14 @@ AttemptStartCallback = Callable[[int, str], Awaitable[None]]
 ShouldStopFn = Optional[Callable[[], bool]]
 
 
-async def _reject_unsound_accepted_attempt(feedback: ProofAttemptFeedback, audited_code: str) -> None:
+async def _reject_unsound_accepted_attempt(
+    feedback: ProofAttemptFeedback, audited_code: str, lean_output: str = ""
+) -> None:
     """Kernel axiom audit of a Lean-accepted attempt.
 
     A rejection turns the attempt into a failed one whose feedback the next
-    attempt sees, instead of ending the candidate after the loop.
+    attempt sees, instead of ending the candidate after the loop. A file that
+    proves nothing keeps Lean's output, which answers its `#check` lines.
     """
     if not feedback.success:
         return
@@ -67,6 +71,8 @@ async def _reject_unsound_accepted_attempt(feedback: ProofAttemptFeedback, audit
     feedback.success = False
     feedback.failure_kind = "integrity_rejected"
     feedback.error_output = audit.reason
+    if audit.category == "forbidden_proof_shortcut" and lean_output.strip():
+        feedback.error_output += f"\n\nLean output:\n{lean_output.strip()}"
     feedback.compile_receipt = None
 
 _JSON_PARSE_ERROR_MARKERS = (
@@ -689,6 +695,8 @@ class ProofFormalizationAgent:
                 model=self.model_id,
                 max_tokens=self.max_output_tokens,
                 _moto_disable_supercharge=recovering_from_truncation,
+                # Truncation recovery asks for a short direct answer.
+                _moto_wolfram_use="" if recovering_from_truncation else WOLFRAM_USE_LEAN,
                 _moto_reasoning_effort_override=reasoning_effort,
             )
             if assistant_memory_target_hash:
@@ -764,7 +772,9 @@ class ProofFormalizationAgent:
                     supercharge_disabled=recovering_from_truncation,
                     lean_was_run=True,
             )
-            await _reject_unsound_accepted_attempt(feedback, feedback.lean_code)
+            await _reject_unsound_accepted_attempt(
+                feedback, feedback.lean_code, str(getattr(lean_result, "diagnostic_output", "") or "")
+            )
             return theorem_name, source_excerpt, feedback
         except FreeModelExhaustedError:
             raise
@@ -1094,6 +1104,8 @@ class ProofFormalizationAgent:
                     model=self.model_id,
                     max_tokens=self.max_output_tokens,
                     _moto_disable_supercharge=recovering_from_truncation,
+                    # Truncation recovery asks for a short direct answer.
+                    _moto_wolfram_use="" if recovering_from_truncation else WOLFRAM_USE_LEAN,
                     _moto_reasoning_effort_override=reasoning_effort,
                 )
                 if assistant_target_hash:
@@ -1231,7 +1243,9 @@ class ProofFormalizationAgent:
                     supercharge_disabled=recovering_from_truncation,
                     lean_was_run=True,
                 )
-                await _reject_unsound_accepted_attempt(feedback, feedback.lean_code)
+                await _reject_unsound_accepted_attempt(
+                    feedback, feedback.lean_code, str(getattr(lean_result, "diagnostic_output", "") or "")
+                )
                 malformed_output_retries = 0
                 attempts.append(feedback)
                 if attempt_callback:

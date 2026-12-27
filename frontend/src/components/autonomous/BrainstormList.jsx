@@ -293,7 +293,7 @@ const BrainstormList = ({ brainstorms, onRefresh, api, sessionId = '' }) => {
 
             {deleteConfirm === brainstorm.topic_id ? (
               <div className="delete-confirm" onClick={(e) => e.stopPropagation()}>
-                <p>Delete this brainstorm{brainstorm.papers_generated?.length > 0 ? ` and ${brainstorm.papers_generated.length} paper(s)` : ''}?</p>
+                <p>Delete this brainstorm?{brainstorm.papers_generated?.length > 0 ? ` Its ${brainstorm.papers_generated.length} paper(s) stay in the library.` : ''}</p>
                 <div className="delete-confirm-buttons">
                   <button 
                     className="btn-delete-confirm" 
@@ -344,7 +344,7 @@ const BrainstormList = ({ brainstorms, onRefresh, api, sessionId = '' }) => {
                 <button 
                   className="btn-delete-brainstorm"
                   onClick={(e) => handleDeleteClick(e, brainstorm.topic_id)}
-                  title="Delete brainstorm and associated papers"
+                  title="Delete this brainstorm (its papers stay in the library)"
                 >
                   Delete
                 </button>

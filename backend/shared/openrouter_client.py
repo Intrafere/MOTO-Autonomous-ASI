@@ -21,6 +21,7 @@ from backend.shared.chat_completion_stream import (
 from backend.shared.config import system_config
 from backend.shared.free_model_manager import FreeModelManager, supports_text_chat_model
 from backend.shared.log_redaction import redact_log_text
+from backend.shared.prompt_cache import apply_openrouter_prompt_cache
 from backend.shared.provider_errors import (
     ProviderContextLengthError,
     ProviderRouteError,
@@ -176,6 +177,11 @@ _MAX_CREDIBLE_FREE_TIER_RESET_SECONDS = 48 * 3600
 # client in this process: whether the model accepts a temperature, and the
 # temperature its publisher recommends. Unknown models are absent.
 _SAMPLING_METADATA: Dict[str, Tuple[Optional[bool], Optional[float]]] = {}
+# Whether each listed model has any endpoint with tool calling, from the same list.
+_TOOL_SUPPORT_METADATA: Dict[str, bool] = {}
+# (model, pinned host) routes that answered "no endpoints support tool use", and when.
+_TOOLS_REFUSED_AT: Dict[Tuple[str, str], float] = {}
+_TOOLS_RECHECK_SECONDS = 60 * 60
 _SAMPLING_METADATA_LOADED_AT = 0.0
 SAMPLING_METADATA_MAX_AGE_SECONDS = 6 * 60 * 60
 # The metadata only picks a temperature, so it never holds up a call for long:
@@ -204,6 +210,8 @@ def _record_sampling_metadata(models: List[Dict[str, Any]]) -> bool:
             continue
         parameters = model.get("supported_parameters")
         supports = "temperature" in parameters if isinstance(parameters, list) else None
+        if isinstance(parameters, list):
+            _TOOL_SUPPORT_METADATA[str(model["id"])] = "tools" in parameters
         defaults = model.get("default_parameters")
         default = defaults.get("temperature") if isinstance(defaults, dict) else None
         published = (
@@ -227,6 +235,20 @@ def sampling_metadata_load_in_flight() -> bool:
 def openrouter_sampling_metadata(model: str) -> Tuple[Optional[bool], Optional[float]]:
     """Return ``(accepts_temperature, published_default)`` for a model; None when unknown."""
     return _SAMPLING_METADATA.get(str(model or ""), (None, None))
+
+
+def openrouter_offers_tools(model: str, provider: Optional[str] = None) -> bool:
+    """False when this model or its pinned host is known not to take tool calls."""
+    if _TOOL_SUPPORT_METADATA.get(str(model or "")) is False:
+        return False
+    route = (str(model or ""), str(provider or ""))
+    refused_at = _TOOLS_REFUSED_AT.get(route)
+    if refused_at is None:
+        return True
+    if time.monotonic() - refused_at >= _TOOLS_RECHECK_SECONDS:
+        del _TOOLS_REFUSED_AT[route]
+        return True
+    return False
 
 
 def is_openrouter_free_model(model: Any) -> bool:
@@ -690,6 +712,7 @@ class OpenRouterClient:
         tool_choice: Optional[Any] = None,
         allow_provider_auto_fallback: bool = False,
         retry_callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        cache_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Generate a completion using OpenRouter API with validation and retry.
@@ -705,6 +728,8 @@ class OpenRouterClient:
             tools: Optional OpenAI-compatible tool schemas the model may call.
             tool_choice: Optional tool-choice directive (e.g. "auto", "none",
                 or ``{"type": "function", "function": {"name": "..."}}``).
+            cache_scope: Stable role/run identity for prompt-cache routing; only a
+                one-way digest of it is sent.
             
         Returns:
             API response dict
@@ -727,6 +752,7 @@ class OpenRouterClient:
             tool_choice=tool_choice,
             allow_provider_auto_fallback=allow_provider_auto_fallback,
             retry_callback=retry_callback,
+            cache_scope=cache_scope,
         )
     
     async def ensure_sampling_metadata(self) -> None:
@@ -821,6 +847,7 @@ class OpenRouterClient:
         tool_choice: Optional[Any] = None,
         allow_provider_auto_fallback: bool = False,
         retry_callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        cache_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Execute the actual completion request."""
         # Check if this model is currently rate-limited (for free models)
@@ -866,10 +893,9 @@ class OpenRouterClient:
             payload["reasoning"] = reasoning_config
         
         # OpenAI-compatible tool calling: pass tools + tool_choice straight
-        # through to OpenRouter. Providers that do not support tools tend to
-        # ignore the field, in which case the caller will see a response with
-        # no `tool_calls` and the single-shot fallback path applies.
-        if tools:
+        # through to OpenRouter. A route known not to take tools is asked without
+        # them, so the caller sees a response with no `tool_calls`.
+        if tools and openrouter_offers_tools(model, provider):
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
@@ -888,6 +914,8 @@ class OpenRouterClient:
             }
             logger.debug(f"Ignoring weak OpenRouter auto-routing providers: {self.AUTO_IGNORED_PROVIDERS}")
         
+        apply_openrouter_prompt_cache(payload, cache_scope=cache_scope, pinned_host=provider)
+
         # NOTE: Stop sequences were removed because they caused premature truncation
         # with certain models (e.g., Grok 4.1). Models will now generate until max_tokens
         # or natural completion. The json_parser handles any trailing garbage/padding.
@@ -1209,6 +1237,26 @@ class OpenRouterClient:
                         f"the option to allow your data to be used for model training. "
                         f"Free models on OpenRouter require this setting to be enabled."
                     )
+
+                if (
+                    e.response.status_code == 404
+                    and payload.get("tools")
+                    and "no endpoints found" in error_detail_lower
+                    and "tool" in error_detail_lower
+                ):
+                    # Only tool calling is missing: keep the user's model and host and
+                    # answer without tools instead of rerouting to another host.
+                    _TOOLS_REFUSED_AT[(model, provider or "")] = time.monotonic()
+                    payload.pop("tools", None)
+                    payload.pop("tool_choice", None)
+                    logger.warning(
+                        "OpenRouter has no tool-calling endpoint for model %s; continuing without tools.",
+                        redact_log_text(model, 160),
+                    )
+                    # The retry without tools never spends the last attempt.
+                    if attempt == attempt_limit - 1:
+                        attempt_limit += 1
+                    continue
 
                 if e.response.status_code == 404 and "no endpoints found" in error_detail_lower:
                     if provider and allow_provider_auto_fallback and provider_auto_fallback_from is None:

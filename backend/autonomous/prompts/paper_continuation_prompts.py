@@ -278,7 +278,7 @@ def build_continuation_validation_prompt(
         for i, p in enumerate(papers_from_brainstorm, 1):
             parts.append(f"\n--- Paper {i} ---")
             parts.append(f"\nTitle: {p.get('title', 'N/A')}")
-            parts.append(f"\nAbstract: {p.get('abstract', 'N/A')[:500]}...")
+            parts.append(f"\nAbstract: {p.get('abstract', 'N/A')}")
             if p.get('outline'):
                 parts.append(f"\nOutline:\n{p.get('outline')}")
         parts.append("\n---\n")

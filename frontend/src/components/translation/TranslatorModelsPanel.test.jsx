@@ -110,9 +110,10 @@ test('shows exactly the translator submitter and validator cards, without lanes 
   expect(roleTitles()).toEqual(['Translator Submitter', 'Translator Validator']);
   expect(screen.getByText(TRANSLATOR_MODELS_EXPLANATION)).toBeInTheDocument();
   expect(TRANSLATOR_MODELS_EXPLANATION).toBe(
-    'The translator works through each document in order, one logical part at a time, and can correct earlier '
-      + 'parts. Each part keeps improving until the validator has accepted three attempts, or the translator '
-      + 'confirms twice in a row that an accepted attempt is already perfect.',
+    'The translator sees the whole document and chooses which part to translate '
+      + 'in each attempt. It can translate or correct any earlier part again. A document is finished once every paragraph '
+      + 'has been confirmed three times, by attempts the validator accepted or by the translator keeping the translation as '
+      + 'it is. Both models need a context window large enough for the whole original and its translation.',
   );
   expect(screen.queryByRole('combobox', { name: /Number of translator submitters/ })).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: /Copy Submitter 1 to all/ })).not.toBeInTheDocument();

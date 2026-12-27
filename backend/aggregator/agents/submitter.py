@@ -4,7 +4,7 @@ Cycles through chunk sizes (256 → 512 → 768 → 1024) independently.
 """
 import asyncio
 import contextlib
-from typing import Any, Optional, Dict, Callable
+from typing import Any, Optional, Dict, Callable, Sequence
 import logging
 import httpx
 import uuid
@@ -13,6 +13,7 @@ from backend.shared.config import rag_config, system_config
 from backend.shared.models import Submission, SubmitterState
 from backend.shared.lm_studio_client import lm_studio_client
 from backend.shared.api_client_manager import RetryableProviderError, api_client_manager
+from backend.shared.wolfram_tool import wolfram_use_for_brainstorm
 from backend.shared.brainstorm_proof_gate import is_lean_proof_submission, verify_brainstorm_proof_candidate
 from backend.shared.openrouter_client import FreeModelExhaustedError
 from backend.shared.free_model_manager import free_model_manager
@@ -20,6 +21,7 @@ from backend.shared.json_parser import parse_json, sanitize_model_output_for_ret
 from backend.shared.response_extraction import extract_message_text
 from backend.aggregator.core.context_allocator import ContextAllocationError, context_allocator
 from backend.shared.lean4_client import LeanWorkspaceRepairRequiredError
+from backend.shared.prompt_feedback_budget import shed_oldest_feedback
 from backend.shared.provider_errors import (
     ProviderContextLengthError,
     ProviderRepairRequiredError,
@@ -139,8 +141,10 @@ class SubmitterAgent:
         assistant_workflow_mode_override: Optional[str] = None,
         solution_path_manager: Optional[Any] = None,
         proof_context_requesting_run_id: str = "",
+        enable_wolfram_tool: bool = True,
     ):
         self.submitter_id = submitter_id
+        self.enable_wolfram_tool = enable_wolfram_tool
         self.model_name = model_name
         self._base_user_prompt = user_prompt
         self._proof_database_store = proof_database_store
@@ -353,6 +357,19 @@ class SubmitterAgent:
         
         logger.warning(f"Submitter {self.submitter_id} run loop EXITED after {iteration} iterations - is_running={self.is_running}")
     
+    @staticmethod
+    def _render_completion_reviews(reviews: Sequence[str]) -> str:
+        """Render whole completion-review entries, oldest first."""
+        if not reviews:
+            return ""
+        entries = "\n\n".join(
+            f"Review {index}:\n{review}" for index, review in enumerate(reviews, 1)
+        )
+        return (
+            "Reviews of this brainstorm (oldest first) decided that more work is needed:\n\n"
+            f"{entries}"
+        )
+
     async def _generate_submission(self) -> Optional[Submission]:
         """Generate a single submission."""
         try:
@@ -374,7 +391,21 @@ class SubmitterAgent:
             max_allowed_tokens = rag_config.get_available_input_tokens(self.context_window, self.max_output_tokens)
             from backend.shared.solution_path.integration import with_budgeted_solver_plan
             rejection_entries = await self.local_memory.get_rejection_entries()
-            visible_rejections = rejection_entries[-5:]
+            visible_rejections = tuple(rejection_entries[-5:])
+            visible_reviews = (
+                (await self.coordinator.get_completion_review_guidance())[-5:]
+                if self.coordinator
+                else ()
+            )
+
+            def shed_oldest_entry() -> bool:
+                """Drop the oldest review, then the oldest rejection; keep each newest."""
+                nonlocal visible_reviews, visible_rejections
+                shed = shed_oldest_feedback((visible_reviews, visible_rejections))
+                if shed is None:
+                    return False
+                visible_reviews, visible_rejections = shed
+                return True
 
             async def assemble_prompt(selected_rejections, use_creativity):
                 rejection_text = (
@@ -397,6 +428,7 @@ class SubmitterAgent:
                     chunk_size=chunk_size,
                     context_window=self.context_window,
                     max_output_tokens=self.max_output_tokens,
+                    completion_review_content=self._render_completion_reviews(visible_reviews),
                 )
                 rag_evidence = ""
                 if allocation_result["rag_context"]:
@@ -424,8 +456,7 @@ class SubmitterAgent:
                     if creativity_emphasized:
                         creativity_emphasized = False
                         continue
-                    if len(visible_rejections) > 1:
-                        visible_rejections = visible_rejections[1:]
+                    if shed_oldest_entry():
                         continue
                     raise
 
@@ -441,8 +472,7 @@ class SubmitterAgent:
                     )
                     creativity_emphasized = False
                     continue
-                if len(visible_rejections) > 1:
-                    visible_rejections = visible_rejections[1:]
+                if shed_oldest_entry():
                     continue
                 raise ContextAllocationError(
                     f"Submitter {self.submitter_id} context overflow: mandatory direct context requires "
@@ -485,7 +515,7 @@ class SubmitterAgent:
             # Generate completion with retry for 400 errors
             response = None
             call_metadata = {}
-            max_retries = max(3, len(visible_rejections) + 1)
+            max_retries = max(3, len(visible_rejections) + len(visible_reviews) + 1)
             
             for attempt in range(max_retries):
                 try:
@@ -498,7 +528,14 @@ class SubmitterAgent:
                         temperature_variant=self._generation_temperature_variant(),
                         max_tokens=self.max_output_tokens,  # Per-submitter max output tokens
                         _moto_assistant_workflow_mode=self.assistant_workflow_mode_override,
-                        _moto_context_shed_pending=creativity_emphasized or len(visible_rejections) > 1,
+                        _moto_context_shed_pending=(
+                            creativity_emphasized
+                            or len(visible_rejections) > 1
+                            or len(visible_reviews) > 1
+                        ),
+                        _moto_wolfram_use=(
+                            wolfram_use_for_brainstorm() if self.enable_wolfram_tool else ""
+                        ),
                     )
                     call_metadata = api_client_manager.extract_call_metadata(response)
                     break  # Success
@@ -506,9 +543,7 @@ class SubmitterAgent:
                 except ProviderContextLengthError as e:
                     # Skip the optional creativity block before shedding any
                     # feedback; then shed oldest feedback first, keeping the newest.
-                    if creativity_emphasized or len(visible_rejections) > 1:
-                        if not creativity_emphasized:
-                            visible_rejections = visible_rejections[1:]
+                    if creativity_emphasized or shed_oldest_entry():
                         creativity_emphasized = False
                         allocation, prompt, actual_prompt_tokens = await assemble_prompt(
                             visible_rejections,

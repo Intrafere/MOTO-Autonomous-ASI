@@ -38,6 +38,7 @@ from backend.shared.prompt_feedback_budget import fit_prompt_with_feedback
 from backend.shared.provider_errors import ProviderContextLengthError
 from backend.shared.response_extraction import extract_message_text
 from backend.shared.utils import count_tokens
+from backend.shared.wolfram_tool import WOLFRAM_USE_LEAN
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +199,7 @@ class MasterProofAgent:
                         _moto_context_shed_pending=(
                             len(retained) > 1 or library_still_present()
                         ),
+                        _moto_wolfram_use=WOLFRAM_USE_LEAN,
                     )
                     break
                 except ProviderContextLengthError:

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { BRAINSTORM_DISCLAIMER } from '../../utils/disclaimerHelper';
 import '../autonomous/AutonomousResearch.css';
 
 const BRAINSTORM_PHASES = [
@@ -210,6 +211,12 @@ export default function LeanOJBrainstorms({ status }) {
                   <div className="submissions-list-header">
                     <h4>Accepted Ideas</h4>
                   </div>
+
+                  {records.length > 0 && (
+                    <div className="submission-content">
+                      <pre>{BRAINSTORM_DISCLAIMER}</pre>
+                    </div>
+                  )}
 
                   {records.length === 0 ? (
                     <div className="auto-empty-state">

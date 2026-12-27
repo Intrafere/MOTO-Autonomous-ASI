@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from backend.shared.utils import count_tokens
 
+from .evidence import evidence_instruction
 from .models import SolutionPlan, SolutionRoute
 
 logger = logging.getLogger(__name__)
@@ -36,9 +37,6 @@ def _supervise_optional_update(task: asyncio.Task[Any]) -> None:
 
 class SolutionPathManager(Protocol):
     @property
-    def active(self) -> bool: ...
-
-    @property
     def state(self) -> Any: ...
 
     async def propose(
@@ -48,6 +46,7 @@ class SolutionPathManager(Protocol):
         lifecycle_generation: int,
         rationale: str = "",
         main_route: str = "",
+        clear: bool = False,
         proposer_role: str = "validator",
         source_task_id: str | None = None,
         source_phase: str | None = None,
@@ -82,6 +81,10 @@ def validator_instruction(*, batch: bool = False) -> str:
         '"route":{"ordering":"ordered|parallel|mixed","steps":[...]},'
         '"rationale":"optional"}`. `main_route` must be non-empty for an initial path; '
         "for a later update it may be omitted to preserve the approved main route. "
+        + evidence_instruction()
+        + " "
+        "To clear an approved path that no longer serves the user prompt, send "
+        '`"solution_path_update":{"clear":true,"rationale":"why"}` instead. '
         "Omit the entire extension otherwise. This field is advisory and must "
         "not alter your primary decision. Do not use it for deterministic, tool, "
         "syntax, proof-checker, or integrity checks."
@@ -89,11 +92,15 @@ def validator_instruction(*, batch: bool = False) -> str:
 
 
 def advisory_plan_block(manager: SolutionPathManager | None) -> str:
-    if manager is None or not manager.active:
+    if manager is None:
         return ""
     plan: SolutionPlan | None = getattr(manager.state, "plan", None)
-    if plan is None:
-        return ""
+    if plan is None or plan.is_empty:
+        return (
+            "\n\n[ADVISORY PROGRESSIVE SOLUTION PATH]\n"
+            "The solution path is currently empty: no approved solution path exists yet.\n"
+            "[END ADVISORY PROGRESSIVE SOLUTION PATH]"
+        )
     return (
         "\n\n[ADVISORY PROGRESSIVE SOLUTION PATH]\n"
         "This is a distillation attempt at the best currently known path from "
@@ -110,10 +117,19 @@ def with_validator_hook(
     manager: SolutionPathManager | None,
     *,
     batch: bool = False,
+    max_input_tokens: int | None = None,
 ) -> str:
-    if manager is None or not manager.active:
+    """Append the advisory plan and update option, or neither when they do not fit.
+
+    Both are optional, so they give way before mandatory validation context. They
+    leave together: the instruction refers to the plan shown above it.
+    """
+    if manager is None:
         return prompt
-    return prompt + advisory_plan_block(manager) + validator_instruction(batch=batch)
+    candidate = prompt + advisory_plan_block(manager) + validator_instruction(batch=batch)
+    if max_input_tokens is not None and count_tokens(candidate) > max_input_tokens:
+        return prompt
+    return candidate
 
 
 def with_solver_plan(prompt: str, manager: SolutionPathManager | None) -> str:
@@ -143,21 +159,28 @@ async def enqueue_optional_update(
     source_decision: str | None = None,
 ) -> Any | None:
     """Validate then supervise durable enqueue without blocking primary validation."""
-    if manager is None or not manager.active or not isinstance(payload, dict):
+    if manager is None or not isinstance(payload, dict):
         return None
     raw = next((payload.get(key) for key in PLAN_UPDATE_KEYS if key in payload), None)
     if not isinstance(raw, dict):
         return None
+    current_plan: SolutionPlan | None = getattr(manager.state, "plan", None)
+    # Only a JSON true clears; any other value leaves this an ordinary update.
+    clear = raw.get("clear") is True
+    if clear and (current_plan is None or current_plan.is_empty):
+        logger.debug("Ignoring a request to clear an already empty solution path")
+        return None
     try:
-        route = SolutionRoute.model_validate(raw.get("route", raw))
+        route = SolutionRoute() if clear else SolutionRoute.model_validate(raw.get("route", raw))
     except (ValidationError, TypeError, ValueError):
         logger.debug("Ignoring malformed optional solution-path update")
         return None
     rationale = raw.get("rationale", "")
     if not isinstance(rationale, str):
         rationale = ""
-    current_plan: SolutionPlan | None = getattr(manager.state, "plan", None)
-    if "main_route" in raw:
+    if clear:
+        main_route = ""
+    elif "main_route" in raw:
         main_route = raw.get("main_route")
         if not isinstance(main_route, str) or not main_route.strip():
             logger.debug("Ignoring optional solution-path update with invalid main_route")
@@ -174,6 +197,7 @@ async def enqueue_optional_update(
             propose_kwargs = {
                 "rationale": rationale,
                 "main_route": main_route,
+                "clear": clear,
                 "proposer_role": proposer_role,
                 "source_task_id": source_task_id,
                 "source_phase": source_phase,

@@ -16,10 +16,10 @@ from backend.shared.solution_path.models import (
 
 
 class _Manager:
-    def __init__(self, *, active=True, plan=None):
-        self.active = active
+    def __init__(self, *, plan=None):
         self.state = SimpleNamespace(plan=plan)
         self.proposals = []
+        self.clears = []
 
     async def propose(
         self,
@@ -28,6 +28,7 @@ class _Manager:
         lifecycle_generation=0,
         rationale="",
         main_route="",
+        clear=False,
         proposer_role="validator",
         source_task_id=None,
         source_phase=None,
@@ -44,17 +45,20 @@ class _Manager:
                 source_decision,
             )
         )
+        self.clears.append(clear)
         return self.proposals[-1]
 
 
-def test_plan_is_absent_before_activation():
-    plan = SolutionPlan(run_id="run", route=SolutionRoute(steps=[]))
-    assert advisory_plan_block(_Manager(active=False, plan=plan)) == ""
-    prompt = "ordinary prompt"
-    assert with_validator_hook(prompt, _Manager(active=False, plan=plan)) == prompt
-    assert "solution_path_update" not in with_validator_hook(
-        prompt, _Manager(active=False, plan=plan)
-    )
+def test_an_empty_path_is_shown_as_empty_from_the_start():
+    cleared = SolutionPlan(run_id="run", revision=3, route=SolutionRoute(steps=[]))
+    for manager in (_Manager(), _Manager(plan=cleared)):
+        block = advisory_plan_block(manager)
+        assert "[ADVISORY PROGRESSIVE SOLUTION PATH]" in block
+        assert "currently empty" in block
+        assert '"revision"' not in block
+        assert "solution_path_update" in with_validator_hook("ordinary prompt", manager)
+    assert advisory_plan_block(None) == ""
+    assert with_validator_hook("ordinary prompt", None) == "ordinary prompt"
 
 
 def test_budgeted_solver_plan_is_optional_when_context_is_full():
@@ -63,7 +67,7 @@ def test_budgeted_solver_plan_is_optional_when_context_is_full():
         main_route="Use the direct route",
         route=SolutionRoute(steps=[]),
     )
-    manager = _Manager(active=True, plan=plan)
+    manager = _Manager(plan=plan)
     prompt = "base prompt"
     assert with_budgeted_solver_plan(prompt, manager, 1) == prompt
     assert "[ADVISORY PROGRESSIVE SOLUTION PATH]" in with_budgeted_solver_plan(
@@ -80,26 +84,36 @@ def test_validator_instruction_requests_one_optional_object():
     assert "Omit the entire extension otherwise" in instruction
     assert '"ordering":"ordered|parallel|mixed"' in instruction
     assert "sole permitted extension" in instruction
+    assert '{"clear":true,"rationale":"why"}' in instruction
     batch_instruction = validator_instruction(batch=True)
     assert "top level beside `decisions`" in batch_instruction
     assert "never inside an individual decision" in batch_instruction
 
 
 @pytest.mark.asyncio
-async def test_optional_update_is_not_queued_before_activation():
-    manager = _Manager(active=False)
+async def test_a_clear_request_is_queued_only_for_a_non_empty_path():
+    plan = SolutionPlan(
+        run_id="run",
+        main_route="Route that no longer serves the prompt",
+        route=SolutionRoute(steps=[]),
+    )
+    manager = _Manager(plan=plan)
+    payload = {"solution_path_update": {"clear": True, "rationale": "Refuted"}}
+    assert await enqueue_optional_update(payload, manager) is not None
+    assert manager.clears == [True]
+    assert manager.proposals[0][0].steps == []
+    assert manager.proposals[0][1:3] == ("Refuted", "")
+
+    empty = _Manager()
+    assert await enqueue_optional_update(payload, empty) is None
+    assert empty.proposals == []
+
+    # Only a JSON true clears; a string is an ordinary (here malformed) update.
+    not_clear = _Manager(plan=plan)
     assert await enqueue_optional_update(
-        {
-            "solution_path_update": {
-                "route": {
-                    "ordering": "ordered",
-                    "steps": [{"title": "Too early"}],
-                }
-            }
-        },
-        manager,
+        {"solution_path_update": {"clear": "true", "route": "bad"}}, not_clear
     ) is None
-    assert manager.proposals == []
+    assert not_clear.proposals == []
 
 
 @pytest.mark.asyncio
@@ -203,7 +217,7 @@ async def test_later_update_omission_preserves_main_route():
     assert manager.proposals[0][2] == "Preserve this route"
 
 
-def test_validator_and_solver_injection_use_only_active_canonical_plan():
+def test_validator_and_solver_injection_use_the_canonical_plan():
     from backend.shared.solution_path.integration import (
         with_solver_plan,
         with_validator_hook,
@@ -214,14 +228,24 @@ def test_validator_and_solver_injection_use_only_active_canonical_plan():
         main_route="Attack the obstruction",
         route=SolutionRoute(steps=[]),
     )
-    inactive = _Manager(active=False, plan=plan)
-    active = _Manager(active=True, plan=plan)
+    active = _Manager(plan=plan)
 
-    assert with_validator_hook("validator", inactive) == "validator"
-    assert with_solver_plan("solver", inactive) == "solver"
     validator_prompt = with_validator_hook("validator", active)
     solver_prompt = with_solver_plan("solver", active)
     assert "Attack the obstruction" in validator_prompt
     assert "solution_path_update" in validator_prompt
     assert "Attack the obstruction" in solver_prompt
     assert "solution_path_update" not in solver_prompt
+
+
+def test_validator_drops_the_plan_and_its_instruction_together_when_they_do_not_fit():
+    plan = SolutionPlan(
+        run_id="run",
+        main_route="Use the direct route",
+        route=SolutionRoute(steps=[]),
+    )
+    manager = _Manager(plan=plan)
+    assert with_validator_hook("mandatory", manager, max_input_tokens=100) == "mandatory"
+    fitted = with_validator_hook("mandatory", manager, max_input_tokens=10_000)
+    assert "Use the direct route" in fitted
+    assert "solution_path_update" in fitted

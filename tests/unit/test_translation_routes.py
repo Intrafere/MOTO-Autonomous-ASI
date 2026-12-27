@@ -58,6 +58,7 @@ STATUS_KEYS = {
     "translate_all",
     "usage",
     "recent_activity",
+    "set_aside",
 }
 SETTINGS_KEYS = {
     "enabled", "paused", "translate_all", "batch_translation", "modes", "languages", "translator", "validator",
@@ -83,11 +84,11 @@ QUEUE_ITEM_KEYS = {
     "translated_units", "total_units",
 }
 ACTIVE_ITEM_KEYS = {
-    "doc_hash", "doc_title", "language_key", "part_start", "part_end", "attempt", "accepted_count", "keep_streak",
+    "doc_hash", "doc_title", "language_key", "part_start", "part_end", "attempt", "accepted_count", "keep_count",
 }
 DOCUMENT_STATUS_KEYS = {
     "doc_key", "doc_hash", "language", "status", "translated_units", "total_units", "queue_position", "parts",
-    "requested", "automatic",
+    "requested", "automatic", "waiting_reason",
 }
 
 

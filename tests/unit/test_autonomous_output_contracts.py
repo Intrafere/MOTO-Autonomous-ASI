@@ -764,6 +764,7 @@ class ContinuationDecisionTests(_ContractTestCase):
             max_output_tokens=1000,
             task_sequence=0,
             task_tracking_callback=None,
+            get_current_task_id=lambda: "agg_sub1_000",
         )
         return coordinator
 

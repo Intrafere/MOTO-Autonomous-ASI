@@ -568,8 +568,9 @@ class SubscriptionApiKeyClient:
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
         }
-        if usage.get("input_tokens_details"):
-            normalized["prompt_tokens_details"] = usage["input_tokens_details"]
+        cached_details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details")
+        if cached_details:
+            normalized["prompt_tokens_details"] = cached_details
         if usage.get("output_tokens_details"):
             normalized["completion_tokens_details"] = usage["output_tokens_details"]
         if usage.get("completion_tokens_details"):

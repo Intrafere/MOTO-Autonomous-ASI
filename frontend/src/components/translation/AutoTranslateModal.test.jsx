@@ -164,7 +164,7 @@ function status(overrides = {}) {
         part_end: 4,
         attempt: 2,
         accepted_count: 1,
-        keep_streak: 1,
+        keep_count: 1,
       },
     ],
     repair: null,
@@ -184,7 +184,7 @@ function status(overrides = {}) {
 }
 
 // Live events carry the full payload; status recent_activity copies keep only
-// candidate_id, round_index, keep_streak, and the other kept fields.
+// candidate_id, round_index, keep_count, and the other kept fields.
 const ACTIVITY = [
   {
     activity_id: 'a1',
@@ -197,7 +197,7 @@ const ACTIVITY = [
     round_index: 2,
     attempt_number: 2,
     rejudged: false,
-    candidate_id: 'h1:fr:3:attempt2',
+    candidate_id: 'h1:fr:attempt2',
     accepted_count: 1,
     timestamp: '2026-11-01T12:00:00Z',
   },
@@ -210,7 +210,7 @@ const ACTIVITY = [
     part_start: 3,
     part_end: 4,
     round_index: 1,
-    candidate_id: 'h1:fr:3:attempt1',
+    candidate_id: 'h1:fr:attempt1',
     feedback: 'Keep the theorem name untranslated.',
   },
   {
@@ -221,7 +221,7 @@ const ACTIVITY = [
     part_start: 1,
     part_end: 1,
     round_index: 3,
-    candidate_id: 'h2:fr:1:attempt1:rejudge3',
+    candidate_id: 'h2:fr:attempt1:rejudge3',
     accepted_count: 1,
   },
   {
@@ -232,8 +232,8 @@ const ACTIVITY = [
     part_start: 3,
     part_end: 4,
     round_index: 5,
-    keep_attempts: [2],
-    keep_streak: 1,
+    keep_attempts: [],
+    keep_count: 1,
     dispute: false,
   },
   {
@@ -245,7 +245,7 @@ const ACTIVITY = [
     part_end: 1,
     round_index: 3,
     keep_attempts: [1],
-    keep_streak: 0,
+    keep_count: 0,
   },
   {
     activity_id: 'a6',
@@ -254,8 +254,9 @@ const ACTIVITY = [
     doc_title: 'Main Theorem',
     part_start: 3,
     part_end: 4,
-    final_attempt: 2,
-    reason: 'kept_twice',
+    finalized_units: 2,
+    translated_units: 4,
+    total_units: 5,
   },
   {
     activity_id: 'a7',
@@ -265,7 +266,7 @@ const ACTIVITY = [
     part_start: 5,
     part_end: 5,
     round_index: 4,
-    candidate_id: 'h2:es:5:attempt4',
+    candidate_id: 'h2:es:attempt4',
     problems: ['Placeholder [[M1]] is missing from unit U5.'],
   },
   {
@@ -305,8 +306,9 @@ const ACTIVITY = [
     doc_title: 'Paper A',
     part_start: 1,
     part_end: 1,
-    final_attempt: 3,
-    reason: 'three_accepted',
+    finalized_units: 1,
+    translated_units: 9,
+    total_units: 9,
   },
 ];
 
@@ -394,7 +396,7 @@ describe('dialog', () => {
     const { user, onClose } = renderModal();
     const dialog = screen.getByRole('dialog', { name: 'Foreign Language Translation w/ Top-p' });
     expect(dialog).toHaveAttribute('aria-modal', 'true');
-    expect(within(dialog).getByText(/works through each document one part at a time/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/reads the whole document and chooses which part to translate next/i)).toBeInTheDocument();
     expect(within(dialog).getByText(
       /translates the papers, proofs, final answers, and brainstorms from your current runs into the languages/,
     )).toBeInTheDocument();
@@ -604,6 +606,16 @@ describe('controls', () => {
     expect(banner).toHaveClass('test-result-banner--error');
     expect(within(banner).getByText('Raise Max Output Tokens for the Translator Submitter, then retry.')).toBeInTheDocument();
     expect(within(banner).getByText('Foreign Language Translation w/ Top-p · Translator Submitter · openrouter/alpha')).toBeInTheDocument();
+    await user.click(within(banner).getByRole('button', { name: 'Retry' }));
+    expect(translationAPI.control).toHaveBeenCalledWith('retry');
+  });
+
+  test('documents waiting for a larger context window are listed with Retry while others translate', async () => {
+    const guidance = 'Raise the context window, then press Retry.';
+    const item = { doc_hash: 'h1', doc_title: 'Large paper', language_key: 'fr', message: 'Large paper is too large.', guidance };
+    const { user } = renderModal({ context: contextValue({ status: status({ set_aside: [item] }) }) });
+    const banner = screen.getByText('Large paper is too large.').closest('.auto-translate-banner');
+    expect(within(banner).getByText(guidance)).toBeInTheDocument();
     await user.click(within(banner).getByRole('button', { name: 'Retry' }));
     expect(translationAPI.control).toHaveBeenCalledWith('retry');
   });
@@ -1538,7 +1550,7 @@ describe('progress tab', () => {
     expect(within(first).getByText('Main Theorem')).toBeInTheDocument();
     expect(within(first).getByText('Viewing')).toBeInTheDocument();
     expect(within(first).getByText('40% done')).toBeInTheDocument();
-    expect(within(first).getByText('Part 40–80% · attempt 2 · 1/3 accepted · keeps in a row 1')).toBeInTheDocument();
+    expect(within(first).getByText('Checking 40–80% · attempt 2 · 1 accepted · kept 1 time')).toBeInTheDocument();
     expect(within(second).getByText('#1')).toBeInTheDocument();
     expect(within(second).getByText('Spanish')).toBeInTheDocument();
     expect(within(second).getByText('0% done')).toBeInTheDocument();
@@ -1550,28 +1562,28 @@ describe('progress tab', () => {
 
     const activity = within(panel).getByRole('list', { name: 'Translation activity' });
     const accepted = within(activity)
-      .getByText('French: attempt 2 for “Main Theorem” was accepted (1/3 accepted)')
+      .getByText('French: attempt 2 for “Main Theorem” was accepted')
       .closest('li');
     expect(accepted).toHaveClass('auto-translate-activity__item--accepted');
     const rejected = within(activity).getByText('French: attempt 1 for “Main Theorem” was rejected').closest('li');
     expect(rejected).toHaveClass('auto-translate-activity__item--rejected');
     expect(within(rejected).getByText('Keep the theorem name untranslated.')).toBeInTheDocument();
     expect(within(activity).getByText(
-      'French: attempt 1 for “Paper A” was judged again and accepted (1/3 accepted)',
+      'French: attempt 1 for “Paper A” was judged again and accepted',
     )).toBeInTheDocument();
     const kept = within(activity)
-      .getByText('French: the translator kept attempt 2 for “Main Theorem” (keeps in a row: 1)')
+      .getByText('French: the translator kept its translation of “Main Theorem” as it is')
       .closest('li');
     expect(kept).toHaveClass('auto-translate-activity__item--kept');
     expect(within(activity).getByText(
       'French: the translator asked the validator to judge attempt 1 for “Paper A” again',
     )).toBeInTheDocument();
     const finalized = within(activity)
-      .getByText('French: a part of “Main Theorem” is final with attempt 2 (kept twice)')
+      .getByText('French: more of “Main Theorem” is finished (80% done)')
       .closest('li');
     expect(finalized).toHaveClass('auto-translate-activity__item--final');
     expect(within(activity).getByText(
-      'French: a part of “Paper A” is final with attempt 3 (three accepted attempts)',
+      'French: “Paper A” is finished',
     )).toBeInTheDocument();
     const checkFailed = within(activity)
       .getByText('Spanish: attempt 4 for “Paper A” failed the automatic checks')
@@ -1893,7 +1905,7 @@ describe('progress tab', () => {
     const base = { event_type: 'translation_attempt_rejected', language_name: 'French', doc_title: 'D', part_start: 2, part_end: 2 };
     expect(describeTranslationActivity({ ...base, attempt_number: 4, round_index: 6, rejudged: true }).text)
       .toBe('French: attempt 4 for “D” was judged again and rejected');
-    expect(describeTranslationActivity({ ...base, candidate_id: 'h:fr:2:attempt3:rejudge6', round_index: 6 }).text)
+    expect(describeTranslationActivity({ ...base, candidate_id: 'h:fr:attempt3:rejudge6', round_index: 6 }).text)
       .toBe('French: attempt 3 for “D” was judged again and rejected');
     expect(describeTranslationActivity({ ...base, round_index: 5 }).text)
       .toBe('French: attempt 5 for “D” was rejected');
@@ -1904,8 +1916,8 @@ describe('progress tab', () => {
       part_start: 1,
       part_end: 3,
       keep_attempts: [1, 2],
-      keep_streak: 2,
-    }, new Map([['es', 'Spanish']])).text).toBe('Spanish: the translator kept attempts 1, 2 for “D” (keeps in a row: 2)');
+      keep_count: 2,
+    }, new Map([['es', 'Spanish']])).text).toBe('Spanish: the translator asked the validator to judge attempts 1, 2 for “D” again');
   });
 
   test('progress percentages, running parts, and queue row order', () => {
@@ -1917,10 +1929,13 @@ describe('progress tab', () => {
     expect(formatPartRange(5, 5, 1000)).toBe('0–1%');
     expect(formatPartRange(3, 3, 4)).toBe('50–75%');
     expect(formatPartRange(5, 5, 0)).toBeNull();
-    expect(describeActivePart({ part_start: 5, part_end: 5, attempt: 1, accepted_count: 0, keep_streak: 0 }, 10))
-      .toBe('Part 40–50% · attempt 1 · 0/3 accepted · keeps in a row 0');
-    expect(describeActivePart({ part_start: 5, part_end: 5, attempt: 1, accepted_count: 0, keep_streak: 0 }))
-      .toBe('Current part · attempt 1 · 0/3 accepted · keeps in a row 0');
+    expect(describeActivePart({ part_start: 5, part_end: 5, attempt: 1, accepted_count: 0, keep_count: 0 }, 10))
+      .toBe('Checking 40–50% · attempt 1 · 0 accepted · kept 0 times');
+    expect(describeActivePart({ part_start: 5, part_end: 5, attempt: 1, accepted_count: 0, keep_count: 0 }))
+      .toBe('Checking a part · attempt 1 · 0 accepted · kept 0 times');
+    // The translator chooses its own part, so none is known while it writes.
+    expect(describeActivePart({ part_start: 0, part_end: 0, attempt: 4, accepted_count: 3, keep_count: 1 }, 10))
+      .toBe('Translating · attempt 4 · 3 accepted · kept 1 time');
 
     const running = { doc_hash: 'h9', doc_title: 'Not listed', language_key: 'fr', part_start: 1, part_end: 2, attempt: 3 };
     const rows = buildQueueRows(

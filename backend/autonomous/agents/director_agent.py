@@ -55,6 +55,7 @@ from backend.shared.json_parser import (
 from backend.shared.model_output_contract import ModelOutputContractError
 from backend.shared.provider_errors import ProviderContextLengthError, ProviderRouteIdentity
 from backend.shared.utils import count_tokens
+from backend.shared.wolfram_tool import WOLFRAM_USE_RESEARCH
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ MIN_RETRIEVAL_TOKENS = 600
 _DECIDE_SHAPE = (
     '{ "action": "decide", "decision": "continue_session|rescope_prompt|new_session|candidate_solved|'
     'wait_for_repair", "next_prompt": "string", "carry_forward": "string", "route_changes": [], '
-    '"progress_assessment": "string", "reasoning": "string" }  OR  { "action": "browse", '
+    '"progress_assessment": "string", "reasoning": "string", "solution_path_update": "optional object" }  OR  { "action": "browse", '
     '"expand_items": ["P:id"], "retrieval_queries": ["text"], "reasoning": "string" }'
 )
 _VERIFIER_SHAPE = (
@@ -113,6 +114,9 @@ class DirectorDecision:
     progress_assessment: str
     reasoning: str
     browsed_items: List[str] = field(default_factory=list)
+    # Optional, separately handled Progressive Solution Path proposal; never part
+    # of the decision itself.
+    solution_path_update: Optional[Dict[str, Any]] = None
 
     def to_payload(self) -> Dict[str, Any]:
         return {
@@ -239,6 +243,14 @@ def parse_director_reply(
         route_changes=list(dict.fromkeys(route_changes)),
         progress_assessment=progress,
         reasoning=reasoning,
+        solution_path_update=next(
+            (
+                dict(data[key])
+                for key in ("solution_path_update", "progressive_solution_path")
+                if isinstance(data.get(key), dict)
+            ),
+            None,
+        ),
     )
 
 
@@ -983,6 +995,7 @@ class DirectorAgent:
                 model=route.model_id,
                 messages=messages,
                 max_tokens=route.max_output_tokens,
+                _moto_wolfram_use=WOLFRAM_USE_RESEARCH,
             )
             text = sanitize_model_output_for_retry_context(
                 response_text(response), max_chars=CANDIDATE_MAX_CHARS

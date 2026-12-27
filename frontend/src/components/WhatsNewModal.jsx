@@ -1,6 +1,7 @@
 import React, { useRef } from 'react';
 import useModalDialogFocus from '../hooks/useModalDialogFocus';
 import { MOTO_GITHUB_URL, releaseNotes } from '../utils/releaseNotes';
+import HolidayBanner from './HolidayBanner';
 import MasterProofGraphic from './MasterProofGraphic';
 import './settings-common.css';
 import './WhatsNewModal.css';
@@ -44,6 +45,7 @@ export default function WhatsNewModal({ version, onClose }) {
           <h2 id="whats-new-title">What’s New with MOTO v{version}?</h2>
           <p id="whats-new-summary">{notes?.summary || 'You’re running a new version of MOTO. Visit the project on GitHub for the latest changes and release details.'}</p>
         </header>
+        {notes?.holidayYear && <HolidayBanner year={notes.holidayYear} />}
         <div className="whats-new-body">
           {notes?.sections.map((section) => {
             const Graphic = SECTION_GRAPHICS[section.graphic];

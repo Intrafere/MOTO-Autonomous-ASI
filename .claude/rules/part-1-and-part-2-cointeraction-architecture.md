@@ -19,7 +19,7 @@ The user should be able to save any mid-way progress of the aggregation database
 
 The live-constructing aggregation results should be viewable in one tab and also a save function that allows the user to save the whole current aggregation database to a .txt file. This aggregation database should be viewable in rea-time as the aggregation submittors write it.
 
-The live-constructing compiler-written paper should be viewable in one tab and also a save function that allows the user to save the whole current aggregation database to a .txt file. This paper should be viewable in real-time as the compiler constructs it.
+The live-constructing compiler-written paper should be viewable in one tab and also a save function that allows the user to save the whole current paper (with its outline) to a .txt file. This paper should be viewable in real-time as the compiler constructs it.
 
 Manual mode prompts are durable run state. Aggregator and Compiler prompts must persist across stop, crash, restart, and repeated continue/start cycles, and must only be cleared by the explicit user clear/reset action for that mode. Empty/default startup state must never overwrite a previously saved prompt.
 
@@ -28,7 +28,7 @@ Manual mode prompts are durable run state. Aggregator and Compiler prompts must 
 
 ## Autonomous Research Mode (Part 3) - User Controls
 
-**Manual Paper Writing Trigger**: During active brainstorm aggregation (Tier 1), the user can manually force transition to paper writing by clicking "Force Paper Writing" in the UI. This bypasses the automatic completion review and allows the user to act as a special submitter reviewer, deciding when the brainstorm is sufficient for paper compilation.
+**Manual Paper Writing Trigger**: During active brainstorm aggregation (Tier 1), the user can manually force transition to paper writing by clicking "Skip AI Autonomy" in the UI. This bypasses the automatic completion review and allows the user to act as a special submitter reviewer, deciding when the brainstorm is sufficient for paper compilation.
 
 **How it works**:
 - Button appears in the brainstorm status section only when tier1_aggregation is active
@@ -71,7 +71,7 @@ Parent workflow actions override child agents immediately. Manual paper writing,
 
 ### Compiler Single-Submitter (Part 2)
 - Fixed sequential architecture (NOT multi-submitter configurable):
-  - **Writing Submitter**: Handles domain-general outline creation/update, construction, and review directed at the exact objective with domain- and claim-type-appropriate rigor. During construction, may invoke the Wolfram Alpha tool up to 20 times per submission when `system_config.wolfram_alpha_enabled=true`.
+  - **Writing Submitter**: Handles domain-general outline creation/update, construction, and review directed at the exact objective with domain- and claim-type-appropriate rigor. During construction, may invoke the Wolfram Alpha tool up to 20 times per submission when `system_config.wolfram_alpha_enabled=true` (other roles: `api-key-controls.md` Wolfram Alpha tool).
   - **Rigor & Proofs Submitter** (legacy `high_param_*` fields): Handles all proof-solving submitter work, compiler rigor mode, Lean formalization, theorem placement, and post-body critique/self-review generation. Rigor is the **Lean-4-verified-theorem flow**: impact-first prompt-relevant discovery → up to 5 Lean attempts → independent novelty judgment without private history → silent cross-run canonical duplicate overlay → placement. Existing-paper claims may attempt inline placement; extension-derived theorems are appendix-only and inline failures fall back there. Every verified occurrence is stored; only independently prompt-novel non-duplicate tiers enter highest-priority injection, while `duplicate_novel` remains searchable.
 - Ordinary post-body critique and semantic validation follow the same domain-general exact-objective standard. Mathematics, theorems, proofs, and LaTeX are first-class when relevant rather than mandatory for every paper; dedicated theorem discovery/formalization, Lean placement/checks, structural markers, and Wolfram behavior are unchanged.
 - Sequential Markov chain workflow (only one submission at a time)

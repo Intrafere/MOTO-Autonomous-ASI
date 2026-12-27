@@ -101,7 +101,6 @@ class ValidationResult(BaseModel):
     reasoning: str
     summary: str = ""  # Max 750 chars for rejection logs
     timestamp: datetime = Field(default_factory=datetime.now)
-    contradiction_check_passed: bool = True
     json_valid: bool = True
     metadata: Dict[str, Any] = Field(default_factory=dict)
 

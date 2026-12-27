@@ -35,7 +35,10 @@ from backend.shared.lean4_client import (
     raise_for_lean_workspace_failure,
     require_lean_workspace,
 )
-from backend.shared.lean_proof_integrity import validate_lean_proof_integrity
+from backend.shared.lean_proof_integrity import (
+    audit_lean_proof_axioms,
+    validate_lean_proof_integrity,
+)
 from backend.shared.lean_scaffold import (
     declarations_with_sorry_warning,
     open_obligations,
@@ -428,6 +431,16 @@ class MasterProofSolver:
             ),
         )
 
+    async def _axiom_problem(self, code: str) -> str:
+        """Why a Lean-accepted scaffold breaks the axiom rules, or "" when it does not.
+
+        Every accepted step is audited, so a forbidden axiom is this attempt's
+        feedback instead of failing the finished proof. The last step's audit is
+        reused by the final integrity check.
+        """
+        audit = await audit_lean_proof_axioms(lean_code=code, allow_placeholders=True)
+        return "" if audit.valid else audit.reason
+
     # ----------------------------------------------------------------- scaffold
 
     async def _build_scaffold(self) -> bool:
@@ -487,6 +500,21 @@ class MasterProofSolver:
                         goal_states=lean_result.goal_states,
                         lean_was_run=True,
                         failure_kind="lean_rejected",
+                    ),
+                    scope="scaffold",
+                )
+                continue
+            problem = await self._axiom_problem(code)
+            if problem:
+                await self._record_failure(
+                    attempts,
+                    self._feedback(
+                        attempt=attempt_number,
+                        lean_code=code,
+                        reasoning=submission.reasoning,
+                        error_output=problem,
+                        lean_was_run=True,
+                        failure_kind="integrity_rejected",
                     ),
                     scope="scaffold",
                 )
@@ -608,6 +636,11 @@ class MasterProofSolver:
                 "`sorry`. Prove it without any placeholder; put a remaining gap in a new "
                 "top-level helper `theorem`/`lemma` whose proof is `sorry`."
             )
+        failure_kind = "lean_rejected"
+        if not lean_error:
+            lean_error = await self._axiom_problem(plan.code)
+            if lean_error:
+                failure_kind = "integrity_rejected"
         if lean_error:
             await self._record_failure(
                 node.attempts,
@@ -618,7 +651,7 @@ class MasterProofSolver:
                     error_output=lean_error,
                     goal_states=lean_result.goal_states,
                     lean_was_run=True,
-                    failure_kind="lean_rejected",
+                    failure_kind=failure_kind,
                 ),
                 scope="obligation",
                 obligation=node.name,
@@ -669,13 +702,17 @@ class MasterProofSolver:
             integrity = validate_lean_proof_integrity(lean_code=code)
             problem = "" if integrity.valid else integrity.reason
         lean_was_run = False
+        lean_accepted = False
         goal_states = ""
         if not problem:
             lean_result = await self._lean_check(code, allow_placeholders=True)
             lean_was_run = True
-            if not lean_result.success:
+            lean_accepted = lean_result.success
+            if not lean_accepted:
                 problem = lean_result.error_output or "Lean 4 rejected the proposed scaffold."
                 goal_states = lean_result.goal_states
+            else:
+                problem = await self._axiom_problem(code)
         if problem:
             await self._record_failure(
                 node.attempts,
@@ -686,7 +723,9 @@ class MasterProofSolver:
                     error_output=problem,
                     goal_states=goal_states,
                     lean_was_run=lean_was_run,
-                    failure_kind="lean_rejected" if lean_was_run else "integrity_rejected",
+                    failure_kind=(
+                        "lean_rejected" if lean_was_run and not lean_accepted else "integrity_rejected"
+                    ),
                 ),
                 scope="obligation",
                 obligation=node.name,

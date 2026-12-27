@@ -1,4 +1,4 @@
-import { formatContextOverflowActivityMessage, MODEL_OUTPUT_NORMALIZED_EVENT } from './activityStyles';
+import { formatContextOverflowActivityMessage, MODEL_OUTPUT_NORMALIZED_EVENT, WOLFRAM_TOOL_USED_EVENT } from './activityStyles';
 import { sanitizePersistedActivityValue } from './activityPersistence';
 import { normalizeActivityEvent } from './activityNormalization';
 
@@ -128,7 +128,7 @@ export function readPersistedLiveActivity(storageKey) {
 // recovery for them.
 export function selectModelOutputNormalizedActivity(events = []) {
   return Array.isArray(events)
-    ? events.filter((event) => (event?.event || event?.type) === MODEL_OUTPUT_NORMALIZED_EVENT)
+    ? events.filter((event) => [MODEL_OUTPUT_NORMALIZED_EVENT, WOLFRAM_TOOL_USED_EVENT].includes(event?.event || event?.type))
     : [];
 }
 

@@ -1217,16 +1217,20 @@ class CompilerValidator:
             current_outline,
             validation_mode=validation_mode,
         )
+        from backend.shared.utils import count_tokens
+        from backend.shared.config import system_config, rag_config
+        max_allowed_tokens = rag_config.get_available_input_tokens(system_config.compiler_validator_context_window, system_config.compiler_validator_max_output_tokens)
         if validation_mode != "rigor_lean_placement":
             from backend.shared.solution_path.integration import with_validator_hook
-            prompt = with_validator_hook(prompt, self.solution_path_manager)
+            prompt = with_validator_hook(
+                prompt,
+                self.solution_path_manager,
+                max_input_tokens=max_allowed_tokens - count_tokens(PRIMARY_VALIDATION_FINAL_REMINDER) - 1,
+            )
         prompt += PRIMARY_VALIDATION_FINAL_REMINDER
         
         # CRITICAL: Verify actual prompt size fits in context window
-        from backend.shared.utils import count_tokens
-        from backend.shared.config import system_config, rag_config
         actual_prompt_tokens = count_tokens(prompt)
-        max_allowed_tokens = rag_config.get_available_input_tokens(system_config.compiler_validator_context_window, system_config.compiler_validator_max_output_tokens)
         
         if actual_prompt_tokens > max_allowed_tokens:
             logger.error(
@@ -1394,15 +1398,19 @@ class CompilerValidator:
         
         prompt = self._build_brainstorm_validation_prompt(brainstorm_op, brainstorm_content)
         from backend.shared.solution_path.integration import with_validator_hook
-        prompt = with_validator_hook(prompt, self.solution_path_manager)
-        prompt += PRIMARY_VALIDATION_FINAL_REMINDER
-        
-        actual_prompt_tokens = count_tokens(prompt)
         from backend.shared.config import system_config, rag_config
         max_allowed_tokens = rag_config.get_available_input_tokens(
             system_config.compiler_validator_context_window,
             system_config.compiler_validator_max_output_tokens
         )
+        prompt = with_validator_hook(
+            prompt,
+            self.solution_path_manager,
+            max_input_tokens=max_allowed_tokens - count_tokens(PRIMARY_VALIDATION_FINAL_REMINDER) - 1,
+        )
+        prompt += PRIMARY_VALIDATION_FINAL_REMINDER
+
+        actual_prompt_tokens = count_tokens(prompt)
         
         if actual_prompt_tokens > max_allowed_tokens:
             logger.error(f"Brainstorm validation prompt too large: {actual_prompt_tokens} > {max_allowed_tokens}")

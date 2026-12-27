@@ -8,7 +8,7 @@ import json
 import logging
 import os
 import re
-from typing import Optional, Dict, Any, List, Callable
+from typing import Optional, Dict, Any, List, Callable, Tuple
 from datetime import datetime
 from pathlib import Path
 
@@ -124,6 +124,7 @@ from backend.shared.proof_search.assistant_coordinator import (
     assistant_proof_search_coordinator,
 )
 from backend.shared.proof_search.search_service import proof_search_service
+from backend.shared.wolfram_tool import WOLFRAM_USE_RESEARCH
 
 # Validation
 from backend.autonomous.validation.paper_redundancy_checker import PaperRedundancyChecker
@@ -471,6 +472,7 @@ class AutonomousCoordinator:
         self._manual_paper_writing_task: Optional[asyncio.Task] = None
         self._brainstorm_start_stop_lock = asyncio.Lock()
         self._brainstorm_hard_limit_triggered: bool = False
+        self._last_exhaustion_signals: List[Tuple[int, str, str]] = []
         self._resume_paper_phase: Optional[str] = None  # Saved phase for resume (body/conclusion/intro/abstract)
         self._brainstorm_missing_during_paper: bool = False
         
@@ -492,6 +494,8 @@ class AutonomousCoordinator:
         # Tier 3 Final Answer tracking
         self._last_tier3_check_at: int = 0  # Paper count at last Tier 3 check
         self._tier3_active: bool = False  # Is Tier 3 final answer generation active
+        # The user forced the current Tier 3, so it resumes even with automatic Tier 3 off
+        self._tier3_forced: bool = False
         self._tier3_enabled: bool = False  # User setting: allow automatic Tier 3 triggering (default OFF)
         self._creativity_emphasis_boost_enabled: bool = False
         self._allow_mathematical_proofs: bool = True
@@ -857,6 +861,17 @@ class AutonomousCoordinator:
     def _get_effective_user_research_prompt(self) -> str:
         """Return the current research prompt with all proof context applied."""
         return self._apply_proof_context(self._user_research_prompt)
+
+    def _enable_paper_model_tracking(self) -> None:
+        """Credit completed model calls to the current paper (and to Tier 3 while active)."""
+
+        async def paper_model_tracking_callback(model_id: str) -> None:
+            if self._current_paper_tracker:
+                self._current_paper_tracker.track_call(model_id)
+            if self._tier3_active:
+                await final_answer_memory.track_model_call(model_id)
+
+        api_client_manager.set_model_tracking_callback(paper_model_tracking_callback)
 
     async def _get_brainstorm_model_context(self, topic_id: str) -> str:
         """Read the run projection, retaining compatibility with scoped adapters."""
@@ -1780,7 +1795,14 @@ class AutonomousCoordinator:
                             pause_route,
                         ),
                     )
-                except RetryableProviderError as exc:
+                except (RetryableProviderError, FreeModelExhaustedError) as exc:
+                    # The stage turns account-credit exhaustion into the credit
+                    # pause above; what arrives here is a timed cooldown.
+                    pause_reason = getattr(exc, "reason", "") or (
+                        "free_models_exhausted"
+                        if isinstance(exc, FreeModelExhaustedError)
+                        else "transient_provider_error"
+                    )
                     checkpoint = await research_metadata.get_proof_checkpoint(source_type, source_id)
                     if checkpoint and checkpoint.get("trigger") == round_trigger:
                         checkpoint_candidate_list_state = dict(
@@ -1819,17 +1841,20 @@ class AutonomousCoordinator:
                                 "trigger": round_trigger,
                                 "proof_round_index": proof_round_index,
                                 "proof_max_rounds": proof_max_rounds,
-                                "reason": exc.reason or "transient_provider_error",
+                                "reason": pause_reason,
                                 "message": message,
                             },
                             pause_route,
                         ),
                     )
-                    await api_client_manager.wait_for_retryable_provider_error(
-                        exc,
-                        role_id=exc.role_id or role_suffix_override or "autonomous_proof",
-                        should_stop=self._stop_event.is_set,
-                    )
+                    if isinstance(exc, FreeModelExhaustedError):
+                        await self._wait_after_free_models_exhausted(exc, "autonomous_proof")
+                    else:
+                        await api_client_manager.wait_for_retryable_provider_error(
+                            exc,
+                            role_id=exc.role_id or role_suffix_override or "autonomous_proof",
+                            should_stop=self._stop_event.is_set,
+                        )
                     if self._stop_event.is_set():
                         return "stopped", None
                     await self._broadcast(
@@ -1842,7 +1867,7 @@ class AutonomousCoordinator:
                                 "trigger": round_trigger,
                                 "proof_round_index": proof_round_index,
                                 "proof_max_rounds": proof_max_rounds,
-                                "reason": exc.reason or "transient_provider_error",
+                                "reason": pause_reason,
                             },
                             pause_route,
                         ),
@@ -3106,12 +3131,13 @@ class AutonomousCoordinator:
                 )
             
             # Restore Tier 3 flags for proper resume
-            self._tier3_active = workflow_state.get("tier3_active", False)
-            self._tier3_enabled = workflow_state.get("tier3_enabled", False)
-            self._creativity_emphasis_boost_enabled = workflow_state.get(
-                "creativity_emphasis_boost_enabled",
-                self._creativity_emphasis_boost_enabled,
+            self._tier3_active = (
+                workflow_state.get("current_tier") == "tier3_final_answer"
+                and bool(workflow_state.get("tier3_active", False))
             )
+            self._tier3_forced = bool(workflow_state.get("tier3_forced", False))
+            # The Tier 3 and Creativity Emphasis choices are not restored: this
+            # Start's own settings are authoritative, like Allowed Outputs.
             
             # CRITICAL: Restore paper phase for proper resume
             # This ensures the compiler continues from the correct phase (body/conclusion/intro/abstract)
@@ -3596,6 +3622,16 @@ class AutonomousCoordinator:
         tier = normalized.get("current_tier")
         phase = normalized.get("paper_phase")
 
+        if tier == "tier3_final_answer" and phase in {
+            "topic_exploration",
+            "reference_selection",
+            "brainstorm_continuation",
+        }:
+            # Left over from the research a forced Tier 3 interrupted; it must
+            # not turn the Tier 3 checkpoint back into a new topic cycle.
+            phase = None
+            normalized["paper_phase"] = None
+
         if not self._phase_allowed_for_tier(tier, phase):
             phase = None
             normalized["paper_phase"] = None
@@ -3783,9 +3819,15 @@ class AutonomousCoordinator:
             # Tier 3 Final Answer crash recovery fields
             "tier3_active": self._tier3_active,
             "tier3_enabled": self._tier3_enabled,
+            "tier3_forced": self._tier3_forced,
             "creativity_emphasis_boost_enabled": self._creativity_emphasis_boost_enabled,
             "tier3_format": tier3_format,
-            "tier3_phase": tier3_state.status if tier3_state and tier3_state.is_active else None,
+            # A finished answer stays active for display but is no phase to resume.
+            "tier3_phase": (
+                tier3_state.status
+                if tier3_state and tier3_state.is_active and tier3_state.status != "complete"
+                else None
+            ),
             "model_config": {
                 "submitter_configs": submitter_configs_data,
                 "validator_model": self._validator_model,
@@ -4128,6 +4170,7 @@ class AutonomousCoordinator:
                     model=primary.model_id,
                     messages=messages,
                     max_tokens=primary.max_output_tokens,
+                    _moto_wolfram_use=WOLFRAM_USE_RESEARCH,
                 )
                 answer_text = sanitize_model_output_for_retry_context(
                     extract_message_text(response["choices"][0]["message"]),
@@ -4494,6 +4537,31 @@ class AutonomousCoordinator:
         )
         self._solution_path_acceptance_count = cumulative
         await self.solution_path_manager.set_acceptance_count(cumulative)
+        if getattr(self.solution_path_manager.state, "plan", None) is None:
+            # A new Director episode continues the goal's approved path.
+            try:
+                from backend.autonomous.core.autonomous_director import autonomous_director
+
+                carried = await autonomous_director.carry_over_solution_plan()
+                if carried is not None:
+                    await self.solution_path_manager.adopt_plan(carried)
+            except Exception:
+                logger.exception("Could not carry the solution path into this session")
+        try:
+            from backend.autonomous.core.autonomous_director import autonomous_director
+            from backend.shared.solution_path.integration import enqueue_optional_update
+
+            # A proposal the Director made while deciding this episode is reviewed here.
+            pending = autonomous_director.take_pending_solution_path_update()
+            if pending is not None:
+                await enqueue_optional_update(
+                    {"solution_path_update": pending},
+                    self.solution_path_manager,
+                    proposer_role="director",
+                    source_phase="director_review",
+                )
+        except Exception:
+            logger.exception("Could not queue the Director's solution path proposal")
 
     async def start(self) -> None:
         """Start the autonomous research loop."""
@@ -5102,6 +5170,11 @@ class AutonomousCoordinator:
                         self._current_brainstorm_paper_ids = []
                         self._last_completed_paper_id = None
 
+                        if self._stop_event.is_set():
+                            break
+                        if await self._run_tier3_check_after_brainstorm_cycle():
+                            break
+
                     continue
 
                 if resume_tier == "tier2_paper_writing" and resume_topic:
@@ -5329,6 +5402,11 @@ class AutonomousCoordinator:
                         self._current_brainstorm_paper_ids = []
                         self._last_completed_paper_id = None
 
+                        if self._stop_event.is_set():
+                            break
+                        if await self._run_tier3_check_after_brainstorm_cycle():
+                            break
+
                     continue
                 elif resume_tier == "tier1_aggregation" and resume_topic:
                     # Resume brainstorm aggregation
@@ -5482,11 +5560,20 @@ class AutonomousCoordinator:
                         self._current_brainstorm_paper_ids = []
                         self._last_completed_paper_id = None
 
+                        if self._stop_event.is_set():
+                            break
+                        if await self._run_tier3_check_after_brainstorm_cycle():
+                            break
+
                     continue
                 elif resume_tier == "tier3_final_answer":
-                    # Resume Tier 3 final answer generation only if tier3 is enabled
-                    if not self._tier3_enabled:
+                    # Resume Tier 3 final answer generation only if tier3 is
+                    # enabled or the user forced this one
+                    if not self._tier3_enabled and not self._tier3_forced:
                         logger.info("Tier 3 disabled — skipping Tier 3 resume, returning to topic selection")
+                        if final_answer_memory.get_state().status != "complete":
+                            await final_answer_memory.set_active(False)
+                        self._tier3_active = False
                         resume_state = None
                         continue
 
@@ -5499,6 +5586,10 @@ class AutonomousCoordinator:
                         # Resume Tier 3 from saved state
                         completed = await self._resume_tier3_workflow(tier3_state)
                         resume_state = None  # Clear resume state after handling
+                        if completed:
+                            await self._record_tier3_completion()
+                        else:
+                            await self._deactivate_unfinished_tier3()
 
                         if completed:
                             # Final answer complete - system should stop
@@ -5515,6 +5606,7 @@ class AutonomousCoordinator:
                     else:
                         # Tier 3 state not active or invalid - start fresh
                         logger.warning("Tier 3 state not active, starting fresh topic selection")
+                        self._tier3_active = False
                         resume_state = None
                         continue
                 else:
@@ -5547,6 +5639,7 @@ class AutonomousCoordinator:
             if self._force_tier3_immediate:
                 logger.info("Forced Tier 3 (skip_incomplete): Triggering immediately")
                 self._force_tier3_immediate = False  # Clear flag
+                self._tier3_forced = True
 
                 # Verify we have papers to work with
                 all_papers = await paper_library.get_all_papers()
@@ -5554,6 +5647,7 @@ class AutonomousCoordinator:
                     completed = await self._tier3_final_answer_workflow()
 
                     if completed:
+                        await self._record_tier3_completion()
                         logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
                         await self._broadcast("final_answer_complete", {
                             "format": final_answer_memory.get_answer_format(),
@@ -5709,19 +5803,8 @@ class AutonomousCoordinator:
                 if self._stop_event.is_set():
                     break
 
-                if await self._should_trigger_tier3():
-                    logger.info("Tier 3 trigger: Attempting final answer generation")
-                    completed = await self._tier3_final_answer_workflow()
-
-                    if completed:
-                        logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
-                        await self._broadcast("final_answer_complete", {
-                            "format": final_answer_memory.get_answer_format(),
-                            "status": final_answer_memory.get_state().status
-                        })
-                        break
-                    else:
-                        logger.info("Tier 3: More research needed, returning to topic selection")
+                if await self._run_tier3_check_after_brainstorm_cycle():
+                    break
 
                 logger.info("Brainstorm cycle complete, returning to topic selection")
 
@@ -5729,31 +5812,7 @@ class AutonomousCoordinator:
             # All free models exhausted after retries - wait briefly and retry
             logger.warning(f"AutonomousCoordinator: all free models exhausted: {e}")
             await self._save_workflow_state()
-            # The exhausted role is named only when the error carries it;
-            # otherwise the event stays at mode and role level.
-            exhausted_route = api_client_manager.route_identity_for_role(
-                route_identity_from_error(e).get("role_id") or fallback_role_id,
-                workflow_mode="autonomous",
-                error=e,
-                provider="openrouter",
-            )
-            exhausted_role = exhausted_route.get("role_id") or fallback_role_id
-            await self._broadcast("free_models_exhausted", _merge_route_fields({
-                "role_id": exhausted_role,
-                "message": "All free models exhausted, waiting to retry",
-            }, exhausted_route))
-            await api_client_manager.emit_and_wait_for_retry(
-                _merge_route_fields({
-                    "provider": "openrouter",
-                    "provider_label": "OpenRouter free models",
-                    "role_id": exhausted_role,
-                    "retry_after_seconds": 120,
-                    "reason": "free_models_exhausted",
-                }, exhausted_route),
-                role_id=exhausted_role,
-                should_stop=self._stop_event.is_set,
-                error=e,
-            )
+            await self._wait_after_free_models_exhausted(e, fallback_role_id)
             resume_state = await self._resume_point_after_provider_pause()
           except RetryableProviderError as e:
             logger.warning("AutonomousCoordinator paused for retryable provider failure: %s", e)
@@ -5764,6 +5823,38 @@ class AutonomousCoordinator:
                 should_stop=self._stop_event.is_set,
             )
             resume_state = await self._resume_point_after_provider_pause()
+
+    async def _wait_after_free_models_exhausted(
+        self,
+        error: FreeModelExhaustedError,
+        fallback_role_id: str,
+    ) -> None:
+        """Announce an all-free-models cooldown and wait before trying again."""
+        # The exhausted role is named only when the error carries it;
+        # otherwise the event stays at mode and role level.
+        exhausted_route = api_client_manager.route_identity_for_role(
+            route_identity_from_error(error).get("role_id") or fallback_role_id,
+            workflow_mode="autonomous",
+            error=error,
+            provider="openrouter",
+        )
+        exhausted_role = exhausted_route.get("role_id") or fallback_role_id
+        await self._broadcast("free_models_exhausted", _merge_route_fields({
+            "role_id": exhausted_role,
+            "message": "All free models exhausted, waiting to retry",
+        }, exhausted_route))
+        await api_client_manager.emit_and_wait_for_retry(
+            _merge_route_fields({
+                "provider": "openrouter",
+                "provider_label": "OpenRouter free models",
+                "role_id": exhausted_role,
+                "retry_after_seconds": 120,
+                "reason": "free_models_exhausted",
+            }, exhausted_route),
+            role_id=exhausted_role,
+            should_stop=self._stop_event.is_set,
+            error=error,
+        )
 
     async def _resume_point_after_provider_pause(self) -> Optional[Dict[str, Any]]:
         """Return the saved checkpoint so the loop carries on where it paused.
@@ -5776,29 +5867,37 @@ class AutonomousCoordinator:
             return None
         return await self._get_resume_point()
 
-    async def _resume_research_loop_after_tier3(self) -> None:
+    async def _resume_research_loop_after_tier3(
+        self,
+        resume_state: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """
-        Resume the main research loop after Tier 3 returns no_answer_known.
+        Resume the main research loop after a forced Tier 3 run hands back.
         
         This method is called as a background task when Tier 3 determines that
-        more research is needed. It re-enters the main research loop to continue
-        generating brainstorms and papers until the next Tier 3 trigger.
+        more research is needed, or with ``resume_state`` when a provider failure
+        interrupted Tier 3 and the loop must continue that Tier 3 step under its
+        shared provider recovery.
         """
-        logger.info("Resuming research loop after Tier 3 no_answer_known")
+        logger.info(
+            "Resuming research loop after Tier 3 %s",
+            "provider interruption" if resume_state else "no_answer_known",
+        )
         # This loop reports its own ending, as a new Start would.
         self._terminal_event = None
         self._stop_broadcast_sent = False
 
         # Broadcast resume event
-        await self._broadcast("auto_research_resumed", {
-            "tier": "tier1_aggregation",
-            "topic_id": None,  # Will select new topic
-            "paper_id": None,
-            "reason": "tier3_no_answer_known"
-        })
+        if not resume_state:
+            await self._broadcast("auto_research_resumed", {
+                "tier": "tier1_aggregation",
+                "topic_id": None,  # Will select new topic
+                "paper_id": None,
+                "reason": "tier3_no_answer_known"
+            })
         
         try:
-            await self._run_research_loop(None, fallback_role_id="autonomous_resumed")
+            await self._run_research_loop(resume_state, fallback_role_id="autonomous_resumed")
 
         except ProviderRepairRequiredError as e:
             logger.error("Resumed Autonomous research stopped for provider repair: %s", e)
@@ -5951,6 +6050,8 @@ class AutonomousCoordinator:
                 validator_max_call_seconds=self._validator_max_call_seconds,
                 creativity_emphasis_boost_enabled=self._creativity_emphasis_boost_enabled,
                 enable_cleanup_review=False,
+                # Candidate questions and titles need no calculations.
+                enable_wolfram_tool=False,
                 proof_database_store=proof_database,
                 proof_context_requesting_run_id=(
                     self._run_id or getattr(session_manager, "session_id", "") or ""
@@ -6055,7 +6156,7 @@ class AutonomousCoordinator:
                 
                 if raw_content.strip():
                     # Format into the candidate DB structure expected by topic selector
-                    entries = [e.strip() for e in raw_content.split("\n\n") if e.strip()]
+                    entries = shared_training_memory.parse_submission_contents(raw_content)
                     lines = [
                         "ACCEPTED CANDIDATE BRAINSTORM QUESTIONS:",
                         "=" * 60
@@ -6418,7 +6519,7 @@ class AutonomousCoordinator:
                     "with newest rejection feedback retained."
                 )
             
-            task_id = f"auto_cd_{self._topic_selector.task_sequence:03d}"
+            task_id = self._topic_selector.get_current_task_id()
 
             try:
                 if pending_decision is not None:
@@ -6871,6 +6972,7 @@ class AutonomousCoordinator:
             return False
 
         self._brainstorm_hard_limit_triggered = False
+        self._last_exhaustion_signals = []
         
         # Initialize per-paper model tracker for this brainstorm/paper cycle
         self._current_paper_tracker = PaperModelTracker(
@@ -6878,16 +6980,7 @@ class AutonomousCoordinator:
             paper_title=""  # Will be set later when paper title is selected
         )
         
-        # Set up model tracking callback - tracks to BOTH per-paper tracker AND global Tier 3 tracker
-        async def paper_model_tracking_callback(model_id: str) -> None:
-            # Track to current paper tracker (always)
-            if self._current_paper_tracker:
-                self._current_paper_tracker.track_call(model_id)
-            # Also track to global Tier 3 tracker if active
-            if self._tier3_active:
-                await final_answer_memory.track_model_call(model_id)
-        
-        api_client_manager.set_model_tracking_callback(paper_model_tracking_callback)
+        self._enable_paper_model_tracking()
         logger.info(f"Per-paper model tracking enabled for brainstorm {self._current_topic_id}")
         
         # Initialize aggregator for this brainstorm
@@ -6936,6 +7029,13 @@ class AutonomousCoordinator:
 
             async def hard_limit_callback(total_acceptances: int) -> None:
                 await self._trigger_brainstorm_hard_limit(total_acceptances)
+
+            brainstorm_topic_id = self._current_topic_id
+
+            async def completion_review_guidance() -> Tuple[str, ...]:
+                return await autonomous_rejection_logs.get_submitter_completion_guidance(
+                    brainstorm_topic_id
+                )
             
             # Initialize aggregator with topic prompt
             # CRITICAL: skip_stats_load=True to prevent loading manual aggregator stats
@@ -6976,6 +7076,7 @@ class AutonomousCoordinator:
                     "_submitter_{submitter_id}_rejections.txt"
                 ),
                 assistant_workflow_mode_override="autonomous",
+                completion_review_guidance_provider=completion_review_guidance,
             )
             
             # CRITICAL FIX: Re-ingest existing submissions into RAG after resume
@@ -7197,14 +7298,6 @@ class AutonomousCoordinator:
                     early_trigger = False
                     if handoff_minimum_met:
                         early_trigger = await self._check_early_completion_triggers()
-                    elif self._consecutive_rejections >= 10:
-                        logger.info(
-                            "Deferring early completion review: %s consecutive rejections "
-                            "but only %s/%s acceptances",
-                            self._consecutive_rejections,
-                            self._acceptance_count,
-                            _BRAINSTORM_MIN_ACCEPTANCES_BEFORE_HANDOFF,
-                        )
                     
                     # Check for completion review trigger (regular interval OR early trigger)
                     if handoff_minimum_met and (self._should_run_completion_review() or early_trigger):
@@ -7298,18 +7391,14 @@ class AutonomousCoordinator:
     
     async def _check_early_completion_triggers(self) -> bool:
         """
-        Check for early completion review triggers:
-        - 10+ consecutive rejections
-        - 2+ submitter exhaustion signals
+        Check whether 2+ submitters' newest rejections signal exhaustion.
+
+        One set of signals triggers one early review; the same rejections never
+        trigger another. (The consecutive-rejection limit is handled separately.)
         
         Returns:
             True if early trigger detected
         """
-        # Check consecutive rejections
-        if self._consecutive_rejections >= 10:
-            logger.info(f"Early completion trigger: {self._consecutive_rejections} consecutive rejections")
-            return True
-        
         # Check for exhaustion signals in recent rejection logs
         # Parse last 5 rejections from each submitter for exhaustion keywords
         exhaustion_keywords = [
@@ -7320,30 +7409,26 @@ class AutonomousCoordinator:
             "no new insights"
         ]
         
-        exhaustion_count = 0
-        configured_submitter_ids = sorted(
-            {config.submitter_id for config in self._submitter_configs if config.submitter_id}
-        ) or [1, 2, 3]
-        for submitter_id in configured_submitter_ids:
-            rejections = await autonomous_rejection_logs.get_brainstorm_submitter_rejections(
-                self._current_topic_id,
-                submitter_id
-            )
-            
-            # Check most recent rejection for exhaustion signals
-            if rejections:
-                recent_rejection = rejections[0]  # Most recent
-                reasoning = recent_rejection.get("reasoning", "").lower()
-                
-                if any(keyword in reasoning for keyword in exhaustion_keywords):
-                    exhaustion_count += 1
-                    logger.info(f"Submitter {submitter_id} signaled exhaustion")
-        
-        if exhaustion_count >= 2:
-            logger.info(f"Early completion trigger: {exhaustion_count} submitters signaled exhaustion")
-            return True
-        
-        return False
+        signals = []
+        for submitter in getattr(self._brainstorm_aggregator, "submitters", None) or []:
+            rejections = await submitter.local_memory.get_rejection_entries()
+            if not rejections:
+                continue
+            newest = rejections[-1]
+            reasoning = str(newest.get("validator_summary") or "").lower()
+            if any(keyword in reasoning for keyword in exhaustion_keywords):
+                signals.append((
+                    submitter.submitter_id,
+                    reasoning,
+                    str(newest.get("submission_preview") or ""),
+                ))
+                logger.info(f"Submitter {submitter.submitter_id} signaled exhaustion")
+
+        if len(signals) < 2 or all(signal in self._last_exhaustion_signals for signal in signals):
+            return False
+        self._last_exhaustion_signals = signals
+        logger.info(f"Early completion trigger: {len(signals)} submitters signaled exhaustion")
+        return True
     
     async def force_paper_writing(self) -> bool:
         """
@@ -7413,6 +7498,19 @@ class AutonomousCoordinator:
             logger.exception("Failed to prepare manual paper-writing handoff")
             return False
 
+    async def _finish_forced_tier3_repair_stop(self) -> None:
+        """End a forced Tier 3 run that a child stopped for repair.
+
+        The child already recorded why; this saves the resumable state and
+        announces the stop, as the research loop does for its own children.
+        """
+        await self._save_workflow_state(tier="tier3_final_answer")
+        self._running = False
+        self._state.is_running = False
+        token_tracker.stop_timer()
+        await self._broadcast_stopped_once()
+        self._notify_top_level_terminal()
+
     async def force_tier3_final_answer(self, mode: str = "complete_current") -> dict:
         """
         Force transition to Tier 3 final answer generation.
@@ -7459,7 +7557,9 @@ class AutonomousCoordinator:
                     # Force paper writing, then Tier 3 will be triggered after paper completes
                     logger.info("Force Tier 3 (complete_current): Forcing paper writing first")
                     
-                    # Set flag to trigger Tier 3 after paper is done
+                    # Set flag to trigger Tier 3 after paper is done. It is set before
+                    # the handoff so the research loop cannot pass its check first.
+                    already_armed = self._force_tier3_after_paper
                     self._force_tier3_after_paper = True
                     
                     # Trigger paper writing
@@ -7467,6 +7567,7 @@ class AutonomousCoordinator:
                     if paper_result:
                         return {"success": True, "result": "initiated", "message": "Tier 3 will start after paper writing completes"}
                     else:
+                        self._force_tier3_after_paper = already_armed
                         return {"success": False, "result": "error", "message": "Failed to initiate paper writing"}
                     
                 elif self._state.current_tier == "tier2_paper_writing":
@@ -7542,6 +7643,10 @@ class AutonomousCoordinator:
                 # (chapter writing, paper compilation monitoring)
                 self._running = True
                 self._stop_event.clear()
+                # The interrupted loop announced its own stop; a later stop of
+                # this run is a new one and must be announced and saved too.
+                self._stop_broadcast_sent = False
+                self._tier3_forced = True
                 logger.info("Force Tier 3: Flags reset for Tier 3 execution")
                 
                 # Run Tier 3 as the tracked main task so Stop can cancel it,
@@ -7568,7 +7673,48 @@ class AutonomousCoordinator:
                         "result": "stopped",
                         "message": "Tier 3 was stopped before a final answer was produced",
                     }
+                except Exception as e:
+                    if not self._tier3_error_must_propagate(e):
+                        raise
+                    # The research loop owns provider recovery: it continues this
+                    # Tier 3 step, waits out an outage that persists, or stops for repair.
+                    logger.warning("Force Tier 3: interrupted (%s); continuing under the research loop", e)
+                    await self._save_workflow_state(tier="tier3_final_answer")
+                    resume_state = await self._resume_point_after_provider_pause()
+                    if self._stop_event.is_set():
+                        self._ownership_handoff_active = False
+                        return {
+                            "success": False,
+                            "result": "stopped",
+                            "message": "Tier 3 was stopped before a final answer was produced",
+                        }
+                    self._main_task = asyncio.create_task(
+                        self._resume_research_loop_after_tier3(resume_state)
+                    )
+                    self._main_task.add_done_callback(self._on_main_task_done)
+                    self._ownership_handoff_active = False
+                    return {
+                        "success": True,
+                        "result": "initiated",
+                        "message": (
+                            "Tier 3 was interrupted by a provider or setup problem and continues "
+                            "from its saved step. Live Activity shows any wait or repair needed."
+                        ),
+                    }
                 
+                if not result and self._stop_event.is_set():
+                    # A user Stop, or a child that needs a repair, ended the run.
+                    # Tier 3 keeps its state, so the next Start continues it.
+                    self._ownership_handoff_active = False
+                    if self._running:
+                        await self._finish_forced_tier3_repair_stop()
+                    return {
+                        "success": False,
+                        "result": "stopped",
+                        "message": "Tier 3 was stopped before a final answer was produced",
+                    }
+                self._tier3_forced = False
+
                 # Handle Tier 3 result
                 if result:
                     # Tier 3 completed successfully with a final answer
@@ -8117,6 +8263,8 @@ class AutonomousCoordinator:
                     validator_max_call_seconds=self._validator_max_call_seconds,
                     creativity_emphasis_boost_enabled=self._creativity_emphasis_boost_enabled,
                     enable_cleanup_review=False,
+                    # Candidate questions and titles need no calculations.
+                    enable_wolfram_tool=False,
                     proof_database_store=proof_database,
                     proof_context_requesting_run_id=(
                         self._run_id or getattr(session_manager, "session_id", "") or ""
@@ -8223,7 +8371,7 @@ class AutonomousCoordinator:
                     raw_content = await f.read()
                 
                 if raw_content.strip():
-                    entries = [e.strip() for e in raw_content.split("\n\n") if e.strip()]
+                    entries = shared_training_memory.parse_submission_contents(raw_content)
                     lines = [
                         "VALIDATED CANDIDATE TITLES:",
                         "=" * 60
@@ -8340,6 +8488,15 @@ class AutonomousCoordinator:
             await rag_manager.clear_all_documents_async()
             logger.info("RAG cleared successfully")
             
+            # A resumed paper reaches here without the brainstorm phase that
+            # normally creates and installs its credit tracking.
+            if self._current_paper_tracker is None:
+                self._current_paper_tracker = PaperModelTracker(
+                    user_prompt=self._user_research_prompt,
+                    paper_title=paper_title,
+                )
+            self._enable_paper_model_tracking()
+
             # Initialize compiler with paper title as prompt
             # CRITICAL: skip_aggregator_db=True prevents loading Part 1 aggregator database
             # Autonomous mode should ONLY use the brainstorm database for this topic
@@ -8596,9 +8753,6 @@ class AutonomousCoordinator:
             # Get final paper content
             final_paper = await compiler_paper_memory.get_paper()
             
-            # Extract abstract for storage
-            self._current_abstract = self._extract_abstract(final_paper)
-            
             return final_paper
             
         except Exception as e:
@@ -8636,12 +8790,16 @@ class AutonomousCoordinator:
         )
     
     def _extract_abstract(self, paper_content: str) -> str:
-        """Extract abstract text from paper."""
-        def limit_metadata_abstract(abstract_text: str) -> Optional[str]:
-            abstract_text = abstract_text.strip()
+        """Extract the paper's full abstract text."""
+        def clean_abstract(abstract_text: str) -> Optional[str]:
+            abstract_text = "\n".join(
+                line
+                for line in abstract_text.splitlines()
+                if not line.lstrip().startswith("[HARD CODED")
+            ).strip()
             if not abstract_text or abstract_text.lower() == "abstract":
                 return None
-            return abstract_text[:500] if len(abstract_text) > 500 else abstract_text
+            return abstract_text
 
         begin_match = re.search(
             r"\\begin\{abstract\}\s*(.*?)\s*\\end\{abstract\}",
@@ -8649,7 +8807,7 @@ class AutonomousCoordinator:
             re.IGNORECASE | re.DOTALL,
         )
         if begin_match:
-            abstract = limit_metadata_abstract(begin_match.group(1))
+            abstract = clean_abstract(begin_match.group(1))
             if abstract:
                 return abstract
 
@@ -8657,18 +8815,28 @@ class AutonomousCoordinator:
             r"(?im)^\s*(?:#{1,6}\s*)?(?:\*\*)?Abstract(?:\*\*)?\s*$|"
             r"^\s*\\(?:section|chapter)\*?\{Abstract\}\s*$"
         )
+        # A named section must look like a heading (a short line), so an abstract
+        # sentence that starts with "Background" does not end the abstract.
         next_section_pattern = re.compile(
             r"(?im)^\s*(?:#{1,6}\s*)?(?:\*\*)?"
             r"(?:[IVXLCDM]+\.|\d+\.)?\s*"
-            r"(?:Introduction|Background|Preliminaries|Body|Conclusion|References|Bibliography|Appendix)\b"
+            r"(?:Introduction|Background|Preliminaries|Body|Conclusion|References|Bibliography|Appendix)\b[^\n]{0,80}$"
+            r"|^[ \t]*#{1,6}[ \t]+\S"
+            r"|^[ \t]*(?:\*\*)?(?-i:[IVXLCDM]+)\.[ \t]+\S[^\n]{0,100}$"
             r"|^\s*\\(?:section|chapter)\*?\{(?!Abstract\})[^}]+\}\s*$"
         )
 
         for match in heading_pattern.finditer(paper_content):
             section_start = match.end()
             next_match = next_section_pattern.search(paper_content, section_start)
-            section_end = next_match.start() if next_match else len(paper_content)
-            abstract = limit_metadata_abstract(paper_content[section_start:section_end])
+            if next_match:
+                section_end = next_match.start()
+            else:
+                # No later heading marks the end: only the first paragraph is
+                # certain to be the abstract.
+                first_paragraph = re.match(r"\s*\S.*?(?=\n\s*\n|\Z)", paper_content[section_start:], re.DOTALL)
+                section_end = section_start + (first_paragraph.end() if first_paragraph else 0)
+            abstract = clean_abstract(paper_content[section_start:section_end])
             if abstract:
                 return abstract
 
@@ -8682,8 +8850,12 @@ class AutonomousCoordinator:
         )
         for line in lines:
             stripped = line.strip()
-            if stripped and not stripped.startswith('#') and not heading_line_pattern.match(stripped):
-                return stripped[:500]
+            if (
+                stripped
+                and not stripped.startswith(("#", "[HARD CODED"))
+                and not heading_line_pattern.match(stripped)
+            ):
+                return stripped
         
         return "[Abstract not found]"
     
@@ -8694,7 +8866,8 @@ class AutonomousCoordinator:
         content: str,
         outline: str,
         reference_paper_ids: List[str],
-        mark_complete: bool = True
+        mark_complete: bool = True,
+        is_final_answer: bool = False,
     ) -> None:
         """
         Handle paper save - optionally mark as complete.
@@ -8702,14 +8875,24 @@ class AutonomousCoordinator:
         Args:
             mark_complete: If True, clears paper state and marks as finished.
                           If False, keeps paper state (for mid-progress saves).
+            is_final_answer: True for the Tier 3 short-form answer. It is written
+                from papers only, so it belongs to no brainstorm, and its content
+                already carries the Tier 3 attribution and credits.
         """
+        if is_final_answer:
+            source_topic_id = None
+            self._current_paper_tracker = None
+        else:
+            source_topic_id = self._current_topic_id
+
         # Get brainstorm content for caching
-        brainstorm_content = await brainstorm_memory.get_database_content(
-            self._current_topic_id
+        brainstorm_content = (
+            "" if is_final_answer
+            else await brainstorm_memory.get_database_content(source_topic_id)
         )
         
-        # Extract abstract (in full implementation, would be properly extracted)
-        abstract = getattr(self, '_current_abstract', '[Abstract not available]')
+        # Read from this paper itself, so no other paper's abstract can be stored.
+        abstract = self._extract_abstract(content)
         
         # Get model usage from per-paper tracker
         model_usage = None
@@ -8754,19 +8937,19 @@ class AutonomousCoordinator:
             
             logger.info("Added author attribution and model credits to paper")
 
-        if mark_complete and self._current_topic_id and self._allow_mathematical_proofs:
+        if mark_complete and source_topic_id and self._allow_mathematical_proofs:
             try:
                 novel_source_proofs = [
                     proof
                     for proof in await proof_database.get_all_proofs(novel_only=True)
                     if proof.source_type == "brainstorm"
-                    and proof.source_id == self._current_topic_id
+                    and proof.source_id == source_topic_id
                 ]
                 if novel_source_proofs:
                     final_content = paper_library.attach_verified_proofs_to_content(
                         final_content,
                         novel_source_proofs,
-                        f"source brainstorm {self._current_topic_id}",
+                        f"source brainstorm {source_topic_id}",
                     )
                     logger.info(
                         "Attached %s novel source-brainstorm proof(s) to paper %s",
@@ -8787,7 +8970,7 @@ class AutonomousCoordinator:
             content=final_content,
             outline=outline,
             abstract=abstract,
-            source_brainstorm_ids=[self._current_topic_id],
+            source_brainstorm_ids=[] if is_final_answer else [source_topic_id],
             source_brainstorm_content=brainstorm_content,
             referenced_papers=reference_paper_ids,
             model_usage=model_usage,
@@ -8800,7 +8983,8 @@ class AutonomousCoordinator:
         await research_metadata.register_paper(paper_metadata)
         
         # Add paper reference to brainstorm
-        await brainstorm_memory.add_paper_reference(self._current_topic_id, paper_id)
+        if source_topic_id:
+            await brainstorm_memory.add_paper_reference(source_topic_id, paper_id)
         
         if mark_complete:
             # Update counts
@@ -8971,12 +9155,13 @@ class AutonomousCoordinator:
                 paper_title=paper_title,
                 custom_prompt=None  # Use default prompt
             )
-            from backend.shared.solution_path.integration import with_validator_hook
-            prompt = with_validator_hook(prompt, self.solution_path_manager)
-            
             # Check context window (attribute is _validator_context, not _validator_context_window)
-            prompt_tokens = count_tokens(prompt)
             available_tokens = self._validator_context - self._validator_max_tokens - 500
+            from backend.shared.solution_path.integration import with_validator_hook
+            prompt = with_validator_hook(
+                prompt, self.solution_path_manager, max_input_tokens=available_tokens
+            )
+            prompt_tokens = count_tokens(prompt)
             
             if prompt_tokens > available_tokens:
                 logger.error(
@@ -9167,6 +9352,27 @@ class AutonomousCoordinator:
     # TIER 3: FINAL ANSWER GENERATION
     # ========================================================================
     
+    async def _run_tier3_check_after_brainstorm_cycle(self) -> bool:
+        """Run Tier 3 when it is due after a finished brainstorm cycle, fresh or resumed.
+
+        Returns True when the final answer is complete and research must stop.
+        """
+        if not await self._should_trigger_tier3():
+            return False
+
+        logger.info("Tier 3 trigger: Attempting final answer generation")
+        if not await self._tier3_final_answer_workflow():
+            logger.info("Tier 3: More research needed, returning to topic selection")
+            return False
+
+        await self._record_tier3_completion()
+        logger.info("FINAL ANSWER COMPLETE - Autonomous research finished")
+        await self._broadcast("final_answer_complete", {
+            "format": final_answer_memory.get_answer_format(),
+            "status": final_answer_memory.get_state().status
+        })
+        return True
+
     async def _should_trigger_tier3(self) -> bool:
         """
         Check if Tier 3 final answer generation should be triggered.
@@ -9180,6 +9386,7 @@ class AutonomousCoordinator:
             return True
         
         if self._force_tier3_after_paper:
+            self._tier3_forced = True
             logger.info("Tier 3 trigger: Force after paper flag set")
             self._force_tier3_after_paper = False  # Clear flag
             return True
@@ -9201,6 +9408,32 @@ class AutonomousCoordinator:
     # TIER 3 CRASH RECOVERY METHODS
     # ========================================================================
     
+    @staticmethod
+    def _tier3_error_must_propagate(error: Exception) -> bool:
+        """Whether the research loop, not Tier 3, must handle this failure.
+
+        Provider and Lean setup failures leave the Tier 3 state active, so the
+        loop's wait, or the next Start after a repair, continues the same step.
+        """
+        return isinstance(
+            error, LeanWorkspaceRepairRequiredError
+        ) or api_client_manager.is_provider_failure(error)
+
+    async def _deactivate_unfinished_tier3(self) -> None:
+        """End an unsuccessful Tier 3 attempt, unless the run is stopping.
+
+        A Stop or a repair stop keeps the state so the next Start resumes it.
+        """
+        if not self._stop_event.is_set():
+            self._tier3_forced = False
+            await final_answer_memory.set_active(False)
+
+    async def _record_tier3_completion(self) -> None:
+        """Mark the final answer complete, so a later Start does not write it again."""
+        await final_answer_memory.set_status("complete")
+        self._tier3_forced = False
+        await self._save_workflow_state()
+
     async def _resume_tier3_workflow(self, tier3_state) -> bool:
         """
         Resume Tier 3 from saved state after a crash or restart.
@@ -9224,8 +9457,8 @@ class AutonomousCoordinator:
         # Set phase for API logging
         api_client_manager.set_autonomous_phase("tier3")
         
-        # Re-initialize model usage tracking
-        await final_answer_memory.initialize_model_tracking(self._user_research_prompt)
+        # Keep the calls already counted before the interruption
+        await final_answer_memory.ensure_model_tracking(self._user_research_prompt)
         
         # Set up model tracking callback
         async def tier3_model_tracking_callback(model_id: str) -> None:
@@ -9285,6 +9518,8 @@ class AutonomousCoordinator:
                 return await self._tier3_final_answer_workflow()
                 
         except Exception as e:
+            if self._tier3_error_must_propagate(e):
+                raise
             logger.error(f"Tier 3 resume error: {e}")
             await final_answer_memory.set_active(False)
             return False
@@ -9376,10 +9611,12 @@ class AutonomousCoordinator:
                 await final_answer_memory.set_status("complete")
                 return True
             else:
-                await final_answer_memory.set_active(False)
+                await self._deactivate_unfinished_tier3()
                 return False
                 
         except Exception as e:
+            if self._tier3_error_must_propagate(e):
+                raise
             logger.error(f"Tier 3 resume from format selection error: {e}")
             await final_answer_memory.set_active(False)
             return False
@@ -9430,6 +9667,8 @@ class AutonomousCoordinator:
             return await self._tier3_short_form_workflow(assessment, all_papers)
             
         except Exception as e:
+            if self._tier3_error_must_propagate(e):
+                raise
             logger.error(f"Tier 3 resume short form error: {e}")
             await final_answer_memory.set_active(False)
             return False
@@ -9569,6 +9808,8 @@ class AutonomousCoordinator:
             return True
             
         except Exception as e:
+            if self._tier3_error_must_propagate(e):
+                raise
             logger.error(f"Tier 3 resume long form error: {e}")
             await final_answer_memory.set_active(False)
             return False
@@ -9602,6 +9843,8 @@ class AutonomousCoordinator:
         # Initialize Tier 3 memory for this session
         await final_answer_memory.set_active(True)
         await final_answer_memory.set_status("phase1_assessment")
+        # From here a restart resumes Tier 3, not the work it replaced.
+        await self._save_workflow_state(tier="tier3_final_answer")
         
         # Initialize model usage tracking for Tier 3
         # This tracks all models used and their API call counts for author attribution
@@ -9725,10 +9968,12 @@ class AutonomousCoordinator:
                 # The frontend needs to see the complete state to display the final answer
                 return True
             else:
-                await final_answer_memory.set_active(False)
+                await self._deactivate_unfinished_tier3()
                 return False
             
         except Exception as e:
+            if self._tier3_error_must_propagate(e):
+                raise
             logger.error(f"Tier 3 workflow error: {e}")
             await final_answer_memory.set_active(False)
             return False
@@ -9819,7 +10064,8 @@ class AutonomousCoordinator:
                 title=paper_title,
                 content=assembled_paper,
                 outline=final_outline or "[Outline not available]",
-                reference_paper_ids=reference_papers
+                reference_paper_ids=reference_papers,
+                is_final_answer=True,
             )
             
             await self._broadcast("tier3_short_form_complete", {
@@ -9837,6 +10083,8 @@ class AutonomousCoordinator:
             return True
             
         except Exception as e:
+            if self._tier3_error_must_propagate(e):
+                raise
             logger.error(f"Tier 3 short form error: {e}")
             return False
     
@@ -9931,6 +10179,8 @@ class AutonomousCoordinator:
             return True
             
         except Exception as e:
+            if self._tier3_error_must_propagate(e):
+                raise
             logger.error(f"Tier 3 long form error: {e}")
             return False
     
@@ -10183,6 +10433,8 @@ class AutonomousCoordinator:
             logger.error(f"Tier 3 paper compilation error: {e}")
             if self._paper_compiler:
                 await self._paper_compiler.stop()
+            if self._tier3_error_must_propagate(e):
+                raise
             return None
     
     async def _write_volume_chapter(
@@ -10601,6 +10853,7 @@ class AutonomousCoordinator:
         self._last_completion_review_at = 0
         self._manual_paper_writing_triggered = False
         self._brainstorm_hard_limit_triggered = False
+        self._tier3_forced = False
         self._force_tier3_after_paper = False
         self._force_tier3_immediate = False
         self._tier3_active = False

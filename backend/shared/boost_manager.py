@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from typing import Optional, Set, Callable, Any, Dict, List
 
 from backend.shared.config import rag_config, system_config
@@ -89,6 +90,10 @@ CATEGORY_ALIASES = {
     "critique_cleanup": "comp_val",
     **{f"critique_sub{i}": "comp_hp" for i in range(1, 11)},
 }
+
+
+# Suffixes a role appends to its own task ID for a bounded retry of the same call.
+_RETRY_SUFFIX = re.compile(r"(?:_(?:json_|batch_)?retry\d*|_repair|_fallback)+$")
 
 
 class BoostManager:
@@ -417,16 +422,29 @@ class BoostManager:
         """
         Extract role prefix from task ID.
         
+        Everything before the sequence number is the prefix. Aggregator and
+        Compiler IDs may carry more segments (a retry suffix, or a parent-role
+        task such as a direct answer or Director review); those belong to the
+        exposed category they start with. Other IDs only lose a retry suffix, so
+        LeanOJ helper tasks never join a category they are not listed under.
+
         Examples:
             "agg_sub1_001" -> "agg_sub1"
+            "agg_sub1_001_retry" -> "agg_sub1"
+            "agg_sub1_direct_answer_001" -> "agg_sub1"
             "comp_writer_005" -> "comp_writer"
-            "auto_ts_002" -> "auto_ts"
         """
-        # Split on last underscore and take everything before it
-        parts = task_id.rsplit('_', 1)
-        if len(parts) == 2:
-            return self._canonical_category(parts[0])
-        return self._canonical_category(task_id)
+        prefix = _RETRY_SUFFIX.sub("", task_id).rsplit("_", 1)[0]
+        category = self._canonical_category(prefix)
+        if category in CATEGORY_PREFIXES or not prefix.startswith(("agg_", "comp_", "critique_")):
+            return category
+        parent = prefix
+        while "_" in parent:
+            parent = parent.rsplit("_", 1)[0]
+            parent_category = self._canonical_category(parent)
+            if parent_category in CATEGORY_PREFIXES:
+                return parent_category
+        return category
     
     def should_use_boost(self, task_id: str) -> bool:
         """

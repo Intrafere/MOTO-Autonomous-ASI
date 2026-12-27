@@ -17,6 +17,7 @@ API key lives in the desktop keyring like every other provider key.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import logging
 import os
@@ -73,6 +74,7 @@ MAX_MODEL_ID_CHARS = 300
 # Tokens left for the answer below which a too-large request is not worth resending.
 _MIN_REFIT_OUTPUT_TOKENS = 512
 _REFIT_SAFETY_TOKENS = 32
+_MAX_REMEMBERED_SCOPES = 1024
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 
 VLLM_SETTINGS = ApiKeyProviderSettings(
@@ -284,6 +286,8 @@ class VllmProbeResult:
 
 
 class VllmProfile(ApiKeyProviderProfile):
+    uses_cache_scope = True
+
     """Request shaping and error classification for vLLM's OpenAI-compatible server."""
 
     def __init__(self, settings: ApiKeyProviderSettings) -> None:
@@ -454,6 +458,8 @@ class VllmClient(SubscriptionApiKeyClient):
         self._server_failed_at: Dict[str, float] = {}
         # model -> rotating start for ties, so idle servers take turns.
         self._next_pick: Dict[str, int] = {}
+        # (model, role/run scope) -> the server that last served it.
+        self._last_server: "OrderedDict[Tuple[str, str], str]" = OrderedDict()
         # Background refresh of stale routes, so a server that came up later is used.
         self._route_refresh: Optional[asyncio.Task] = None
         self._model_context: Dict[str, int] = {}
@@ -557,6 +563,7 @@ class VllmClient(SubscriptionApiKeyClient):
         self._model_servers.clear()
         self._server_failed_at.clear()
         self._next_pick.clear()
+        self._last_server.clear()
         self._model_context.clear()
         self._discovery = {}
         self._discovered_at = 0.0
@@ -901,11 +908,12 @@ class VllmClient(SubscriptionApiKeyClient):
         configured = set(self.servers())
         return tuple(server for server in self._model_servers.get(model, ()) if server in configured)
 
-    def _pick_server(self, model: str, servers: Tuple[str, ...]) -> str:
+    def _pick_server(self, model: str, servers: Tuple[str, ...], cache_scope: Optional[str] = None) -> str:
         """Choose the server with the fewest calls in flight, passing over recently failed ones.
 
-        Idle servers take turns, so calls made one after another still spread over
-        every server that serves the model.
+        Among equally busy servers, the one that last served this role's run is kept,
+        because its prefix cache may still hold the start of the prompt. Otherwise
+        idle servers take turns, so calls still spread over every server.
         """
         if len(servers) == 1:
             return servers[0]
@@ -918,8 +926,15 @@ class VllmClient(SubscriptionApiKeyClient):
         candidates = healthy or list(servers)
         start = self._next_pick.get(model, 0) % len(candidates)
         rotated = candidates[start:] + candidates[:start]
-        chosen = min(rotated, key=lambda server: self._in_flight.get(server, 0))
-        self._next_pick[model] = start + 1
+        previous = self._last_server.get((model, cache_scope)) if cache_scope else None
+        chosen = min(rotated, key=lambda server: (self._in_flight.get(server, 0), server != previous))
+        if chosen != previous:
+            self._next_pick[model] = start + 1
+        if cache_scope:
+            self._last_server[(model, cache_scope)] = chosen
+            self._last_server.move_to_end((model, cache_scope))
+            while len(self._last_server) > _MAX_REMEMBERED_SCOPES:
+                self._last_server.popitem(last=False)
         return chosen
 
     def _refresh_stale_routes(self) -> None:
@@ -941,17 +956,17 @@ class VllmClient(SubscriptionApiKeyClient):
 
         self._route_refresh = asyncio.create_task(refresh())
 
-    async def _server_for_model(self, model: str) -> str:
+    async def _server_for_model(self, model: str, cache_scope: Optional[str] = None) -> str:
         if not self.servers():
             raise self._not_configured()
         servers = self._routes_for_model(model)
         if servers:
             self._refresh_stale_routes()
-            return self._pick_server(model, servers)
+            return self._pick_server(model, servers, cache_scope)
         discovery = await self.discover(force=True)
         servers = self._routes_for_model(model)
         if servers:
-            return self._pick_server(model, servers)
+            return self._pick_server(model, servers, cache_scope)
         unreachable = [probe for probe in discovery.values() if not probe.reachable]
         if unreachable:
             # The model may live on a server that is down: a retryable connection failure.
@@ -966,6 +981,10 @@ class VllmClient(SubscriptionApiKeyClient):
                 "vLLM models in Settings, or start a vLLM server for this model and add its address."
             ),
         )
+
+    def offers_tools(self, model: str) -> bool:
+        """False while this model's server is known to run without tool calling."""
+        return not self._tools_refused(model)
 
     def _tools_refused(self, model: str) -> bool:
         refused_at = self._tools_unsupported_models.get(model)
@@ -1001,7 +1020,7 @@ class VllmClient(SubscriptionApiKeyClient):
         retry_callback: Optional[RetryCallback] = None,
         cache_scope: Optional[str] = None,
     ) -> Dict[str, Any]:
-        server = await self._server_for_model(model)
+        server = await self._server_for_model(model, cache_scope)
         tools_refused = self._tools_refused(model)
         request: Dict[str, Any] = {
             "model": model,

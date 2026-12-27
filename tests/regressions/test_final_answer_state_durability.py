@@ -63,3 +63,28 @@ async def test_unreadable_state_file_is_preserved_before_defaults_replace_it(tmp
     assert len(preserved) == 1
     assert preserved[0].read_text(encoding="utf-8") == '{"is_active": true, "status": "writ'
     assert not memory._state_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_chapter_reset_removes_the_files_the_chapter_was_saved_to(tmp_path):
+    from backend.shared.models import VolumeChapter, VolumeOrganization
+
+    memory = _memory_in(tmp_path)
+    await memory.initialize()
+    memory._state.volume_organization = VolumeOrganization(
+        volume_title="Volume",
+        chapters=[
+            VolumeChapter(chapter_type="existing_paper", title="Kept", order=1, status="complete"),
+            VolumeChapter(chapter_type="gap_paper", title="Gap", order=3, status="writing"),
+        ],
+    )
+    await memory.save_chapter_paper(1, "kept paper", "kept outline")
+    await memory.save_chapter_paper(3, "gap paper", "gap outline")
+
+    await memory.reset_current_chapter(1)
+
+    assert memory._state.volume_organization.chapters[1].status == "pending"
+    assert await memory.get_chapter_paper(3) == ""
+    assert not (tmp_path / "chapter_03_outline.txt").exists()
+    assert await memory.get_chapter_paper(1) == "kept paper"
+    assert (tmp_path / "chapter_01_outline.txt").exists()

@@ -2,8 +2,6 @@
 Writing submitter agent for compiler.
 Handles 3 modes: construction, outline update, and review.
 """
-import hashlib
-import json
 import logging
 import uuid
 from typing import Optional, Dict, Any, List, Callable, Awaitable, Mapping, Sequence, Tuple
@@ -14,9 +12,17 @@ from backend.shared.models import CompilerSubmission, ContextPack
 from backend.shared.config import system_config, rag_config
 from backend.shared.utils import count_tokens
 from backend.shared.json_parser import parse_json, sanitize_model_output_for_retry_context
+from backend.shared.model_output_contract import ModelOutputContractError
 from backend.shared.response_extraction import extract_message_text
 from backend.shared.prompt_feedback_budget import fit_prompt_with_feedback_async
-from backend.shared.provider_errors import ProviderContextLengthError
+from backend.shared.provider_errors import ProviderContextLengthError, ProviderRepairRequiredError
+from backend.shared.wolfram_tool import (
+    WOLFRAM_MAX_CALLS_PER_SUBMISSION,
+    WolframFinalizationError,
+    build_wolfram_tool_schema,
+    run_wolfram_tool_loop,
+    wolfram_tool_available,
+)
 from backend.compiler.prompts.outline_prompts import (
     build_outline_create_prompt,
     build_outline_update_prompt
@@ -46,89 +52,27 @@ logger = logging.getLogger(__name__)
 # construction mode. Each submission gets a budget of 20 calls; the loop
 # forces finalization once the budget is exhausted. Tool results are returned
 # to the model, while logs/WebSocket events only expose redacted metadata.
+# The loop itself is shared with the other tool-using roles (wolfram_tool.py).
 
-WOLFRAM_MAX_CALLS_PER_SUBMISSION = 20
-
-
-class WolframFinalizationError(RuntimeError):
-    """Raised when a tool-using model will not produce final JSON after the cap."""
-
-
-def _hash_text_for_audit(value: str) -> str:
-    text = value or ""
-    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest() if text else ""
-
-
-def _redacted_wolfram_audit_entry(query: str, purpose: str, result: str) -> Dict[str, Any]:
-    """Store non-sensitive Wolfram audit metadata while preserving call counts."""
-    return {
-        "query": "[redacted]",
-        "purpose": "[redacted]" if purpose else "",
-        "result": "[redacted]",
-        "query_redacted": True,
-        "purpose_redacted": True,
-        "result_redacted": True,
-        "query_length": len(query or ""),
-        "purpose_length": len(purpose or ""),
-        "result_length": len(result or ""),
-        "query_sha256": _hash_text_for_audit(query),
-        "purpose_sha256": _hash_text_for_audit(purpose),
-        "result_sha256": _hash_text_for_audit(result),
-    }
-
-WOLFRAM_TOOL_SCHEMA: Dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "wolfram_alpha_query",
-        "description": (
-            "Query Wolfram Alpha to verify a mathematical or computational claim "
-            "before writing it into the paper. Use for: numerical verifications, "
-            "symbolic computations, well-known mathematical facts, unit "
-            "conversions, named-constant values. Do NOT use for open research "
-            "questions or narrative prose. You may call this tool up to "
-            f"{WOLFRAM_MAX_CALLS_PER_SUBMISSION} times per submission."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": (
-                        "Natural-language Wolfram Alpha query, e.g. 'Is pi "
-                        "algebraic?', 'integral of x^2 from 0 to 1', "
-                        "'prime factorization of 360'."
-                    ),
-                },
-                "purpose": {
-                    "type": "string",
-                    "description": (
-                        "Brief note on how the result will be used in the paper "
-                        "(for audit trail)."
-                    ),
-                },
-            },
-            "required": ["query", "purpose"],
-        },
-    },
-}
+WOLFRAM_TOOL_SCHEMA: Dict[str, Any] = build_wolfram_tool_schema(
+    description=(
+        "Query Wolfram Alpha to verify a mathematical or computational claim "
+        "before writing it into the paper. Use for: numerical verifications, "
+        "symbolic computations, well-known mathematical facts, unit "
+        "conversions, named-constant values. Do NOT use for open research "
+        "questions or narrative prose. You may call this tool up to "
+        f"{WOLFRAM_MAX_CALLS_PER_SUBMISSION} times per submission."
+    ),
+    purpose_description=(
+        "Brief note on how the result will be used in the paper "
+        "(for audit trail)."
+    ),
+)
 
 
 def _wolfram_tool_available() -> bool:
-    """Return True iff Wolfram Alpha is configured AND its client is live.
-
-    Registration of the tool with the LLM is gated on this so models never
-    see a callable tool when the backend cannot actually service it.
-    """
-    if not system_config.wolfram_alpha_enabled:
-        return False
-    try:
-        from backend.shared.wolfram_alpha_client import get_wolfram_client
-    except ImportError:
-        return False
-    try:
-        return get_wolfram_client() is not None
-    except Exception:
-        return False
+    """Return True iff Wolfram Alpha is enabled and its client is live."""
+    return wolfram_tool_available()
 
 
 def _normalize_string_field(value) -> str:
@@ -582,23 +526,11 @@ class WritingSubmitter:
             logger.info("Parsing JSON response...")
             data = await self._parse_json_response_with_retry(llm_output, "outline_update", prompt)
             
-            if not data:
-                raise ValueError("Failed to parse JSON response from outline update")
-            
+            data = self._reply_object(data)
             logger.info("JSON parsed successfully")
             
-            # Handle case where model returns array instead of single object
-            if isinstance(data, list):
-                if len(data) == 0:
-                    logger.warning("Outline update returned empty array, treating as no update needed")
-                    return None
-                logger.warning(f"Outline update returned array of {len(data)} objects, using first object only")
-                data = data[0]
-            
             # Check if update needed
-            needs_update = data.get("needs_update", False)
-            if type(needs_update) is not bool:
-                raise ValueError("outline_update needs_update must be a boolean")
+            needs_update = self._reply_bool(data, "needs_update")
             
             if not needs_update:
                 # Notify task completed even when no update needed
@@ -819,7 +751,7 @@ class WritingSubmitter:
                         prompt = await assemble_construction(
                             compiler_rejection_log.render_rejections(visible_rejections)
                         )
-            except RetryableProviderError:
+            except (RetryableProviderError, ProviderRepairRequiredError, FreeModelExhaustedError):
                 raise
             except WolframFinalizationError:
                 raise
@@ -853,35 +785,14 @@ class WritingSubmitter:
             logger.info("Parsing JSON response...")
             data = await self._parse_json_response_with_retry(llm_output, "construction", prompt)
             
-            if not data:
-                logger.error("construction: Failed to parse JSON response, returning None")
-                # Notify task completed (failed but still completed)
-                if self.task_tracking_callback:
-                    self.task_tracking_callback("completed", task_id)
-                return None
-            
+            data = self._reply_object(data)
             logger.info("JSON parsed successfully")
             
-            # Handle case where model returns array instead of single object
-            if isinstance(data, list):
-                if len(data) == 0:
-                    logger.warning("Construction returned empty array, returning None")
-                    # Notify task completed (failed but still completed)
-                    if self.task_tracking_callback:
-                        self.task_tracking_callback("completed", task_id)
-                    return None
-                logger.warning(f"Construction returned array of {len(data)} objects, using first object only")
-                data = data[0]
-            
             # Check if construction needed
-            needs_construction = data.get("needs_construction", True)  # Default True for backward compat
-            if type(needs_construction) is not bool:
-                raise ValueError("construction needs_construction must be a boolean")
+            needs_construction = self._reply_bool(data, "needs_construction", True)  # Default True for backward compat
             
             # Extract section_complete flag (new phase-based system)
-            section_complete = data.get("section_complete", False)
-            if type(section_complete) is not bool:
-                raise ValueError("construction section_complete must be a boolean")
+            section_complete = self._reply_bool(data, "section_complete", False)
             
             if not needs_construction:
                 logger.info(f"Construction not needed - section_complete={section_complete}")
@@ -894,7 +805,7 @@ class WritingSubmitter:
                         operation="full_content",  # No-op for completion signal
                         old_string="",
                         new_string="",
-                        reasoning=data.get("reasoning", "Section marked as complete"),
+                        reasoning=_normalize_string_field(data.get("reasoning")) or "Section marked as complete",
                         section_complete=True,
                         metadata={
                             "coverage": context_pack.coverage,
@@ -919,7 +830,7 @@ class WritingSubmitter:
             new_string_content = _normalize_string_field(data.get("new_string", ""))
             if operation == "delete":
                 fields_valid = bool(old_string_content.strip()) and not new_string_content.strip()
-            elif operation in {"replace", "insert_after", "full_content"}:
+            elif operation in ("replace", "insert_after", "full_content"):
                 fields_valid = bool(new_string_content.strip())
             else:
                 fields_valid = False
@@ -930,10 +841,13 @@ class WritingSubmitter:
                     operation,
                     list(data.keys()),
                 )
-                # Notify task completed (failed but still completed)
-                if self.task_tracking_callback:
-                    self.task_tracking_callback("completed", task_id)
-                return None
+                raise ModelOutputContractError(
+                    "needs_construction=true requires a valid operation with its edit text "
+                    "(old_string for delete; new_string for replace, insert_after, and full_content)",
+                    role=self.role_id,
+                    stage="variant",
+                    invalid_fields=("operation", "old_string", "new_string"),
+                )
 
             submission_content = (
                 old_string_content if operation == "delete" else new_string_content
@@ -947,7 +861,7 @@ class WritingSubmitter:
                 operation=operation,
                 old_string=old_string_content,
                 new_string=new_string_content,
-                reasoning=data.get("reasoning", ""),
+                reasoning=_normalize_string_field(data.get("reasoning")),
                 section_complete=section_complete,
                 metadata={
                     "coverage": context_pack.coverage,
@@ -983,16 +897,19 @@ class WritingSubmitter:
             raise
         except RetryableProviderError:
             raise
+        except ModelOutputContractError:
+            # Notify task completed (failed but still completed)
+            if self.task_tracking_callback:
+                self.task_tracking_callback("completed", task_id)
+            raise
         except ValueError:
             raise
-        except RuntimeError as e:
-            if "credits exhausted" in str(e).lower():
-                raise
-            logger.error(f"Failed to generate construction submission: {e}", exc_info=True)
-            if self.task_tracking_callback and 'task_id' in dir():
-                self.task_tracking_callback("completed", task_id)
-            return None
         except Exception as e:
+            if api_client_manager.is_provider_failure(e) or "credits exhausted" in str(e).lower():
+                # Provider recovery owns these; they are never "nothing to write".
+                if self.task_tracking_callback and 'task_id' in dir():
+                    self.task_tracking_callback("completed", task_id)
+                raise
             logger.error(f"Failed to generate construction submission: {e}", exc_info=True)
             if self.task_tracking_callback and 'task_id' in dir():
                 self.task_tracking_callback("completed", task_id)
@@ -1098,28 +1015,11 @@ class WritingSubmitter:
             logger.info("Parsing JSON response...")
             data = await self._parse_json_response_with_retry(llm_output, "review", prompt)
             
-            if not data:
-                logger.warning("Review: JSON parse failed, treating as no edit needed")
-                # Notify task completed (failed but still completed)
-                if self.task_tracking_callback:
-                    self.task_tracking_callback("completed", task_id)
-                return None
-            
+            data = self._reply_object(data)
             logger.info("JSON parsed successfully")
             
-            # Handle case where model returns array instead of single object
-            if isinstance(data, list):
-                if len(data) == 0:
-                    logger.warning("Review returned empty array, treating as no edit needed")
-                    # Notify task completed (failed but still completed)
-                    if self.task_tracking_callback:
-                        self.task_tracking_callback("completed", task_id)
-                    return None
-                logger.warning(f"Review returned array of {len(data)} objects, using first object only")
-                data = data[0]
-            
             # Check if edit needed
-            needs_edit = data.get("needs_edit", False)
+            needs_edit = self._reply_bool(data, "needs_edit")
             
             if not needs_edit:
                 # Notify task completed even when no edit needed
@@ -1129,20 +1029,33 @@ class WritingSubmitter:
                 return None
             
             # Check if this is a minuscule edit
-            is_minuscule = "minuscule" in data.get("reasoning", "").lower() or "minor" in data.get("reasoning", "").lower()
+            reasoning = _normalize_string_field(data.get("reasoning"))
+            is_minuscule = "minuscule" in reasoning.lower() or "minor" in reasoning.lower()
             
             # Create submission
             # Use new_string as content for logging
             new_string_content = _normalize_string_field(data.get("new_string", ""))
+            old_string_content = _normalize_string_field(data.get("old_string", ""))
+            operation = data.get("operation", "replace")
+            if operation not in ("replace", "insert_after", "delete", "full_content") or not (
+                old_string_content.strip() or new_string_content.strip()
+            ):
+                raise ModelOutputContractError(
+                    "needs_edit=true requires a valid operation (replace, insert_after, delete, "
+                    "or full_content) with its edit text",
+                    role=self.role_id,
+                    stage="variant",
+                    invalid_fields=("operation", "old_string", "new_string"),
+                )
             
             submission = CompilerSubmission(
                 submission_id=str(uuid.uuid4()),
                 mode="review",
                 content=new_string_content,  # Use new_string as the content
-                operation=data.get("operation", "replace"),
-                old_string=_normalize_string_field(data.get("old_string", "")),
-                new_string=new_string_content,  # Already normalized above
-                reasoning=data.get("reasoning", ""),
+                operation=operation,
+                old_string=old_string_content,
+                new_string=new_string_content,
+                reasoning=reasoning,
                 metadata={
                     "is_minuscule": is_minuscule,
                     "review_focus": review_focus
@@ -1160,16 +1073,19 @@ class WritingSubmitter:
             raise
         except RetryableProviderError:
             raise
+        except ModelOutputContractError:
+            # Notify task completed (failed but still completed)
+            if self.task_tracking_callback:
+                self.task_tracking_callback("completed", task_id)
+            raise
         except ValueError:
             raise
-        except RuntimeError as e:
-            if "credits exhausted" in str(e).lower():
-                raise
-            logger.error(f"Failed to generate review submission: {e}", exc_info=True)
-            if self.task_tracking_callback and 'task_id' in dir():
-                self.task_tracking_callback("completed", task_id)
-            return None
         except Exception as e:
+            if api_client_manager.is_provider_failure(e) or "credits exhausted" in str(e).lower():
+                # Provider recovery owns these; they are never "nothing to write".
+                if self.task_tracking_callback and 'task_id' in dir():
+                    self.task_tracking_callback("completed", task_id)
+                raise
             logger.error(f"Failed to generate review submission: {e}", exc_info=True)
             if self.task_tracking_callback and 'task_id' in dir():
                 self.task_tracking_callback("completed", task_id)
@@ -1208,11 +1124,6 @@ class WritingSubmitter:
         """
         wolfram_enabled = _wolfram_tool_available()
 
-        messages: List[Dict[str, Any]] = [{"role": "user", "content": initial_prompt}]
-        wolfram_calls: List[Dict[str, Any]] = []
-
-        # Get the Wolfram client once per submission so we don't repeatedly
-        # re-resolve the singleton. Only resolved when tool is enabled.
         wolfram_client = None
         if wolfram_enabled:
             try:
@@ -1220,156 +1131,39 @@ class WritingSubmitter:
                 wolfram_client = get_wolfram_client()
             except Exception as exc:
                 logger.warning(f"Wolfram client init failed; disabling tool for this call: {exc}")
-                wolfram_enabled = False
 
-        # Hard cap on total LLM turns in the loop. Each tool round is 1
-        # assistant turn + 1 user/tool turn; plus one finalization turn on
-        # budget exhaustion. This bound prevents runaway if the model just
-        # keeps calling tools.
-        max_loop_iterations = WOLFRAM_MAX_CALLS_PER_SUBMISSION + 3
-
-        for iteration in range(max_loop_iterations):
-            # Attach tools when the budget is not yet exhausted
-            tools_param = (
-                [WOLFRAM_TOOL_SCHEMA]
-                if wolfram_enabled and len(wolfram_calls) < WOLFRAM_MAX_CALLS_PER_SUBMISSION
-                else None
-            )
-
-            response = await api_client_manager.generate_completion(
+        async def generate(messages, tools):
+            return await api_client_manager.generate_completion(
                 task_id=task_id,
                 role_id=self.role_id,
                 model=self.model_name,
                 messages=messages,
                 max_tokens=system_config.compiler_writer_max_output_tokens,
-                tools=tools_param,
+                tools=tools,
                 _moto_context_shed_pending=context_shed_pending,
             )
 
-            if not response.get("choices") or not response["choices"][0].get("message"):
-                raise ValueError("LLM returned empty response")
-            message = response["choices"][0]["message"]
-            tool_calls = message.get("tool_calls") or []
+        async def on_query(query, purpose, result, calls_used):
+            await self._broadcast_wolfram_event(
+                task_id=task_id,
+                query=query,
+                purpose=purpose,
+                result=result,
+                calls_used=calls_used,
+            )
 
-            if not tool_calls:
-                # Final turn - extract content and return
-                content = extract_message_text(message)
-                return content, wolfram_calls, message
-
-            # Append assistant turn verbatim so tool-role replies have the
-            # right pairing ids.
-            assistant_turn: Dict[str, Any] = {
-                "role": "assistant",
-                "content": message.get("content") or "",
-                "tool_calls": tool_calls,
-            }
-            messages.append(assistant_turn)
-
-            # Execute each tool call and append tool-role replies.
-            for tool_call in tool_calls:
-                fn = tool_call.get("function") or {}
-                name = fn.get("name", "")
-                arguments_raw = fn.get("arguments") or "{}"
-                if name != "wolfram_alpha_query":
-                    # Unknown tool - return a structured error so the model
-                    # learns not to call it again, but don't hard-fail.
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.get("id", ""),
-                        "content": f"Tool '{name}' is not available; ignore.",
-                    })
-                    continue
-
-                if not wolfram_enabled or wolfram_client is None:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.get("id", ""),
-                        "content": "Wolfram Alpha is not enabled; continue without external verification.",
-                    })
-                    continue
-
-                if len(wolfram_calls) >= WOLFRAM_MAX_CALLS_PER_SUBMISSION:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.get("id", ""),
-                        "content": (
-                            f"Wolfram Alpha call budget exhausted "
-                            f"({WOLFRAM_MAX_CALLS_PER_SUBMISSION} calls used). "
-                            "Do not call this tool again; finalize your JSON response."
-                        ),
-                    })
-                    continue
-
-                try:
-                    args = json.loads(arguments_raw) if isinstance(arguments_raw, str) else dict(arguments_raw)
-                except Exception as exc:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.get("id", ""),
-                        "content": f"Tool call arguments were not valid JSON ({exc}); re-issue the call with valid JSON.",
-                    })
-                    continue
-
-                query = str(args.get("query", "") or "").strip()
-                purpose = str(args.get("purpose", "") or "").strip()
-                if not query:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tool_call.get("id", ""),
-                        "content": "Tool call missing 'query'; re-issue with a concrete query.",
-                    })
-                    continue
-
-                try:
-                    result_text = await wolfram_client.query(query)
-                except Exception as exc:
-                    logger.warning(f"Wolfram query raised: {exc}")
-                    result_text = None
-                result_text = result_text or "Wolfram Alpha returned no result."
-                wolfram_calls.append(_redacted_wolfram_audit_entry(query, purpose, result_text))
-                logger.info(
-                    "Wolfram Alpha call %d/%d completed (query_len=%d, purpose_len=%d, result_len=%d)",
-                    len(wolfram_calls),
-                    WOLFRAM_MAX_CALLS_PER_SUBMISSION,
-                    len(query),
-                    len(purpose),
-                    len(result_text),
-                )
-                try:
-                    await self._broadcast_wolfram_event(
-                        task_id=task_id,
-                        query=query,
-                        purpose=purpose,
-                        result=result_text,
-                        calls_used=len(wolfram_calls),
-                    )
-                except Exception as exc:
-                    logger.debug(f"Wolfram websocket broadcast failed (non-fatal): {exc}")
-
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tool_call.get("id", ""),
-                    "content": result_text,
-                })
-
-            # After exhausting the budget, inject a one-time reminder and
-            # let the next loop iteration run without tools so the model
-            # must finalize its JSON response.
-            if wolfram_enabled and len(wolfram_calls) >= WOLFRAM_MAX_CALLS_PER_SUBMISSION:
-                messages.append({
-                    "role": "user",
-                    "content": (
-                        f"You have used all {WOLFRAM_MAX_CALLS_PER_SUBMISSION} "
-                        "Wolfram Alpha calls for this submission. Finalize "
-                        "your JSON response now using the information you "
-                        "have gathered. Do not attempt further tool calls."
-                    ),
-                })
-
-        raise WolframFinalizationError(
-            "The writer continued requesting tools and did not produce final JSON "
-            "after the Wolfram Alpha call budget was exhausted."
+        response, wolfram_calls = await run_wolfram_tool_loop(
+            messages=[{"role": "user", "content": initial_prompt}],
+            generate=generate,
+            tool_schema=WOLFRAM_TOOL_SCHEMA,
+            client=wolfram_client,
+            max_calls=WOLFRAM_MAX_CALLS_PER_SUBMISSION,
+            answer_noun="submission",
+            final_noun="final JSON",
+            on_query=on_query,
         )
+        message = response["choices"][0]["message"]
+        return extract_message_text(message), wolfram_calls, message
 
     async def _broadcast_wolfram_event(
         self,
@@ -1409,7 +1203,7 @@ class WritingSubmitter:
         response: str, 
         mode: str,
         original_prompt: str
-    ) -> Optional[dict]:
+    ) -> Any:
         """
         Parse JSON response with a single conversational retry on failure.
         
@@ -1423,7 +1217,10 @@ class WritingSubmitter:
             original_prompt: Original prompt sent to LLM (for retry context)
         
         Returns:
-            Parsed JSON dict or None if validation fails after retry
+            Parsed JSON value
+
+        Raises:
+            ModelOutputContractError: the reply was still not JSON after the retry
         """
         # First attempt: try to parse JSON directly
         try:
@@ -1431,6 +1228,7 @@ class WritingSubmitter:
             return parsed
         except Exception as parse_error:
             error = str(parse_error)
+            final_error = parse_error
             logger.info(f"Compiler writing submitter ({mode}): Initial JSON parse failed, attempting single retry")
             logger.debug(f"Parse error: {error}")
         
@@ -1477,20 +1275,47 @@ class WritingSubmitter:
                     logger.info(f"Compiler writing submitter ({mode}): Retry succeeded!")
                     return parsed
                 except Exception as retry_parse_error:
+                    final_error = retry_parse_error
                     logger.warning(f"Compiler writing submitter ({mode}): Retry parse failed - {retry_parse_error}")
             else:
                 logger.warning(f"Compiler writing submitter ({mode}): Retry returned empty response")
                 
-        except RetryableProviderError:
-            raise
+        except ProviderContextLengthError as e:
+            # Only this longer retry was too large; the original prompt fit.
+            logger.error(f"Compiler writing submitter ({mode}): Retry request failed - {e}")
         except Exception as e:
-            if "retry prompt exceeds context limit" in str(e).lower():
+            if (
+                "retry prompt exceeds context limit" in str(e).lower()
+                or api_client_manager.is_provider_failure(e)
+            ):
                 raise
             logger.error(f"Compiler writing submitter ({mode}): Retry request failed - {e}")
         
-        # Retry failed - return None and let coordinator handle it
+        # Unusable is not "nothing to write": the coordinator records it as a rejection
         logger.error(f"Compiler writing submitter ({mode}): JSON validation failed after retry: {error}")
-        return None
+        raise ModelOutputContractError.syntax(final_error, role=self.role_id)
+
+    def _reply_object(self, data: Any) -> Dict[str, Any]:
+        """Return the reply object, using the first entry of a list of objects."""
+        if isinstance(data, list) and data:
+            if len(data) > 1:
+                logger.warning(f"Writing submitter returned {len(data)} objects, using the first only")
+            data = data[0]
+        if not isinstance(data, dict) or not data:
+            raise ModelOutputContractError("The response was not a JSON object", role=self.role_id)
+        return data
+
+    def _reply_bool(self, data: Mapping[str, Any], key: str, default: Optional[bool] = None) -> bool:
+        """Return a JSON boolean field; a missing field uses ``default`` when there is one."""
+        value = data.get(key, default)
+        if type(value) is not bool:
+            raise ModelOutputContractError(
+                "A field must be a JSON boolean (true or false)",
+                role=self.role_id,
+                stage="invalid_value",
+                invalid_fields=(key,),
+            )
+        return value
     
     def _build_retry_prompt(self, mode: str, error: str) -> str:
         """Build mode-specific retry prompt for JSON errors."""

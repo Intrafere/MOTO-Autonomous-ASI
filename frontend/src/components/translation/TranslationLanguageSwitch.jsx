@@ -25,7 +25,7 @@ function statusChip(translation, state) {
     case 'complete':
       return { modifier: 'complete', label: 'Translated' };
     case 'pending': {
-      const wait = translationServiceWait(state);
+      const wait = translationServiceWait(overall.waitingReason ? 'repair_required' : state);
       return wait
         ? { modifier: wait.chipModifier, label: wait.chip, role: 'status' }
         : { modifier: 'pending', label: pendingLabel(overall), role: 'status' };

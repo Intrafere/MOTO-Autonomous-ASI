@@ -13779,7 +13779,7 @@
         "solution_path.activation_review_fenced"
       ],
       "binding_selectors": [
-        "tests/unit/test_solution_path_engine.py::test_inactive_until_five_then_persists_one_plan",
+        "tests/unit/test_solution_path_engine.py::test_reviews_from_run_start_and_persists_one_plan",
         "tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed",
         "tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state"
       ],
@@ -13792,18 +13792,18 @@
       "field": "solution_path",
       "invariant_id": "solution_path.activation_review_fenced",
       "observed": true,
-      "observed_transition": "no review or plan exists before the fifth acceptance; a proposal reviewed against a stale revision is reviewed again; a proposal from a cleared generation is refused",
+      "observed_transition": "a proposal is reviewed from run start and only its approval creates the plan; a proposal reviewed against a stale revision is reviewed again; a proposal from a cleared generation is refused",
       "real_components": [
         "backend/shared/solution_path/engine.py"
       ],
       "risk_id": "risk.solution_path_stale_commit",
       "runner": "pytest",
       "scenario_id": "focused_solution_path_activation_and_generation_fence",
-      "source_identity": "pytest:tests/unit/test_solution_path_engine.py::test_inactive_until_five_then_persists_one_plan,tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed,tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state",
+      "source_identity": "pytest:tests/unit/test_solution_path_engine.py::test_reviews_from_run_start_and_persists_one_plan,tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed,tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state",
       "status": "passed",
       "test_file": "tests/unit/test_solution_path_engine.py",
       "test_selectors": [
-        "tests/unit/test_solution_path_engine.py::test_inactive_until_five_then_persists_one_plan",
+        "tests/unit/test_solution_path_engine.py::test_reviews_from_run_start_and_persists_one_plan",
         "tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed",
         "tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state"
       ]
@@ -16856,17 +16856,17 @@
         "faked_dependencies": [
           "reviewer"
         ],
-        "observed_transition": "no review or plan exists before the fifth acceptance; a proposal reviewed against a stale revision is reviewed again; a proposal from a cleared generation is refused",
+        "observed_transition": "a proposal is reviewed from run start and only its approval creates the plan; a proposal reviewed against a stale revision is reviewed again; a proposal from a cleared generation is refused",
         "real_components": [
           "backend/shared/solution_path/engine.py"
         ],
         "result": "passed",
         "runner": "pytest",
         "scenario_id": "focused_solution_path_activation_and_generation_fence",
-        "source_identity": "pytest:tests/unit/test_solution_path_engine.py::test_inactive_until_five_then_persists_one_plan,tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed,tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state",
+        "source_identity": "pytest:tests/unit/test_solution_path_engine.py::test_reviews_from_run_start_and_persists_one_plan,tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed,tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state",
         "test_file": "tests/unit/test_solution_path_engine.py",
         "test_selectors": [
-          "tests/unit/test_solution_path_engine.py::test_inactive_until_five_then_persists_one_plan",
+          "tests/unit/test_solution_path_engine.py::test_reviews_from_run_start_and_persists_one_plan",
           "tests/unit/test_solution_path_engine.py::test_stale_revision_is_re_reviewed",
           "tests/unit/test_solution_path_engine.py::test_stale_detached_proposal_cannot_resurrect_cleared_state"
         ]

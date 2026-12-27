@@ -49,6 +49,7 @@ const DISABLED_TRANSLATION_STATUS = {
   queue: [],
   active: [],
   repair: null,
+  set_aside: [],
   translate_all: {
     requested: false,
     state: 'off',

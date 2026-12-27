@@ -163,8 +163,8 @@ export const USAGE_FEATURES = Object.freeze({
   'skills.wolfram_alpha': Object.freeze({
     label: 'Wolfram Alpha',
     level: 'low',
-    reason: 'Paper construction may check facts with Wolfram Alpha queries; each query adds only a '
-      + 'small tool reply to a call the writer already makes.',
+    reason: 'Brainstorm, proof, and paper-writing models may check calculations with Wolfram Alpha; '
+      + 'each round of queries adds one more model call to that answer.',
   }),
   'skills.session_history_memory': Object.freeze({
     label: 'Session History Memory',

@@ -1,5 +1,8 @@
 """Production prompts and model-facing views for Auto Top-p Translate.
 
+Every translator and validator prompt carries the whole document: the full source
+and the full translation so far, never retrieved or shortened.
+
 Every builder places the role instructions and the response contract before any
 untrusted material (attempts, feedback, the source document, the translation so
 far) and ends with the response-format reminder, so document or model-generated
@@ -13,10 +16,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Callable, Collection, FrozenSet, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
 from .contracts import (
-    STATUS_ACCEPTED,
     STATUS_CHECK_FAILED,
     STATUS_KEPT,
     STATUS_REJECTED,
@@ -26,6 +28,7 @@ from .contracts import (
     disputing_keep,
     judgment_order,
     occurrence_texts,
+    unit_ranges,
 )
 from .segmentation import PROFILE_FIELDS, DocumentPlan, UnitView, to_global
 
@@ -33,7 +36,7 @@ TRANSLATE_FORM = (
     '{"action": "translate", "units": [{"unit": 12, "translation": "..."}], '
     '"edits": [{"unit": 5, "find": "...", "replace": "..."}], "translator_notes": ""}'
 )
-KEEP_FORM = '{"action": "keep", "keep_attempts": [1], "translator_notes": "..."}'
+KEEP_FORM = '{"action": "keep", "keep_attempts": [], "translator_notes": ""}'
 # Both translator forms, for the schema of a translator JSON repair turn.
 TRANSLATOR_RESPONSE_FORMS = f"{TRANSLATE_FORM}\n{KEEP_FORM}"
 VALIDATOR_FORM = (
@@ -46,12 +49,11 @@ KEPT_FULL_MAX_CHARS = 200
 KEPT_FIRST_LINE_MAX_CHARS = 120
 
 _IMPROVEMENT_RULE = (
-    "- Improvement: these units already have an accepted translation, shown under ACCEPTED "
-    "TRANSLATION OF THIS PART. Accept a new attempt only if it is at least as good as that "
-    "accepted translation; otherwise reject it and say what it lost."
+    "- Improvement: the units shown under ACCEPTED TRANSLATION already have an accepted "
+    "translation, shown as it stands now. Accept a new attempt only if its translation of those "
+    "units is at least as good; otherwise reject it and say what it lost."
 )
 _STATUS_LABELS = {
-    STATUS_ACCEPTED: "Accepted",
     STATUS_REJECTED: "Rejected by the validator",
     STATUS_CHECK_FAILED: "Failed the automatic checks",
 }
@@ -79,53 +81,49 @@ def _number_list(numbers: Sequence[Any]) -> str:
 
 @dataclass(frozen=True)
 class DocumentViews:
-    """The SOURCE and TRANSLATION SO FAR views and the occurrences they show."""
+    """The complete SOURCE and TRANSLATION SO FAR views."""
 
     source: str
     translation: str
-    shown: FrozenSet[int]
 
 
-def _kept_as_is_line(text: str) -> str:
-    """Render a protected block: in full when short, else its first line and line count."""
+def _kept_as_is_lines(text: str) -> tuple[str, str]:
+    """Render a protected block for the source and translation views.
+
+    The source view always holds the whole block. The translation view, where
+    the same text stands unchanged, names a long block by its first line.
+    """
     stripped = text.strip()
     if len(stripped) <= KEPT_FULL_MAX_CHARS:
-        return f"[KEPT AS IS] {stripped}"
+        line = f"[KEPT AS IS] {stripped}"
+        return line, line
     lines = stripped.splitlines()
     first = lines[0].strip()[:KEPT_FIRST_LINE_MAX_CHARS].rstrip()
-    return f"[KEPT AS IS: {first} … ({_plural(len(lines), 'line', 'lines')})]"
+    return (
+        f"[KEPT AS IS]\n{stripped}\n[END KEPT AS IS]",
+        f"[KEPT AS IS: {first} … ({_plural(len(lines), 'line', 'lines')}, same as in the source)]",
+    )
 
 
 def render_document_views(
-    plan: DocumentPlan,
-    views: Sequence[UnitView],
-    finals: Mapping[Any, str],
-    *,
-    shown: Optional[Collection[int]] = None,
+    plan: DocumentPlan, views: Sequence[UnitView], finals: Mapping[Any, str]
 ) -> DocumentViews:
-    """Render both document views, every unit or only the ``shown`` occurrence indexes.
+    """Render both document views in full.
 
-    ``finals`` maps occurrence indexes to unit-local final translations.
-    Whitespace-only protected blocks are skipped. Each run of omitted units,
-    with the protected blocks between them, becomes one omitted-units marker;
-    the fields profile puts a part header before each part's first line.
+    ``finals`` maps occurrence indexes to unit-local current translations.
+    Whitespace-only protected blocks are skipped; the fields profile puts a
+    part header before each part's first line.
     """
     by_occurrence = {view.occurrence: view for view in views}
     sources = {segment.source_hash: segment.masked_text for segment in plan.segments}
     translations = occurrence_texts(finals)
-    show = None if shown is None else frozenset(shown)
-    fields = plan.profile == PROFILE_FIELDS
     source_lines: list[str] = []
     translation_lines: list[str] = []
-    shown_units: set[int] = set()
     header_part: Optional[str] = None
-    omitted_count = 0
-    omitted_part = ""  # part of the omitted run's first unit
-    held: list[tuple[str, str]] = []  # protected lines after an omitted unit
 
     def emit(part: str, source_line: str, translation_line: str) -> None:
         nonlocal header_part
-        if fields and part != header_part:
+        if plan.profile == PROFILE_FIELDS and part != header_part:
             header = f"== PART: {part} =="
             source_lines.append(header)
             translation_lines.append(header)
@@ -133,39 +131,17 @@ def render_document_views(
         source_lines.append(source_line)
         translation_lines.append(translation_line)
 
-    def flush() -> None:
-        nonlocal omitted_count
-        if omitted_count:
-            marker = f"[… {_plural(omitted_count, 'unit', 'units')} omitted …]"
-            emit(omitted_part, marker, marker)
-            omitted_count = 0
-        for part, line in held:
-            emit(part, line, line)
-        held.clear()
-
     occurrence = 0
     for part, blocks in plan.parts:
         for block in blocks:
             if block.kind != "segment":
                 if block.text.strip():
-                    line = _kept_as_is_line(block.text)
-                    if omitted_count:
-                        held.append((part, line))
-                    else:
-                        emit(part, line, line)
+                    emit(part, *_kept_as_is_lines(block.text))
                 continue
-            index = occurrence
+            view = by_occurrence[occurrence]
+            translated = translations.get(occurrence)
             occurrence += 1
-            if show is not None and index not in show:
-                if not omitted_count:
-                    omitted_part = part
-                omitted_count += 1
-                held.clear()
-                continue
-            flush()
-            view = by_occurrence[index]
             marker = f"<<U{view.number}>>"
-            translated = translations.get(index)
             emit(
                 part,
                 f"{marker} {to_global(sources[block.source_hash], view)}",
@@ -173,67 +149,7 @@ def render_document_views(
                 if translated is not None
                 else f"{marker} (not translated yet)",
             )
-            shown_units.add(index)
-    flush()
-    return DocumentViews(
-        source="\n\n".join(source_lines),
-        translation="\n\n".join(translation_lines),
-        shown=frozenset(shown_units),
-    )
-
-
-def window_order(part_start: int, part_end: int, unit_count: int) -> list[int]:
-    """Occurrence indexes outside ``part_start..part_end``, nearest first, before then after."""
-    order: list[int] = []
-    distance = 1
-    while part_start - distance >= 0 or part_end + distance < unit_count:
-        if part_start - distance >= 0:
-            order.append(part_start - distance)
-        if part_end + distance < unit_count:
-            order.append(part_end + distance)
-        distance += 1
-    return order
-
-
-def fit_document_views(
-    plan: DocumentPlan,
-    views: Sequence[UnitView],
-    finals: Mapping[Any, str],
-    *,
-    part_start: int,
-    part_end: int,
-    fits: Callable[[DocumentViews], bool],
-    required: Collection[int] = (),
-) -> Optional[DocumentViews]:
-    """Return the full views when they fit, else the widest window around the part that fits.
-
-    ``part_start..part_end`` (occurrence indexes; for an unlocked part, the
-    cursor through ``max_end``) and the ``required`` occurrences (such as the
-    units an attempt edits) are always shown; other units join nearest to the
-    part first. ``fits`` builds and measures the complete prompt. Returns None
-    when even the part and the required units alone do not fit.
-    """
-    full = render_document_views(plan, views, finals)
-    if fits(full):
-        return full
-    core = set(range(part_start, part_end + 1)).union(required)
-    order = window_order(part_start, part_end, len(views))
-
-    def window(count: int) -> DocumentViews:
-        return render_document_views(plan, views, finals, shown=core.union(order[:count]))
-
-    best = window(0)
-    if not fits(best):
-        return None
-    low, high = 0, len(order) - 1
-    while low < high:
-        middle = (low + high + 1) // 2
-        candidate = window(middle)
-        if fits(candidate):
-            low, best = middle, candidate
-        else:
-            high = middle - 1
-    return best
+    return DocumentViews(source="\n\n".join(source_lines), translation="\n\n".join(translation_lines))
 
 
 # --- Attempt blocks -------------------------------------------------------------------------
@@ -252,7 +168,7 @@ def _edits_lines(edits: Sequence[TranslatorEdit]) -> list[str]:
 def _units_lines(attempt: TranslatorAttempt) -> list[str]:
     if not attempt.units:
         return []
-    lines = [f"Units U{attempt.units[0][0]} to U{attempt.units[-1][0]}:"]
+    lines = [f"Units {unit_ranges(number - 1 for number, _ in attempt.units)}:"]
     lines.extend(f"<<U{number}>> {text}" for number, text in attempt.units)
     return lines
 
@@ -272,7 +188,7 @@ def render_attempt_entry(
     status = record.get("status")
     attempt = attempt_from_record(record, views)
     if status == STATUS_KEPT:
-        label = f"Kept earlier attempts {_number_list(attempt.keep_attempts)}"
+        label = f"Asked the validator to judge attempts {_number_list(attempt.keep_attempts)} again"
     elif status in _STATUS_LABELS:
         label = _STATUS_LABELS[status]
     else:
@@ -280,7 +196,7 @@ def render_attempt_entry(
     if judged_again:
         label = f"{label} (judged again)"
     lines = [f"[Attempt {_attempt_number(record)}] {label}"]
-    if attempt.units:
+    if attempt.units or attempt.edits:
         lines.extend(_units_lines(attempt))
         lines.extend(_edits_lines(attempt.edits))
     lines.append(f"Translator notes: {_block(attempt.translator_notes) or '(none)'}")
@@ -329,19 +245,30 @@ def render_judge_block(
     return "\n\n".join(entries)
 
 
-def render_accepted_block(record: Optional[Mapping[str, Any]], views: Sequence[UnitView]) -> str:
-    """Render the part's working accepted attempt; "" when there is none."""
-    if record is None:
-        return ""
-    attempt = attempt_from_record(record, views)
-    return "\n".join([f"[Attempt {_attempt_number(record)}]"] + _units_lines(attempt))
+def render_accepted_block(
+    finals: Mapping[Any, str], views: Sequence[UnitView], occurrences: Collection[int]
+) -> str:
+    """Render the current translation of ``occurrences``; "" when none has one yet."""
+    texts = occurrence_texts(finals)
+    return "\n".join(
+        f"<<U{view.number}>> {to_global(texts[view.occurrence], view)}"
+        for view in views
+        if view.occurrence in occurrences and view.occurrence in texts
+    )
+
+
+def _attempt_units_label(record: Mapping[str, Any]) -> str:
+    """The units a record translates (else edits), such as ", units U3 to U7"; "" when it has none."""
+    units = [int(key) for key in record.get("units") or {}]
+    ranges = unit_ranges(units or [int(edit["occurrence"]) for edit in record.get("edits") or []])
+    return f", units {ranges}" if ranges else ""
 
 
 def render_earlier_feedback(records: Sequence[Mapping[str, Any]]) -> str:
     """Render already-selected rejected or failed attempts' feedback, oldest judgment first."""
     entries = [
-        f"[Attempt {_attempt_number(record)}] {_STATUS_LABELS[record['status']]}\n"
-        f"Feedback: {_block(record.get('feedback'))}"
+        f"[Attempt {_attempt_number(record)}] {_STATUS_LABELS[record['status']]}"
+        f"{_attempt_units_label(record)}\nFeedback: {_block(record.get('feedback'))}"
         for record in judgment_order(records)
         if record.get("status") in _FEEDBACK_STATUSES
     ]
@@ -351,63 +278,94 @@ def render_earlier_feedback(records: Sequence[Mapping[str, Any]]) -> str:
 # --- Prompts --------------------------------------------------------------------------------
 
 
-def _translator_task(start_unit: int, end_unit: int, locked: bool, has_attempts: bool) -> tuple[str, str]:
-    if locked:
-        return (
-            f"Units U{start_unit} to U{end_unit} already have an accepted translation, shown below "
-            "with any later attempts. Improve it if you can by writing a better translation of "
-            f'exactly units U{start_unit} to U{end_unit} in the "translate" form. If an accepted '
-            'attempt is already perfect as it is, use the "keep" form and name it; you may name '
-            "more than one.",
-            f"Improve units U{start_unit} to U{end_unit}, or keep an accepted attempt that is "
-            "already perfect.",
+def _span_limit(unit_count: int, first: Optional[int], first_reach: int, any_run: int) -> str:
+    """How long a run fits one response, from the output budget; "" when any run fits."""
+    if any_run >= unit_count:
+        return ""
+    limit = f"a run of up to {_plural(any_run, 'unit', 'units')} fits in one response wherever it starts"
+    if first is None:
+        return f" {limit[0].upper()}{limit[1:]}."
+    return f" Starting at U{first}, a run may reach U{first_reach}; {limit}."
+
+
+def _translator_task(
+    unit_count: int, untranslated: Sequence[int], first_reach: int, any_run: int, has_attempts: bool,
+    disputable: Sequence[int],
+) -> tuple[str, str]:
+    first = untranslated[0] + 1 if untranslated else None
+    limit = _span_limit(unit_count, first, first_reach, any_run)
+    if untranslated:
+        task = (
+            "Choose the part of the document to translate in this attempt: any run of consecutive "
+            "units, in document order, as long as you believe you can translate without error in "
+            "this response. You decide where it starts and where it ends. It must include at least "
+            "one unit that is not translated yet, and it may also include units that already have a "
+            'translation if you can translate them better. Use the "translate" form.'
+            f"{limit}\n\nNot translated yet: {unit_ranges(untranslated)}."
         )
+        reminder = (
+            "Choose and translate a part that includes at least one unit that is not translated yet"
+        )
+    else:
+        task = (
+            "Every unit now has a translation. Compare the whole translation with the source. If you "
+            "can improve it, choose any run of consecutive units and write a better translation of "
+            'it, or correct single passages with edits, in the "translate" form.'
+            f"{limit} If the translation is right as it is, use the "
+            '"keep" form with an empty keep_attempts list.'
+        )
+        reminder = "Improve any part of the translation, or keep the translation if it is right as it is"
     if has_attempts:
-        return (
-            f"Your earlier attempts at the part starting at unit U{start_unit} are shown below "
-            "with the validator's feedback. Write an improved translation that starts at "
-            f"U{start_unit} and ends no later than U{end_unit}. If you are confident that a "
-            'rejected attempt is correct, use the "keep" form to name it and explain why in '
-            "translator_notes.",
-            f"Improve the part starting at U{start_unit}, or keep a rejected attempt you are "
-            "confident is correct.",
+        task += (
+            "\n\nEarlier attempts that were not accepted are shown below with their feedback. You may "
+            "try the same units again or choose a different part."
         )
-    return (
-        "Translate the next logical part of the document: the longest part you believe you can "
-        f"translate without error in this response. Start at unit U{start_unit} and continue "
-        "through consecutive units in document order. Stop at a natural break, and no later "
-        f'than unit U{end_unit}. Use the "translate" form.',
-        f"Translate units starting at U{start_unit}, ending no later than U{end_unit}, as far "
-        "as you can translate without error.",
-    )
+    if disputable:
+        named = (
+            f"rejected attempt {disputable[0]}"
+            if len(disputable) == 1
+            else f"any of rejected attempts {_number_list(disputable)}"
+        )
+        task += (
+            f' If you are confident that {named} is correct, use the "keep" form to name it and explain '
+            "why in translator_notes."
+        )
+        reminder += ", or name a rejected attempt you are confident is correct"
+    return task, f"{reminder}."
 
 
 def build_translator_prompt(
     *,
     language_descriptor: str,
-    start_unit: int,
-    end_unit: int,
-    locked: bool = False,
+    unit_count: int,
+    untranslated: Sequence[int],
+    first_reach: int = 0,
+    any_run: int,
     attempts_block: str = "",
+    disputable: Sequence[int] = (),
     source_view: str,
     translation_view: str,
 ) -> str:
-    """Build the translator prompt for the next attempt at one part.
+    """Build the translator prompt for the next attempt; the translator chooses its part.
 
-    Unit numbers are 1-based. Unlocked, ``end_unit`` is the last unit the part
-    may reach; locked (an attempt was accepted), the part is exactly
-    ``start_unit..end_unit``. A non-empty ``attempts_block`` means earlier
-    attempts exist.
+    ``untranslated`` lists the occurrence indexes without a translation, in
+    order. ``first_reach`` is the last 1-based unit a run starting at the
+    first of them may reach, and ``any_run`` the number of units that fit
+    wherever a run starts; both come from the output budget. ``disputable``
+    lists the shown rejected attempts that can be judged again.
     """
     attempts = _block(attempts_block)
-    task_block, task_reminder = _translator_task(start_unit, end_unit, locked, bool(attempts))
+    task_block, task_reminder = _translator_task(
+        unit_count, untranslated, first_reach, any_run, bool(attempts), disputable
+    )
     sections = [
         (
             "You are the translator in MOTO's Auto Top-p Translate system. You translate a "
-            "document into the target language one logical part at a time, building the "
-            "translation in order. A separate validator model reviews every attempt, accepts "
-            "faithful translations, and sends specific feedback when it rejects one. You can also "
-            "correct mistakes in parts that are already translated."
+            "document into the target language over many attempts, choosing yourself which part to "
+            "work on in each one. A separate validator model reviews every attempt, accepts "
+            "faithful translations, and sends specific feedback when it rejects one. Accepted text "
+            "enters the translation at once and always stays open: you can translate any part again "
+            "or correct it later."
         ),
         f"TARGET LANGUAGE: {_single_line(language_descriptor)}",
         "\n".join(
@@ -417,8 +375,10 @@ def build_translator_prompt(
                 "such as <<U12>>. A unit is one paragraph or heading.",
                 "- Placeholders such as [[M3]] stand for mathematics, code, references, or links. "
                 "Copy every placeholder of a unit exactly, once each, into that unit's translation.",
-                "- Lines marked [KEPT AS IS] are code, proofs, or document structure that MOTO "
-                "keeps unchanged. Never translate or repeat them.",
+                "- Blocks marked [KEPT AS IS] are code, proofs, or document structure that MOTO "
+                "keeps unchanged. Never translate or repeat them. A long block ends at "
+                "[END KEPT AS IS] in the source document and is named by its first line in the "
+                "translation so far.",
             ]
         ),
         f"YOUR TASK FOR THIS ATTEMPT\n{task_block}",
@@ -455,15 +415,16 @@ def build_translator_prompt(
                 "Respond with one JSON object and nothing else, in one of these two forms:",
                 TRANSLATE_FORM,
                 KEEP_FORM,
-                '- "translate": give the translation of every unit of the part, in order. "edits" '
-                'is optional: each edit replaces the exact text "find", which must appear exactly '
-                'once in that unit\'s current translation, with "replace". Edit only units that '
-                "are already translated and are not part of this attempt.",
-                '- "keep": write no new translation and instead name the earlier attempt or '
-                "attempts for this part that are already perfect as they are. Use it when an "
-                "accepted attempt needs no improvement. You may also name a rejected attempt you "
-                "are confident is correct; explain why in translator_notes, and the validator will "
-                "judge it again.",
+                '- "translate": give the translation of every unit of the part you chose, in order. '
+                '"edits" is optional: each edit replaces the exact text "find", which must appear '
+                'exactly once in that unit\'s current translation, with "replace". Edit only units '
+                "that are already translated and are not part of this attempt. Once every unit has a "
+                'translation, "units" may be an empty list when you only make edits.',
+                '- "keep": write no new translation. With an empty keep_attempts list it means that '
+                "the whole translation is right as it is; use it only when every unit has a "
+                "translation. To dispute a rejection instead, name rejected attempts that your task "
+                "above says you may name, and explain in translator_notes why they are correct; the "
+                "validator will judge them again.",
             ]
         ),
         "\n".join(
@@ -480,7 +441,7 @@ def build_translator_prompt(
         ),
     ]
     if attempts:
-        sections.append(f"EARLIER ATTEMPTS AT THIS PART (oldest first)\n{attempts}")
+        sections.append(f"EARLIER ATTEMPTS (oldest first)\n{attempts}")
     source = _block(source_view)
     if source:
         sections.append(f"SOURCE DOCUMENT\n<<<SOURCE\n{source}\nSOURCE>>>")
@@ -505,10 +466,10 @@ def build_validator_prompt(
     accepted_block: str = "",
     earlier_feedback: str = "",
 ) -> str:
-    """Build the validator prompt for one or more attempts at one part.
+    """Build the validator prompt for one or more attempts.
 
-    A non-empty ``accepted_block`` means the part already has an accepted
-    attempt, which adds the improvement rule.
+    A non-empty ``accepted_block`` shows the current translation of units the
+    attempts translate again, which adds the improvement rule.
     """
     numbers = list(attempt_numbers)
     judge = _block(judge_block)
@@ -543,7 +504,8 @@ def build_validator_prompt(
         (
             "You are the translator validator in MOTO's Auto Top-p Translate system. A translator "
             "is building a translation of a document into "
-            f"{_single_line(language_descriptor)}, one logical part at a time. Judge each attempt "
+            f"{_single_line(language_descriptor)} over many attempts, choosing in each one which "
+            "units to translate, translate again, or edit. Judge each attempt "
             "listed under ATTEMPTS TO JUDGE. Accept an attempt only if a careful bilingual expert "
             "in the subject would publish it as a faithful translation. The translator receives "
             "your feedback and tries again, so make feedback specific and actionable."
@@ -575,7 +537,7 @@ def build_validator_prompt(
     ]
     feedback = _block(earlier_feedback)
     if feedback:
-        sections.append(f"EARLIER FEEDBACK ON THIS PART (newest last)\n{feedback}")
+        sections.append(f"EARLIER FEEDBACK (newest last)\n{feedback}")
     source = _block(source_view)
     if source:
         sections.append(f"SOURCE DOCUMENT\n<<<SOURCE\n{source}\nSOURCE>>>")
@@ -583,7 +545,7 @@ def build_validator_prompt(
     if translation:
         sections.append(f"TRANSLATION SO FAR\n<<<TRANSLATION\n{translation}\nTRANSLATION>>>")
     if accepted:
-        sections.append(f"ACCEPTED TRANSLATION OF THIS PART\n{accepted}")
+        sections.append(f"ACCEPTED TRANSLATION (current text of units translated again)\n{accepted}")
     sections.append(f"ATTEMPTS TO JUDGE\n{judge}")
     sections.append(
         "Respond with only the JSON object described above, with one decision for each of "

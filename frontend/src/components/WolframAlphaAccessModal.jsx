@@ -41,7 +41,7 @@ export default function WolframAlphaAccessModal({
       const next = await connectivityAPI.updateToggles({ wolfram_alpha_enabled: nextEnabled });
       onConnectivityChanged?.(next);
       await loadStatus();
-      setMessage(nextEnabled ? 'Wolfram Alpha enabled for future construction runs.' : 'Wolfram Alpha disabled for future construction runs.');
+      setMessage(nextEnabled ? 'Wolfram Alpha enabled for future runs.' : 'Wolfram Alpha disabled for future runs.');
     } catch (error) {
       setMessage(error.message || 'Failed to update Wolfram Alpha toggle');
     } finally {
@@ -123,7 +123,7 @@ export default function WolframAlphaAccessModal({
         </div>
 
         <p className="settings-hint">
-          Enable Wolfram Alpha tool calls for computational verification during compiler/autonomous construction mode. Create a Wolfram Alpha App ID with the Short Answers API type selected (not Full Results). Wolfram will give you an App ID — that is your private API key to enter below. Wolfram Alpha is like giving your AI a very advanced calculator.
+          Let models check calculations with Wolfram Alpha while brainstorming, finding and writing Lean 4 proofs, solving in the Proof Solver, and writing papers. While this is off, models are never told about it. Create a Wolfram Alpha App ID with the Short Answers API type selected (not Full Results). Wolfram will give you an App ID — that is your private API key to enter below. Wolfram Alpha is like giving your AI a very advanced calculator.
         </p>
 
         <label className="settings-checkbox-label settings-checkbox-label--stacked" style={{ marginBottom: '1rem' }}>

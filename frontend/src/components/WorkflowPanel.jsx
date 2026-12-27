@@ -303,7 +303,6 @@ export default function WorkflowPanel({
       fetchSolutionPath();
     };
     const events = [
-      'solution_path_activated',
       'solution_path_proposal_queued',
       'solution_path_proposal_reviewing',
       'solution_path_updated',
@@ -883,7 +882,7 @@ export default function WorkflowPanel({
 
             <DirectorCard director={directorStatus} onOpenSolution={onOpenDirectorSolution} />
 
-            {(solutionPath?.enabled || solutionPath?.acceptance_count >= 5) && (
+            {solutionPath?.enabled && (
               <button
                 type="button"
                 className={`solution-path-card ${solutionPath?.enabled ? 'available' : ''}`}

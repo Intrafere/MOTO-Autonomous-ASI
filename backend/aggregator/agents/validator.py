@@ -49,7 +49,6 @@ from backend.aggregator.prompts.validator_prompts import (
     get_removal_validation_system_prompt,
     get_removal_validation_json_schema
 )
-from backend.aggregator.validation.contradiction_checker import contradiction_checker
 
 logger = logging.getLogger(__name__)
 
@@ -255,27 +254,8 @@ class ValidatorAgent:
             ValidationResult with decision and reasoning
         """
         try:
-            # Step 1: JSON validation (already done by submitter, but double-check)
-            # Step 2: Contradiction check
-            contradiction_passed, contradiction_reason = contradiction_checker.check_contradictions(
-                submission.content
-            )
-            
-            if not contradiction_passed:
-                return ValidationResult(
-                    submission_id=submission.submission_id,
-                    decision="reject",
-                    reasoning=f"Contradiction check failed: {contradiction_reason}",
-                    summary=f"Contains contradictions. {contradiction_reason}",
-                    contradiction_check_passed=False,
-                    json_valid=True
-                )
-            
-            # Step 4: Quality assessment via LLM
-            quality_result = await self._assess_quality(submission)
-            
-            return quality_result
-            
+            return await self._assess_quality(submission)
+
         except (
             FreeModelExhaustedError,
             ContextAllocationError,
@@ -328,11 +308,13 @@ class ValidatorAgent:
                 allocation["direct"],
                 rag_evidence
             )
-            prompt = with_validator_hook(prompt, self.solution_path_manager)
+            max_allowed_tokens = rag_config.get_available_input_tokens(context_allocator.validator_context_window, rag_config.validator_max_output_tokens)
+            prompt = with_validator_hook(
+                prompt, self.solution_path_manager, max_input_tokens=max_allowed_tokens
+            )
             
             # CRITICAL: Verify actual prompt size fits in context window
             actual_prompt_tokens = count_tokens(prompt)
-            max_allowed_tokens = rag_config.get_available_input_tokens(context_allocator.validator_context_window, rag_config.validator_max_output_tokens)
             configured_context = context_allocator.validator_context_window
             
             if actual_prompt_tokens > max_allowed_tokens:
@@ -575,7 +557,6 @@ class ValidatorAgent:
                 decision=decision,
                 reasoning=reasoning,
                 summary=summary,
-                contradiction_check_passed=True,
                 json_valid=True,
                 metadata={"llm_call": call_metadata}
             )
@@ -614,9 +595,6 @@ class ValidatorAgent:
         - 2 submissions: uses dual prompt (independent assessment + redundancy check)
         - 3 submissions: uses triple prompt (independent assessment + redundancy check)
         
-        Each submission is first checked individually for contradiction issues.
-        Then all are evaluated together for quality and intra-batch redundancy.
-        
         Args:
             submissions: List of 1-3 submissions to validate
             
@@ -633,70 +611,14 @@ class ValidatorAgent:
         
         logger.info(f"Batch validation: Processing {len(submissions)} submissions")
         
-        # Pre-checks for each submission (contradiction check)
-        pre_check_results = []
-        valid_submissions = []
-        valid_indices = []
-        
-        for i, submission in enumerate(submissions):
-            pre_check_result = await self._run_pre_checks(submission)
-            if pre_check_result is not None:
-                # Pre-check failed - add to results directly
-                pre_check_results.append((i, pre_check_result))
-                logger.info(f"Batch validation: Submission {i+1} failed pre-check")
-            else:
-                # Pre-check passed - will be evaluated by LLM
-                valid_submissions.append(submission)
-                valid_indices.append(i)
-        
-        # If all submissions failed pre-checks, return those results
-        if not valid_submissions:
-            results = [None] * len(submissions)
-            for i, result in pre_check_results:
-                results[i] = result
-            return results
-        
-        # Quality assessment via LLM for submissions that passed pre-checks
-        llm_results = await self._assess_batch_quality(valid_submissions)
-        
-        # Combine pre-check failures and LLM results in original order
-        results = [None] * len(submissions)
-        for i, result in pre_check_results:
-            results[i] = result
-        for idx, llm_idx in enumerate(valid_indices):
-            results[llm_idx] = llm_results[idx]
-        
-        return results
-    
-    async def _run_pre_checks(self, submission: Submission) -> Optional[ValidationResult]:
-        """
-        Run contradiction pre-check on a submission.
-        
-        Returns:
-            ValidationResult if pre-check failed, None if passed
-        """
-        # Contradiction check
-        contradiction_passed, contradiction_reason = contradiction_checker.check_contradictions(
-            submission.content
-        )
-        if not contradiction_passed:
-            return ValidationResult(
-                submission_id=submission.submission_id,
-                decision="reject",
-                reasoning=f"Contradiction check failed: {contradiction_reason}",
-                summary=f"Contains contradictions. {contradiction_reason}",
-                contradiction_check_passed=False,
-                json_valid=True
-            )
-        
-        return None  # Pre-checks passed
-    
+        return await self._assess_batch_quality(submissions)
+
     async def _assess_batch_quality(self, submissions: List[Submission]) -> List[ValidationResult]:
         """
         Assess quality of multiple submissions using batch prompts.
         
         Args:
-            submissions: List of 2-3 submissions that passed pre-checks
+            submissions: List of 2-3 submissions
             
         Returns:
             List of ValidationResult in same order
@@ -704,11 +626,6 @@ class ValidatorAgent:
         try:
             batch_size = len(submissions)
             logger.info(f"Batch quality assessment: {batch_size} submissions")
-            
-            # If only 1 submission remains after pre-checks, use single submission path
-            if batch_size == 1:
-                result = await self._assess_quality(submissions[0])
-                return [result]
             
             # Get appropriate prompts based on batch size
             if batch_size == 2:
@@ -761,15 +678,18 @@ class ValidatorAgent:
                 allocation["direct"],
                 rag_evidence
             )
+            max_allowed_tokens = rag_config.get_available_input_tokens(context_allocator.validator_context_window, rag_config.validator_max_output_tokens)
             prompt = with_validator_hook(
-                prompt, self.solution_path_manager, batch=True
+                prompt,
+                self.solution_path_manager,
+                batch=True,
+                max_input_tokens=max_allowed_tokens,
             )
             # A dual/triple response may originate at most one update for the
             # batch as a whole, never one competing update per decision.
             
             # Verify prompt size
             actual_prompt_tokens = count_tokens(prompt)
-            max_allowed_tokens = rag_config.get_available_input_tokens(context_allocator.validator_context_window, rag_config.validator_max_output_tokens)
             
             if actual_prompt_tokens > max_allowed_tokens:
                 raise ContextAllocationError(
@@ -907,7 +827,6 @@ class ValidatorAgent:
                     decision=decision,
                     reasoning=reasoning,
                     summary=summary,
-                    contradiction_check_passed=True,
                     json_valid=True,
                     metadata={"llm_call": call_metadata}
                 ))
@@ -1154,6 +1073,8 @@ class ValidatorAgent:
             return None
         message = response["choices"][0].get("message", {})
         repaired = parse_json(extract_message_text(message))
+        if isinstance(repaired, list) and repaired:
+            repaired = repaired[0]
         return repaired if isinstance(repaired, dict) else None
     
     def _get_system_prompt(self) -> str:
@@ -1193,6 +1114,69 @@ class ValidatorAgent:
             )
         }
 
+    def _check_cleanup_review_reply(self, reply: Dict[str, Any]) -> None:
+        """Require a JSON boolean decision, and an integer target when it removes."""
+        should_remove = reply.get("should_remove")
+        if type(should_remove) is not bool:
+            raise ModelOutputContractError(
+                "A field must be a JSON boolean (true or false)",
+                role=self.role_id,
+                stage="invalid_value",
+                invalid_fields=("should_remove",),
+            )
+        if should_remove and type(reply.get("submission_number")) is not int:
+            raise ModelOutputContractError(
+                "A removal must name one submission number",
+                role=self.role_id,
+                stage="invalid_value",
+                invalid_fields=("submission_number",),
+            )
+
+    def _check_removal_validation_reply(self, reply: Dict[str, Any]) -> None:
+        if reply.get("decision") not in ("accept", "reject"):
+            raise ModelOutputContractError(
+                "A field must be exactly one of: accept, reject",
+                role=self.role_id,
+                stage="invalid_value",
+                invalid_fields=("decision",),
+            )
+
+    async def _parse_cleanup_reply(
+        self,
+        llm_output: str,
+        check: Callable[[Dict[str, Any]], None],
+        *,
+        prompt: str,
+        task_id: str,
+    ) -> Dict[str, Any]:
+        """Parse a cleanup reply, with one bounded repair, or raise a typed contract error."""
+
+        def usable(reply: Any) -> Dict[str, Any]:
+            if isinstance(reply, list) and reply:
+                reply = reply[0]
+            if not isinstance(reply, dict):
+                raise ModelOutputContractError(
+                    "The response was not a JSON object", role=self.role_id
+                )
+            check(reply)
+            return reply
+
+        try:
+            return usable(parse_json(llm_output))
+        except ValueError as first_error:
+            logger.warning(
+                "Cleanup reply did not match its JSON contract; attempting one repair (%s)",
+                type(first_error).__name__,
+            )
+        try:
+            return usable(await self._retry_validator_json_parse(prompt, llm_output, task_id))
+        except ModelOutputContractError:
+            raise
+        except ValueError as exc:
+            if api_client_manager.is_provider_failure(exc):
+                raise
+            raise ModelOutputContractError.syntax(exc, role=self.role_id) from exc
+
     async def perform_cleanup_review(self) -> Optional[Dict]:
         """
         Perform a cleanup review of the accepted submissions database.
@@ -1206,6 +1190,10 @@ class ValidatorAgent:
         Returns:
             Dict with {"submission_number": int, "reasoning": str} if removal proposed,
             None if no removal needed
+
+        Raises:
+            ModelOutputContractError: the reply was still unusable after one
+                bounded repair. That is not a "no removal" decision.
         """
         try:
             logger.info("=" * 60)
@@ -1280,12 +1268,13 @@ class ValidatorAgent:
                     context=user_files_context
                 )
                 logger.info(f"CLEANUP DEBUG: Built cleanup review prompt with direct injection, length: {len(prompt)} chars")
-            prompt = with_validator_hook(prompt, self.solution_path_manager)
+            max_allowed_tokens = rag_config.get_available_input_tokens(context_allocator.validator_context_window, rag_config.validator_max_output_tokens)
+            prompt = with_validator_hook(
+                prompt, self.solution_path_manager, max_input_tokens=max_allowed_tokens
+            )
             
             # Verify prompt size (should now always fit due to RAG handling)
-            from backend.shared.utils import count_tokens
             actual_prompt_tokens = count_tokens(prompt)
-            max_allowed_tokens = rag_config.get_available_input_tokens(context_allocator.validator_context_window, rag_config.validator_max_output_tokens)
             
             logger.info(f"CLEANUP DEBUG: Final prompt tokens: {actual_prompt_tokens}, Max allowed: {max_allowed_tokens}")
             logger.info(f"CLEANUP DEBUG: Context window: {context_allocator.validator_context_window}")
@@ -1345,7 +1334,7 @@ class ValidatorAgent:
                 logger.error("CLEANUP DEBUG: NO RESPONSE FROM LLM - response is None or has no choices")
                 logger.error(f"CLEANUP DEBUG: Raw response object: {response}")
                 logger.error("Cleanup review: No response from LLM")
-                return None
+                raise ModelOutputContractError("The reply was empty", role=self.role_id)
             
             logger.info(f"CLEANUP DEBUG: Response has {len(response.get('choices', []))} choices")
             
@@ -1358,24 +1347,13 @@ class ValidatorAgent:
             if len(llm_output) > 1000:
                 logger.debug(f"CLEANUP DEBUG: Full LLM output:\n{llm_output}")
             
-            # Parse JSON
-            try:
-                logger.info("CLEANUP DEBUG: Attempting to parse JSON from LLM output...")
-                parsed = parse_json(llm_output)
-                logger.info(f"CLEANUP DEBUG: JSON parsed successfully: {parsed}")
-            except Exception as e:
-                logger.warning(f"CLEANUP DEBUG: JSON PARSE FAILED: {e}")
-                logger.warning(f"CLEANUP DEBUG: Raw output that failed to parse:\n{llm_output}")
-                logger.warning(f"Cleanup review: JSON parse failed: {e}")
-                parsed = await self._retry_validator_json_parse(
-                    prompt, llm_output, task_id
-                )
-                if parsed is None:
-                    return None
+            parsed = await self._parse_cleanup_reply(
+                llm_output, self._check_cleanup_review_reply, prompt=prompt, task_id=task_id
+            )
             # Check if removal is recommended
-            should_remove = parsed.get("should_remove", False)
+            should_remove = parsed["should_remove"]
             submission_number = parsed.get("submission_number")
-            reasoning = parsed.get("reasoning", "")
+            reasoning = str(parsed.get("reasoning") or "")
             
             logger.info(f"CLEANUP DEBUG: Parsed fields - should_remove={should_remove}, submission_number={submission_number}")
             logger.info(f"CLEANUP DEBUG: Reasoning (first 300 chars): {reasoning[:300]}")
@@ -1385,11 +1363,6 @@ class ValidatorAgent:
                 logger.info(f"Cleanup review: No removal needed - {reasoning[:200]}")
                 return None
             
-            if submission_number is None:
-                logger.warning("CLEANUP DEBUG: INVALID RESPONSE - should_remove=true but no submission_number provided")
-                logger.warning("Cleanup review: should_remove=true but no submission_number provided")
-                return None
-
             if submission_number not in self._visible_submission_numbers(all_submissions):
                 logger.warning(
                     f"Cleanup review: proposed submission #{submission_number} is not in the "
@@ -1421,7 +1394,7 @@ class ValidatorAgent:
             raise
         except RetryableProviderError:
             raise
-        except ProviderRepairRequiredError:
+        except (ProviderRepairRequiredError, ModelOutputContractError):
             raise
         except Exception as e:
             if api_client_manager.is_provider_failure(e):
@@ -1449,6 +1422,10 @@ class ValidatorAgent:
             
         Returns:
             True if removal should proceed, False otherwise
+
+        Raises:
+            ModelOutputContractError: the reply was still unusable after one
+                bounded repair. That is not a rejection of the removal.
         """
         try:
             logger.info("=" * 60)
@@ -1511,12 +1488,13 @@ class ValidatorAgent:
                     all_submissions_formatted=all_submissions
                 )
                 logger.info(f"CLEANUP DEBUG: Built removal validation prompt with direct injection, length: {len(prompt)} chars")
-            prompt = with_validator_hook(prompt, self.solution_path_manager)
+            max_allowed_tokens = rag_config.get_available_input_tokens(context_allocator.validator_context_window, rag_config.validator_max_output_tokens)
+            prompt = with_validator_hook(
+                prompt, self.solution_path_manager, max_input_tokens=max_allowed_tokens
+            )
             
             # Verify prompt size (should now always fit due to RAG handling)
-            from backend.shared.utils import count_tokens
             actual_prompt_tokens = count_tokens(prompt)
-            max_allowed_tokens = rag_config.get_available_input_tokens(context_allocator.validator_context_window, rag_config.validator_max_output_tokens)
             
             logger.info(f"CLEANUP DEBUG: Final prompt tokens: {actual_prompt_tokens}, Max allowed: {max_allowed_tokens}")
             
@@ -1573,7 +1551,7 @@ class ValidatorAgent:
                 logger.error("CLEANUP DEBUG: NO RESPONSE FROM LLM - response is None or has no choices")
                 logger.error(f"CLEANUP DEBUG: Raw response object: {response}")
                 logger.error("Removal validation: No response from LLM")
-                return False
+                raise ModelOutputContractError("The reply was empty", role=self.role_id)
             
             logger.info(f"CLEANUP DEBUG: Response has {len(response.get('choices', []))} choices")
             
@@ -1586,24 +1564,10 @@ class ValidatorAgent:
             if len(llm_output) > 1000:
                 logger.debug(f"CLEANUP DEBUG: Full LLM output:\n{llm_output}")
             
-            # Parse JSON
-            try:
-                logger.info("CLEANUP DEBUG: Attempting to parse JSON from LLM output...")
-                parsed = parse_json(llm_output)
-                logger.info(f"CLEANUP DEBUG: JSON parsed successfully: {parsed}")
-            except Exception as e:
-                logger.warning(f"CLEANUP DEBUG: JSON PARSE FAILED: {e}")
-                logger.warning(f"CLEANUP DEBUG: Raw output that failed to parse:\n{llm_output}")
-                logger.warning(f"Removal validation: JSON parse failed: {e}")
-                parsed = await self._retry_validator_json_parse(
-                    prompt, llm_output, task_id
-                )
-                if parsed is None:
-                    return False
-            decision = parsed.get("decision", "reject")
-            if decision not in {"accept", "reject"}:
-                logger.warning("Removal validation: invalid decision %r", decision)
-                return False
+            parsed = await self._parse_cleanup_reply(
+                llm_output, self._check_removal_validation_reply, prompt=prompt, task_id=task_id
+            )
+            decision = parsed["decision"]
             await enqueue_optional_update(
                 parsed,
                 self.solution_path_manager,
@@ -1613,7 +1577,7 @@ class ValidatorAgent:
                 source_decision=decision,
             )
 
-            reasoning = parsed.get("reasoning", "")
+            reasoning = str(parsed.get("reasoning") or "")
             
             logger.info(f"CLEANUP DEBUG: Parsed fields - decision={decision}")
             logger.info(f"CLEANUP DEBUG: Reasoning (first 300 chars): {reasoning[:300]}")
@@ -1637,7 +1601,7 @@ class ValidatorAgent:
             raise
         except RetryableProviderError:
             raise
-        except ProviderRepairRequiredError:
+        except (ProviderRepairRequiredError, ModelOutputContractError):
             raise
         except Exception as e:
             if api_client_manager.is_provider_failure(e):

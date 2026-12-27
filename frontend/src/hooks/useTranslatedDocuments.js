@@ -160,6 +160,8 @@ function toResultEntry(document, item, language) {
     // The user requested it, or a checked mode's current run translates it automatically.
     requested: item?.requested === true,
     automatic: item?.automatic === true,
+    // Why it cannot translate until the user acts, such as a context window that is too small.
+    waitingReason: status === 'pending' && typeof item?.waiting_reason === 'string' ? item.waiting_reason : '',
   };
 }
 
@@ -176,6 +178,7 @@ function errorEntry(document, language, previous) {
     docHash: same ? previous.docHash : null,
     requested: same ? Boolean(previous.requested) : false,
     automatic: same ? Boolean(previous.automatic) : false,
+    waitingReason: '',
   };
 }
 
@@ -294,6 +297,12 @@ function aggregateQueuePosition(entries) {
   return positions.length ? Math.min(...positions) : null;
 }
 
+// Why the view waits for the user: only when no pending document can translate on its own.
+function aggregateWaitingReason(entries) {
+  const pending = entries.filter((entry) => entry.status === 'pending');
+  return pending.every((entry) => entry.waitingReason) ? pending[0]?.waitingReason || '' : '';
+}
+
 const ORIGINAL_ENTRY = Object.freeze({
   status: ORIGINAL_LANGUAGE,
   translated: 0,
@@ -303,6 +312,7 @@ const ORIGINAL_ENTRY = Object.freeze({
   docHash: null,
   requested: false,
   automatic: false,
+  waitingReason: '',
 });
 
 // The single language every listed choice agrees on, or null when they differ.
@@ -324,7 +334,7 @@ function commonValue(values) {
  * selectedLanguage, languageOptions, byKey, overall, request, setLanguage, forKey }.
  * `forKey(docKey)` returns the same view for one document, for per-item switches.
  * byKey entries: { status, translated, total, queuePosition, parts, docHash, requested,
- * automatic, language }. `translated`/`total` count units. `queuePosition` is set only for
+ * automatic, waitingReason, language }. `translated`/`total` count units. `queuePosition` is set only for
  * pending documents: 0 = translating now, n = n-th in line, null = no position. Only
  * `complete` and `empty` entries carry parts; every other status means "show the original".
  * `language` / `languageName` name the language every document of the view is shown in
@@ -914,6 +924,7 @@ export default function useTranslatedDocuments(documents, { enabled = true } = {
           docHash: null,
           requested: false,
           automatic: false,
+          waitingReason: '',
           language: document.language,
         };
         return;
@@ -929,6 +940,7 @@ export default function useTranslatedDocuments(documents, { enabled = true } = {
           docHash: entry.docHash,
           requested: entry.requested,
           automatic: entry.automatic,
+          waitingReason: entry.waitingReason,
           language: document.language,
         }
         : {
@@ -940,6 +952,7 @@ export default function useTranslatedDocuments(documents, { enabled = true } = {
           docHash: null,
           requested: false,
           automatic: false,
+          waitingReason: '',
           language: document.language,
         };
     });
@@ -1009,6 +1022,7 @@ export default function useTranslatedDocuments(documents, { enabled = true } = {
             translated: entries.reduce((total, entry) => total + entry.translated, 0),
             total: entries.reduce((total, entry) => total + entry.total, 0),
             queuePosition: aggregateQueuePosition(entries),
+            waitingReason: aggregateWaitingReason(entries),
             requestable: entries.some(isRequestable),
           }
           : {

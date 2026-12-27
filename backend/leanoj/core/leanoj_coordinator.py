@@ -59,7 +59,7 @@ from backend.shared.context_overflow import (
     context_overflow_model_payload,
     context_overflow_token_payload,
 )
-from backend.shared.json_parser import parse_json
+from backend.shared.json_parser import LEAN_SOURCE_FIELDS, parse_json
 from backend.shared.response_extraction import extract_message_text
 from backend.shared.lean4_client import (
     LEAN_WORKSPACE_REPAIR_REQUIRED_REASON,
@@ -71,6 +71,7 @@ from backend.shared.lean4_client import (
 )
 from backend.shared.lean_proof_integrity import (
     audit_lean_proof_axioms,
+    declares_a_proof,
     strip_lean_comments_and_strings,
     validate_lean_proof_integrity,
 )
@@ -103,11 +104,14 @@ from backend.shared.proof_search.assistant_models import AssistantTargetSnapshot
 from backend.shared.token_calibration import token_calibration
 from backend.shared.token_tracker import token_tracker
 from backend.shared.utils import count_tokens
+from backend.shared.wolfram_tool import WOLFRAM_USE_LEAN
 from backend.shared.atomic_json import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
 BroadcastFn = Optional[Callable[[str, dict[str, Any]], Awaitable[None]]]
+# LeanOJ replies edit the Lean master proof through old_string/new_string.
+_LEANOJ_LEAN_FIELDS = LEAN_SOURCE_FIELDS | {"old_string", "new_string"}
 _LEAN_PLACEHOLDER_RE = re.compile(r"(?<![A-Za-z0-9_'])(sorry|admit)(?![A-Za-z0-9_'])")
 _LEAN_TOP_LEVEL_DECL_KINDS = (
     "abbrev",
@@ -2028,6 +2032,7 @@ class LeanOJCoordinator:
                     role_id,
                     prompt,
                     temperature_variant=_submitter_temperature_variant(request, submitter_index),
+                    wolfram_use=WOLFRAM_USE_LEAN,
                 )
                 if not self._owns_control_generation(submission_generation):
                     return
@@ -4278,6 +4283,8 @@ class LeanOJCoordinator:
                 axiom_audit = await audit_lean_proof_axioms(
                     lean_code=lean_code,
                     allowed_baseline=request.lean_template,
+                    # A template with no theorem asks for a definition only.
+                    require_proof=declares_a_proof(request.lean_template),
                 )
                 if not self._owns_control_generation(control_generation):
                     return lean_result, ""
@@ -4437,6 +4444,7 @@ class LeanOJCoordinator:
                     "leanoj_final_solver",
                     fitted.prompt,
                     context_rejection_prompts=provider_retry_prompts,
+                    wolfram_use=WOLFRAM_USE_LEAN,
                 )
                 if not self._owns_control_generation(attempt_generation):
                     return
@@ -5472,6 +5480,7 @@ class LeanOJCoordinator:
         prompt: str,
         temperature_variant: int = 0,
         context_rejection_prompts: Optional[list[str]] = None,
+        wolfram_use: str = "",
     ) -> dict[str, Any]:
         if not config.model_id:
             raise LeanOJConfigurationError(
@@ -5485,16 +5494,19 @@ class LeanOJCoordinator:
         )
         call_kind = _solution_path_call_kind(task_prefix, role_id)
         semantic_validator = call_kind == "validator"
+        max_input_tokens = max(
+            0,
+            token_calibration.adjusted_context_window(config.context_window) - config.max_output_tokens,
+        )
         if semantic_validator:
-            current_prompt = with_validator_hook(prompt, self.solution_path_manager)
+            current_prompt = with_validator_hook(
+                prompt, self.solution_path_manager, max_input_tokens=max_input_tokens
+            )
         elif call_kind == "solver":
             current_prompt = with_budgeted_solver_plan(
                 prompt,
                 self.solution_path_manager,
-                max(
-                    0,
-                    token_calibration.adjusted_context_window(config.context_window) - config.max_output_tokens,
-                ),
+                max_input_tokens,
             )
         else:
             current_prompt = prompt
@@ -5559,6 +5571,7 @@ class LeanOJCoordinator:
                     max_tokens=config.max_output_tokens,
                     temperature_variant=temperature_variant,
                     _moto_context_shed_pending=bool(remaining_context_rejection_prompts),
+                    _moto_wolfram_use=wolfram_use,
                 )
                 if self._pending_final_solver_assistant_target_hash:
                     assistant_proof_search_coordinator.mark_pack_consumed_by_solver(
@@ -5574,7 +5587,7 @@ class LeanOJCoordinator:
                 if choices:
                     message = choices[0].get("message") or {}
                     content = extract_message_text(message)
-                parsed = parse_json(content)
+                parsed = parse_json(content, lean_fields=_LEANOJ_LEAN_FIELDS)
                 if isinstance(parsed, list):
                     parsed = parsed[0] if parsed else {}
                 if isinstance(parsed, dict):
@@ -5654,7 +5667,9 @@ class LeanOJCoordinator:
                     should_stop=lambda: not self._running or self._stop_event.is_set(),
                 )
                 current_prompt = (
-                    with_validator_hook(prompt, self.solution_path_manager)
+                    with_validator_hook(
+                        prompt, self.solution_path_manager, max_input_tokens=max_input_tokens
+                    )
                     if semantic_validator
                     else prompt
                 )
@@ -5703,7 +5718,9 @@ class LeanOJCoordinator:
                         error=exc,
                     )
                     current_prompt = (
-                        with_validator_hook(prompt, self.solution_path_manager)
+                        with_validator_hook(
+                            prompt, self.solution_path_manager, max_input_tokens=max_input_tokens
+                        )
                         if semantic_validator
                         else prompt
                     )
@@ -5790,7 +5807,9 @@ class LeanOJCoordinator:
                     },
                 )
                 retry_base_prompt = (
-                    with_validator_hook(prompt, self.solution_path_manager)
+                    with_validator_hook(
+                        prompt, self.solution_path_manager, max_input_tokens=max_input_tokens
+                    )
                     if semantic_validator
                     else prompt
                 )

@@ -22,7 +22,7 @@ Auto Top-p Translate output is equally untrusted: translated documents render th
 ```javascript
 const DOMPURIFY_CONFIG = {
   ALLOWED_TAGS: [
-    'div', 'span', 'p', 'br', 'hr', 'strong', 'b', 'em', 'i', 'u', 's', 'sub', 'sup', 'small',
+    'div', 'span', 'p', 'br', 'hr', 'pre', 'code', 'strong', 'b', 'em', 'i', 'u', 's', 'sub', 'sup', 'small',
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'dl', 'dt', 'dd',
     'table', 'thead', 'tbody', 'tr', 'th', 'td',
     'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'mroot', 
@@ -100,7 +100,7 @@ DOMPurify sanitization remains outside the conversion function and mandatory bef
 
 **Audit status**: The brainstorm API-wrapper remount fix is implemented. Slow-request starvation in brainstorm/live Tier 2/Tier 3 readers, stale publication in PaperLibrary/manual LivePaper, and auto-follow timing remain identified implementation gaps—not completed guarantees. Verify fixes with delayed/out-of-order/clear regressions and real-browser scroll checks; mocked DOM retention alone does not establish scroll stability.
 
-**Large-document threshold**: Documents >50K chars (`LARGE_DOC_THRESHOLD`) use the same progressive chunk rendering while preserving the caller's selected/default view.
+**Chunk size**: Every document uses the same progressive chunk rendering (about 3,000-character target, `LATEX_CHUNK_TARGET`) while preserving the caller's selected/default view.
 
 **Invariant**: Each chunk independently runs `renderLatexToHtml()` and then `DOMPurify.sanitize()`. Chunked and single-document paths must share the same conversion helpers and ordering anchors.
 
@@ -185,7 +185,7 @@ When a frontend storage prefix is active for multi-instance shared-origin use, t
 8. Rendering pipeline ordering anchors MUST be preserved (same helpers/order in each chunk)
 9. Raw text view never processes HTML — plain text only
 10. PDF generation captures sanitized content
-11. Chunks MUST split at safe boundaries (section headers, double-newlines) — never mid-math-environment
+11. Chunks MUST split only outside math, environments, braces, and code (at a newline, else whitespace) — never mid-math-environment
 12. IntersectionObserver root margin MUST be ≥600px — prevents visible pop-in
 13. Debounce delay applies ONLY to rendered mode — raw mode updates instantly
 14. Chunk identity must remain separate from content revision; stable identities preserve measured heights, while cancellation/revision fences prevent stale HTML publication

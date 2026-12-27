@@ -30,7 +30,7 @@ from backend.shared.provider_errors import ProviderRepairRequiredError, Provider
 from backend.shared.token_tracker import token_tracker
 from backend.shared.translation import discovery, history
 from backend.shared.translation import service as service_module
-from backend.shared.translation.contracts import STATUS_ACCEPTED, STATUS_CHECK_FAILED, STATUS_KEPT, STATUS_REJECTED
+from backend.shared.translation.contracts import STATUS_ACCEPTED, STATUS_KEPT, STATUS_REJECTED
 from backend.shared.translation.discovery import (
     CurrentRunState,
     DiscoveryResult,
@@ -86,29 +86,30 @@ def _translation_units(record: Dict[str, Any]) -> Dict[int, str]:
 
 
 def _task(record: Dict[str, Any]) -> Dict[str, Any]:
-    """The translator task from the prompt's final reminder."""
-    reminder = _all_text(record).rsplit("\n\n", 1)[-1]
-    match = re.match(r"Translate units starting at U(\d+), ending no later than U(\d+),", reminder)
-    if match:
-        return {"kind": "first", "start": int(match.group(1)), "end": int(match.group(2))}
-    match = re.match(r"Improve the part starting at U(\d+),", reminder)
-    if match:
-        end = re.search(r"ends no later than U(\d+)\.", _all_text(record))
-        return {"kind": "retry", "start": int(match.group(1)), "end": int(end.group(1))}
-    match = re.match(r"Improve units U(\d+) to U(\d+),", reminder)
-    assert match, "translator prompt has no task reminder"
-    return {"kind": "locked", "start": int(match.group(1)), "end": int(match.group(2))}
+    """What the translator is asked: the units without a translation, or the finished whole."""
+    text = _all_text(record)
+    match = re.search(r"\n\nNot translated yet: (.+)\.\n\n", text)
+    if match is None:
+        assert "Every unit now has a translation." in text, "translator prompt has no task"
+        return {"kind": "complete", "start": 0, "end": 0, "untranslated": []}
+    units: List[int] = []
+    for item in match.group(1).split(", "):
+        ends = [int(number) for number in re.findall(r"U(\d+)", item)]
+        units.extend(range(ends[0], ends[-1] + 1))
+    reach = re.search(r"Starting at U\d+, a run may reach U(\d+);", text)
+    return {
+        "kind": "retry" if _attempts_section(record) else "translate",
+        "start": units[0],
+        "end": int(reach.group(1)) if reach else max(_source_units(record)),
+        "untranslated": units,
+    }
 
 
 def _attempts_section(record: Dict[str, Any]) -> str:
     text = _all_text(record)
-    if "EARLIER ATTEMPTS AT THIS PART (oldest first)\n" not in text:
+    if "EARLIER ATTEMPTS (oldest first)\n" not in text:
         return ""
-    return text.split("EARLIER ATTEMPTS AT THIS PART (oldest first)\n", 1)[1].split("\n\nSOURCE DOCUMENT", 1)[0]
-
-
-def _accepted_numbers(record: Dict[str, Any]) -> List[int]:
-    return [int(number) for number in re.findall(r"\[Attempt (\d+)\] Accepted", _attempts_section(record))]
+    return text.split("EARLIER ATTEMPTS (oldest first)\n", 1)[1].split("\n\nSOURCE DOCUMENT", 1)[0]
 
 
 def _attempt_numbers(record: Dict[str, Any]) -> List[int]:
@@ -153,31 +154,35 @@ def _translate(units: Dict[int, str], *, edits: Optional[List[Dict[str, Any]]] =
     )
 
 
-def _keep(numbers: List[int], notes: str = "") -> Dict[str, Any]:
-    return _response(json.dumps({"action": "keep", "keep_attempts": numbers, "translator_notes": notes}))
+def _keep(numbers: Optional[List[int]] = None, notes: str = "") -> Dict[str, Any]:
+    """Keep the whole translation, or dispute the rejected attempts named."""
+    return _response(json.dumps({"action": "keep", "keep_attempts": numbers or [], "translator_notes": notes}))
 
 
-def _translated_part(record: Dict[str, Any], *, suffix: str = "(es)", end: Optional[int] = None) -> Dict[int, str]:
-    """Translate the task's units: the source plus a suffix, through ``end`` when given."""
+def _translated_part(
+    record: Dict[str, Any], *, suffix: str = "(es)", start: Optional[int] = None, end: Optional[int] = None
+) -> Dict[int, str]:
+    """Translate a run of units: the source plus a suffix, by default all the prompt allows."""
     task = _task(record)
     source = _source_units(record)
-    stop = task["end"] if end is None else min(task["end"], max(end, task["start"]))
-    return {number: f"{source[number]} {suffix}" for number in range(task["start"], stop + 1)}
+    first = task["start"] if start is None else start
+    last = task["end"] if end is None else end
+    return {number: f"{source[number]} {suffix}" for number in range(first, last + 1)}
 
 
 def _translate_ok(record: Dict[str, Any], notes: str = "") -> Dict[str, Any]:
-    """Translate the whole allowed part, then keep the accepted attempt twice."""
-    if _task(record)["kind"] == "locked":
-        return _keep(_accepted_numbers(record)[-1:])
+    """Translate as much as the prompt allows, then keep the whole translation."""
+    if _task(record)["kind"] == "complete":
+        return _keep()
     suffix = {"Spanish": "(es)", "French": "(fr)"}.get(_target_language(record), "(xx)")
     return _translate(_translated_part(record, suffix=suffix), notes=notes)
 
 
 def _one_unit_parts(record: Dict[str, Any]) -> Dict[str, Any]:
-    """Translate one unit per part, then keep it twice."""
-    if _task(record)["kind"] == "locked":
-        return _keep(_accepted_numbers(record)[-1:])
+    """Translate one unit per attempt, then keep the whole translation."""
     task = _task(record)
+    if task["kind"] == "complete":
+        return _keep()
     return _translate(_translated_part(record, end=task["start"]))
 
 
@@ -522,7 +527,7 @@ async def test_register_documents_returns_pending_then_complete(harness):
         assert rows[0]["queue_position"] == 1
         assert set(rows[0]) == {
             "doc_key", "doc_hash", "language", "status", "translated_units", "total_units",
-            "queue_position", "parts", "requested", "automatic",
+            "queue_position", "parts", "requested", "automatic", "waiting_reason",
         }
 
         await service.control("resume")
@@ -539,16 +544,18 @@ async def test_register_documents_returns_pending_then_complete(harness):
         stored = translation_store.get_translations([doc.views[0].source_hash], "es")
         assert stored[doc.views[0].source_hash] == f"{MASKED_FIRST} (es)"
         state = _job_state(service, rows[0]["doc_hash"])
-        assert state["version"] == 1 and state["part"] is None
+        assert state["version"] == 2 and state["attempts"] == []
         assert set(state["finals"]) == {"0", "1"}
+        assert state["confirmed"] == {"0": 3, "1": 3}
 
-        finalized = harness.events_named("translation_part_finalized")
-        assert len(finalized) == 1
-        assert finalized[0]["reason"] == "kept_twice" and finalized[0]["final_attempt"] == 1
-        assert (finalized[0]["part_start"], finalized[0]["part_end"]) == (1, 2)
-        progress = harness.events_named("translation_progress")[-1]
-        assert progress == {**progress, "language_key": "es", "doc_hashes": [rows[0]["doc_hash"]],
-                            "translated_units": 2, "total_units": 2}
+        [finalized] = harness.events_named("translation_part_finalized")
+        assert (finalized["part_start"], finalized["part_end"], finalized["finalized_units"]) == (1, 2, 2)
+        assert (finalized["accepted_count"], finalized["keep_count"]) == (1, 2)
+        progress = harness.events_named("translation_progress")
+        assert progress[-1] == {**progress[-1], "language_key": "es", "doc_hashes": [rows[0]["doc_hash"]],
+                                "translated_units": 2, "total_units": 2}
+        # Progress counts every confirmation, so it moves before a unit is finished.
+        assert [event["translated_units"] for event in progress] == [1, 2]
         snapshot = service.status_snapshot()
         assert snapshot["state"] == "idle" and snapshot["status_label"] == "ready"
         assert snapshot["languages"][0]["complete_documents"] == 1
@@ -577,7 +584,7 @@ async def test_status_snapshot_shape_matches_contract(harness):
         assert set(snapshot) == {
             "success", "enabled", "paused", "batch_translation", "modes", "max_parallel_jobs",
             "parallel_jobs_unlimited", "state", "status_label", "message", "generation", "languages", "queue",
-            "active", "repair",
+            "active", "repair", "set_aside",
             "translate_all", "usage", "recent_activity",
         }
         assert snapshot["modes"] == ["autonomous", "aggregator", "compiler"]
@@ -616,36 +623,48 @@ async def test_status_snapshot_shape_matches_contract(harness):
 
 async def test_active_rows_show_the_part_attempt_and_counts(harness):
     service = await harness.start(_settings())
-    gate = asyncio.Event()
+    translating = asyncio.Event()
+    judging = asyncio.Event()
     calls: List[Dict[str, Any]] = []
 
     async def translator(record):
         calls.append(record)
         if len(calls) == 2:
-            await gate.wait()
+            await translating.wait()
         return _translate_ok(record)
 
+    async def validator(record):
+        await judging.wait()
+        return _accept_all(record)
+
     harness.fake.translator = translator
+    harness.fake.validator = validator
     try:
         row = (await service.register_documents("es", True, [_doc()]))[0]
+        await wait_until(lambda: bool(harness.fake.validator_calls()))
+        # While an attempt is judged, the row names the units the translator chose.
+        [active] = service.status_snapshot()["active"]
+        assert (active["part_start"], active["part_end"], active["attempt"]) == (1, 2, 1)
+        judging.set()
         await wait_until(lambda: len(calls) == 2)
         [active] = service.status_snapshot()["active"]
         assert active == {
             "doc_hash": row["doc_hash"],
             "doc_title": "Test paper",
             "language_key": "es",
-            "part_start": 1,
-            "part_end": 2,
+            "part_start": 0,
+            "part_end": 0,
             "attempt": 2,
             "accepted_count": 1,
-            "keep_streak": 0,
+            "keep_count": 0,
         }
         assert service.status_snapshot()["queue"][0]["position"] == 0
         assert (await lookup_status(service, row["doc_hash"]))["queue_position"] == 0
-        gate.set()
+        translating.set()
         await wait_until(lambda: _complete(service, row["doc_hash"]))
     finally:
-        gate.set()
+        judging.set()
+        translating.set()
         await service.shutdown()
 
 
@@ -654,22 +673,20 @@ async def test_active_rows_show_the_part_attempt_and_counts(harness):
 # ----------------------------------------------------------------------
 
 
-async def test_part_max_end_follows_the_run_and_the_output_budget():
+async def test_a_run_may_reach_as_far_as_the_output_budget_allows():
     # budget = 0.8 * 540 - 300 = 132; each 10-token unit costs ceil(25) + 40 = 65.
-    assert service_module.part_max_end([10, 10, 10, 10], {}, 0, 540) == 1
-    # The part stops at the next final translation.
-    assert service_module.part_max_end([10, 10, 10, 10], {"1": "x"}, 0, 100_000) == 0
-    assert service_module.part_max_end([10, 10, 10, 10], {"0": "x"}, 1, 100_000) == 3
-    # Only the output budget limits the source length: no fixed source cap.
-    assert service_module.part_max_end([600, 600, 600, 600], {}, 0, 100_000) == 3
-    # The part, shown with four translations of it, fits the input budget less its
-    # reserve: each 600-token unit needs 600 + 4 * (1500 + 40) = 6760 input tokens.
-    assert service_module.part_max_end([600, 600, 600, 600], {}, 0, 100_000, 4000 + 2 * 6760) == 1
-    assert service_module.part_max_end([600, 600, 600, 600], {}, 0, 100_000, 4000 + 2 * 6760 - 1) == 0
-    # One unit is always allowed the input budget.
-    assert service_module.part_max_end([600, 10], {}, 0, 100_000, 1000) == 0
-    # A unit whose estimated output does not fit cannot start a part.
-    assert service_module.part_max_end([100], {}, 0, 300) is None
+    assert service_module.run_end([10, 10, 10, 10], 0, 540) == 1
+    assert service_module.run_end([10, 10, 10, 10], 2, 540) == 3
+    # Only the output budget limits a run: there is no fixed length.
+    assert service_module.run_end([600] * 40, 0, 1_000_000) == 39
+    # A unit whose estimated output does not fit cannot start a run.
+    assert service_module.run_end([100], 0, 300) is None
+
+    # The run length that fits wherever a run starts is set by the largest units.
+    assert service_module.any_run_length([10, 10, 10, 10], 540) == 2
+    assert service_module.any_run_length([10, 10, 10, 10], 100_000) == 4
+    # budget = 0.8 * 3000 - 300 = 2100; each 600-token unit costs 1540.
+    assert service_module.any_run_length([600, 600, 10, 10, 10], 3000) == 1
 
 
 async def test_progress_percent_stays_below_100_until_everything_is_done():
@@ -680,21 +697,87 @@ async def test_progress_percent_stays_below_100_until_everything_is_done():
     assert service_module.progress_percent(0, 0) == 100
 
 
-async def test_the_translator_chooses_the_part_end_and_the_next_part_starts_at_the_cursor(harness):
+async def test_the_translator_chooses_where_each_part_starts_and_ends(harness):
     service = await harness.start(_settings())
     text = "\n\n".join(f"Paragraph {name} about lattices." for name in ("one", "two", "three", "four"))
-    harness.fake.translator = lambda record: (
-        _keep(_accepted_numbers(record)[-1:])
-        if _task(record)["kind"] == "locked"
-        else _translate(_translated_part(record, end=_task(record)["start"] + 1))
-    )
+    # The middle first, then the end, then the start together with a unit already translated.
+    runs = [(2, 3), (4, 4), (1, 2)]
+
+    def translator(record):
+        if not runs:
+            return _keep()
+        start, end = runs.pop(0)
+        return _translate(_translated_part(record, start=start, end=end))
+
+    harness.fake.translator = translator
     try:
         status = await register_and_complete(service, _doc(text=text))
         assert status["status"] == "complete"
-        first = [call for call in harness.fake.translator_calls() if _task(call)["kind"] == "first"]
-        assert [(_task(call)["start"], _task(call)["end"]) for call in first] == [(1, 4), (3, 4)]
+        calls = harness.fake.translator_calls()
+        assert [_task(call)["untranslated"] for call in calls[:4]] == [[1, 2, 3, 4], [1, 4], [1], []]
+        # The prompt names no part: the translator is only told what is still missing.
+        assert "You decide where it starts and where it ends." in _all_text(calls[0])
+        assert harness.events_named("translation_attempt_check_failed") == []
+        accepted = harness.events_named("translation_attempt_accepted")
+        assert [(event["part_start"], event["part_end"]) for event in accepted] == [(2, 3), (4, 4), (1, 2)]
+        # U2 was accepted twice, so the first keep finishes it and the second the rest.
         finalized = harness.events_named("translation_part_finalized")
-        assert [(event["part_start"], event["part_end"]) for event in finalized] == [(1, 2), (3, 4)]
+        assert [(event["part_start"], event["part_end"], event["finalized_units"]) for event in finalized] == [
+            (2, 2, 1), (1, 4, 3),
+        ]
+        assert status["parts"]["content"] == "\n\n".join(f"{unit} (es)" for unit in text.split("\n\n"))
+    finally:
+        await service.shutdown()
+
+
+async def test_a_retry_may_choose_a_different_part(harness):
+    service = await harness.start(_settings())
+    calls: List[Dict[str, Any]] = []
+
+    def translator(record):
+        calls.append(record)
+        if len(calls) == 1:
+            return _translate(_translated_part(record, start=1, end=3))
+        if len(calls) == 2:
+            return _translate(_translated_part(record, start=3, end=3))
+        return _keep() if _task(record)["kind"] == "complete" else _translate(_translated_part(record, end=2))
+
+    harness.fake.translator = translator
+    harness.fake.validator = lambda record: _decisions(_judged(record), accept=_judged(record) != [1])
+    try:
+        status = await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        assert status["status"] == "complete"
+        assert _task(calls[1])["kind"] == "retry"
+        assert "You may try the same units again or choose a different part." in _all_text(calls[1])
+        assert harness.events_named("translation_attempt_check_failed") == []
+        accepted = harness.events_named("translation_attempt_accepted")
+        assert (accepted[0]["part_start"], accepted[0]["part_end"]) == (3, 3)
+    finally:
+        await service.shutdown()
+
+
+async def test_a_part_must_include_an_untranslated_unit_while_any_remain(harness):
+    service = await harness.start(_settings())
+    calls: List[Dict[str, Any]] = []
+
+    def translator(record):
+        calls.append(record)
+        if len(calls) == 1:
+            return _translate(_translated_part(record, end=1))
+        if len(calls) == 2:
+            return _translate(_translated_part(record, start=1, end=1, suffix="(better)"))
+        if len(calls) == 3:
+            return _keep()
+        return _translate_ok(record)
+
+    harness.fake.translator = translator
+    try:
+        await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        checks = harness.events_named("translation_attempt_check_failed")
+        assert [event["round_index"] for event in checks] == [2, 3]
+        assert "Choose a part that includes at least one unit that is not translated yet." in checks[0]["problems"][0]
+        assert "The translation cannot be kept as it is yet: U2 to U3 have no translation." in checks[1]["problems"][0]
+        assert [_judged(call) for call in harness.fake.validator_calls()] == [[1], [4]]
     finally:
         await service.shutdown()
 
@@ -702,14 +785,25 @@ async def test_the_translator_chooses_the_part_end_and_the_next_part_starts_at_t
 async def test_the_output_budget_limits_how_far_a_part_may_reach(harness):
     service = await harness.start(_settings(translator=_role("translator-a", max_output_tokens=540)))
     text = "\n\n".join(f"Paragraph {name} about lattices." for name in ("one", "two", "three", "four"))
+    calls: List[Dict[str, Any]] = []
+
+    def translator(record):
+        calls.append(record)
+        if len(calls) == 1:
+            return _translate(_translated_part(record, end=4))
+        return _translate_ok(record)
+
+    harness.fake.translator = translator
     try:
-        row = (await service.register_documents("es", True, [_doc(text=text)]))[0]
-        await wait_until(lambda: bool(harness.fake.translator_calls()))
-        doc = service._docs[row["doc_hash"]]
-        expected = service_module.part_max_end(doc.token_counts, {}, 0, 540)
-        assert expected is not None and expected < 3
-        assert _task(harness.fake.translator_calls()[0]) == {"kind": "first", "start": 1, "end": expected + 1}
-        await wait_until(lambda: _complete(service, row["doc_hash"]))
+        status = await register_and_complete(service, _doc(text=text))
+        doc = service._docs[status["doc_hash"]]
+        reach = service_module.run_end(doc.token_counts, 0, 540)
+        assert reach is not None and reach < 3
+        assert (_task(calls[0])["start"], _task(calls[0])["end"]) == (1, reach + 1)
+        fits = service_module.any_run_length(doc.token_counts, 540)
+        assert f"a run of up to {fits} units fits in one response wherever it starts" in _all_text(calls[0])
+        [check] = harness.events_named("translation_attempt_check_failed")
+        assert check["problems"][0].startswith("Your part is too long for one response: starting at U1")
     finally:
         await service.shutdown()
 
@@ -751,182 +845,129 @@ async def test_translator_sees_the_full_source_and_the_translation_so_far(harnes
         await service.shutdown()
 
 
-async def test_views_are_windowed_around_the_part_when_the_document_does_not_fit(harness):
+async def test_every_prompt_holds_the_whole_document(harness):
     text = "\n\n".join(
         f"Paragraph number {index} discusses the lattice structure and its symmetry group in detail."
         for index in range(1, 61)
     )
-    service = await harness.start(
-        _settings(translator=_role("small", context_window=3200, max_output_tokens=1000))
-    )
-    try:
-        row = (await service.register_documents("es", True, [_doc(text=text)]))[0]
-        await wait_until(lambda: bool(harness.fake.translator_calls()))
-        first = harness.fake.translator_calls()[0]
-        task = _task(first)
-        assert task["start"] == 1
-        prompt = _all_text(first)
-        assert "units omitted" in prompt
-        shown = _source_units(first)
-        assert set(range(task["start"], task["end"] + 1)) <= set(shown)
-        assert 60 not in shown
-        assert service_module.count_tokens(prompt) <= 3200 - 1000
-        await wait_until(lambda: len(harness.events_named("translation_part_finalized")) >= 1)
-        assert service._final_counts[(row["doc_hash"], "es")] == task["end"]
-    finally:
-        await service.shutdown()
-
-
-WINDOW_TEXT = "\n\n".join(
-    f"Paragraph number {index} discusses the lattice structure and its symmetry group in detail."
-    for index in range(1, 61)
-)
-LONG_PARAGRAPH = " ".join(["The lattice structure has a symmetry group of finite order."] * 40)
-
-
-def _seed_final_translations(text: str, count: int) -> None:
-    """Store final Spanish translations of the document's first ``count`` units in the cache."""
-    plan = build_document_plan(PROFILE_DOCUMENT, [("content", text)])
-    masked = {segment.source_hash: segment.masked_text for segment in plan.segments}
-    for view in build_unit_views(plan)[:count]:
-        translation_store.save_translation(
-            SegmentTranslation(view.source_hash, "es", f"{masked[view.source_hash]} (es)", "",
-                               "translation_submitter", "m", "v", 1, "2026-01-01T00:00:00+00:00")
-        )
-
-
-async def test_the_validator_window_always_shows_the_units_an_attempt_edits(harness):
-    _seed_final_translations(WINDOW_TEXT, 54)
-    service = await harness.start(
-        _settings(validator=_role("small-judge", context_window=3000, max_output_tokens=500))
-    )
-
-    def translator(record):
-        task = _task(record)
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        edits = [{"unit": 1, "find": "number 1 discusses", "replace": "número 1 discusses"}]
-        return _translate(_translated_part(record, end=task["start"]), edits=edits if task["start"] == 55 else None)
-
-    harness.fake.translator = translator
-    try:
-        status = await register_and_complete(service, _doc(text=WINDOW_TEXT))
-        first = harness.fake.validator_calls()[0]
-        assert "units omitted" in _all_text(first)
-        shown = _translation_units(first)
-        assert {1, 55} <= set(shown) and 2 not in shown
-        assert shown[1] == "Paragraph number 1 discusses the lattice structure and its symmetry group in detail. (es)"
-        assert status["parts"]["content"].startswith("Paragraph número 1 discusses")
-    finally:
-        await service.shutdown()
-
-
-async def test_edits_the_validator_cannot_be_shown_fail_the_automatic_checks(harness):
-    text = f"{LONG_PARAGRAPH}\n\nBeta paragraph text.\n\nGamma paragraph text."
-    _seed_final_translations(text, 1)
-    service = await harness.start(
-        _settings(validator=_role("small-judge", context_window=2000, max_output_tokens=500))
-    )
-    calls: List[Dict[str, Any]] = []
-
-    def translator(record):
-        calls.append(record)
-        task = _task(record)
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        units = _translated_part(record, end=task["start"])
-        if task["start"] == 2 and task["kind"] == "first":
-            return _translate(units, edits=[{"unit": 1, "find": "(es)", "replace": "(ES)"}])
-        return _translate(units)
-
-    harness.fake.translator = translator
-    try:
-        status = await register_and_complete(service, _doc(text=text))
-        [check] = harness.events_named("translation_attempt_check_failed")
-        assert check["round_index"] == 1 and check["part_start"] == 2
-        assert check["problems"][0].startswith(
-            "The validator's context window cannot show the part together with U1, which this attempt edits"
-        )
-        # The attempt never reached the validator; the retry without the edit did.
-        assert not any("(ES)" in _judge_section(call) for call in harness.fake.validator_calls())
-        assert "[Attempt 1] Failed the automatic checks" in _attempts_section(calls[1])
-        assert status["parts"]["content"].startswith(f"{LONG_PARAGRAPH} (es)\n\nBeta")
-    finally:
-        await service.shutdown()
-
-
-async def test_a_dispute_whose_edits_cannot_be_shown_fails_the_automatic_checks(harness):
-    text = f"{LONG_PARAGRAPH}\n\nBeta paragraph text.\n\nGamma paragraph text."
-    _seed_final_translations(text, 1)
     service = await harness.start(_settings())
-    disputed = asyncio.Event()
-    calls: List[Dict[str, Any]] = []
+    # Short attempts scattered through the document.
+    starts = [31, 1, 11, 41, 21, 51]
+
+    def translator(record):
+        if not starts:
+            return _keep()
+        start = starts.pop(0)
+        return _translate(_translated_part(record, start=start, end=start + 9))
+
+    harness.fake.translator = translator
+    try:
+        await register_and_complete(service, _doc(text=text))
+        assert len(harness.fake.validator_calls()) == 6
+        for call in harness.fake.calls:
+            assert sorted(_source_units(call)) == sorted(_translation_units(call)) == list(range(1, 61))
+            assert "omitted" not in _block(call, "SOURCE") + _block(call, "TRANSLATION")
+        second = harness.fake.translator_calls()[1]
+        translated = {number for number, unit in _translation_units(second).items() if unit != "(not translated yet)"}
+        assert translated == set(range(31, 41))
+    finally:
+        await service.shutdown()
+
+
+async def test_a_document_too_large_for_a_context_window_waits_alone(harness):
+    big = "\n\n".join(
+        f"Paragraph number {index} discusses the lattice structure and its symmetry group in detail."
+        for index in range(1, 121)
+    )
+    service = await harness.start(
+        _settings(translator=_role("small", context_window=4500, max_output_tokens=1000))
+    )
+    try:
+        large = (await service.register_documents("es", True, [_doc("paper:large", big, title="Large paper")]))[0]
+        small = (await service.register_documents("es", True, [_doc("paper:small")]))[0]
+        await wait_until(lambda: _complete(service, small["doc_hash"]))
+        await wait_until(lambda: service.status_snapshot()["state"] == "repair_required")
+        # The large document was never sent, in full or in part.
+        assert all("Paragraph number 1 " not in _all_text(call) for call in harness.fake.calls)
+        [event] = harness.events_named("translation_repair_required")
+        assert (event["reason"], event["doc_hash"]) == ("context_window_too_small", large["doc_hash"])
+        assert "“Large paper”" in event["message"]
+        repair = service.status_snapshot()["repair"]
+        assert (repair["reason"], repair["role_id"]) == ("context_window_too_small", "translation_submitter")
+        # A document registered later still translates while the large one waits.
+        later = await register_and_complete(service, _doc("paper:later", THREE_PARAGRAPHS))
+        assert later["status"] == "complete"
+        # A larger context window clears the repair and the document translates.
+        await service.update_settings(_settings())
+        await wait_until(lambda: _complete(service, large["doc_hash"]))
+        assert service.status_snapshot()["repair"] is None
+    finally:
+        await service.shutdown()
+
+
+async def test_retry_tries_a_document_that_waits_for_a_context_window_again(harness):
+    service = await harness.start(_settings())
+    rejecting = {"on": True}
+
+    def translator(record):
+        if rejecting["on"]:
+            return RuntimeError("context_length_exceeded: prompt is too long")
+        return _translate_ok(record)
+
+    harness.fake.translator = translator
+    try:
+        row = (await service.register_documents("es", True, [_doc()]))[0]
+        await wait_until(lambda: service.status_snapshot()["state"] == "repair_required")
+        # The provider refused the whole prompt; it is never sent again shortened.
+        assert len(harness.fake.translator_calls()) == 1
+        assert service.status_snapshot()["repair"]["reason"] == "context_window_too_small"
+        rejecting["on"] = False
+        await service.control("retry")
+        await wait_until(lambda: _complete(service, row["doc_hash"]))
+        assert service.status_snapshot()["repair"] is None
+    finally:
+        await service.shutdown()
+
+
+async def test_a_document_set_aside_says_so_while_others_translate(harness):
+    big = "\n\n".join(f"Paragraph number {index} discusses the lattice and its symmetry group." for index in range(1, 161))
+    service = await harness.start(
+        _settings(translator=_role("small", context_window=4500, max_output_tokens=1000), translate_all=True)
+    )
+    gate = asyncio.Event()
 
     async def translator(record):
-        calls.append(record)
-        task = _task(record)
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        units = _translated_part(record, end=task["start"])
-        section = _attempts_section(record)
-        if task["start"] != 2 or "could not be judged again" in section:
-            return _translate(units)
-        if not section:
-            return _translate(units, edits=[{"unit": 1, "find": "(es)", "replace": "(ES)"}])
-        await disputed.wait()
-        return _keep([1], notes="The capitals are the house style.")
-
-    def validator(record):
-        return _decisions(_judged(record), accept="(ES)" not in _judge_section(record), feedback="Keep (es).")
+        await gate.wait()
+        return _translate_ok(record)
 
     harness.fake.translator = translator
-    harness.fake.validator = validator
     try:
-        row = (await service.register_documents("es", True, [_doc(text=text)]))[0]
-        await wait_until(lambda: bool(harness.events_named("translation_attempt_rejected")))
-        # The validator's context shrinks before the translator disputes the rejection.
-        small = _role("small-judge", context_window=2000, max_output_tokens=500)
-        await service.update_settings(_settings(validator=small))
-        disputed.set()
-        await wait_until(lambda: _complete(service, row["doc_hash"]))
-        [check] = harness.events_named("translation_attempt_check_failed")
-        assert check["round_index"] == 2
-        assert check["problems"][0].startswith(
-            "The validator's context window cannot show the part together with U1, which the attempts you named edit"
+        [large] = await add_older_outputs(service, _doc("paper:large", big, title="Large paper"))
+        await wait_until(lambda: (large, "es") in service._set_aside)
+        await discover(service, _doc("paper:small"))
+        await wait_until(lambda: bool(harness.fake.calls))
+        status = service.status_snapshot()
+        assert (status["state"], status["repair"]) == ("translating", None)
+        [aside] = status["set_aside"]
+        assert (aside["doc_hash"], aside["doc_title"], aside["language_key"]) == (large, "Large paper", "es")
+        assert "“Large paper”" in aside["message"] and "press Retry" in aside["guidance"]
+        row = await lookup_status(service, large)
+        assert (row["status"], row["queue_position"], row["waiting_reason"]) == ("pending", None, aside["message"])
+        assert status["translate_all"]["state"] == "waiting"
+        assert status["translate_all"]["message"] == (
+            "Translate all waits: 1 older item too large for a translator model's context window."
         )
-        assert len([call for call in harness.fake.validator_calls() if "(ES)" in _judge_section(call)]) == 1
-        assert not any(event["dispute"] for event in harness.events_named("translation_attempt_kept"))
+        # Viewers look again when a document is set aside, and nothing is listed while translation is off.
+        waiting = service._queue_signature()
+        service._set_aside, kept = {}, service._set_aside
+        assert service._queue_signature() != waiting
+        service._set_aside = kept
+        await service.control("disable")
+        assert service.status_snapshot()["set_aside"] == []
+        await service.control("enable")
+        assert service._repair is None
     finally:
-        await service.shutdown()
-
-
-async def test_a_windowed_prompt_keeps_as_much_feedback_as_fits(harness):
-    service = await harness.start(
-        _settings(translator=_role("small", context_window=3600, max_output_tokens=1000))
-    )
-    calls: List[Dict[str, Any]] = []
-
-    def translator(record):
-        calls.append(record)
-        if _task(record)["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        return _translate(_translated_part(record, suffix=f"(v{len(calls)})"))
-
-    def validator(record):
-        number = _judged(record)[0]
-        return _decisions([number], accept=number > 3, feedback=f"fix-{number}")
-
-    harness.fake.translator = translator
-    harness.fake.validator = validator
-    try:
-        await service.register_documents("es", True, [_doc(text=WINDOW_TEXT)])
-        await wait_until(lambda: len(calls) >= 4)
-        fourth = _all_text(calls[3])
-        assert "units omitted" in fourth
-        # Not only the newest feedback entry: every rejection that fits the window is kept.
-        assert all(f"fix-{number}" in fourth for number in (1, 2, 3))
-        assert service_module.count_tokens(fourth) <= 3600 - 1000 - 500
-    finally:
+        gate.set()
         await service.shutdown()
 
 
@@ -962,7 +1003,7 @@ async def test_rejection_feedback_and_earlier_attempts_reach_the_next_attempt(ha
 
     def translator(record):
         translator_calls.append(record)
-        return _translate(_translated_part(record, suffix=f"(v{len(translator_calls)})"))
+        return _translate(_translated_part(record, start=1, end=2, suffix=f"(v{len(translator_calls)})"))
 
     def validator(record):
         validator_calls.append(record)
@@ -978,19 +1019,22 @@ async def test_rejection_feedback_and_earlier_attempts_reach_the_next_attempt(ha
         assert status["status"] == "complete"
         assert len(translator_calls) == 9
         eighth = _all_text(translator_calls[7])
-        # The accepted attempt is always shown; rejected ones are the newest five whole entries.
-        assert "[Attempt 1] Accepted" in eighth
+        # The translator sees the newest five rejections; accepted text is in the translation itself.
         assert "fix-2" not in eighth
         assert all(f"fix-{number}" in eighth for number in range(3, 8))
-        assert _attempt_numbers(translator_calls[7]) == [1, 3, 4, 5, 6, 7]
-        # The validator sees the newest three earlier feedback entries and the accepted attempt.
+        assert _attempt_numbers(translator_calls[7]) == [3, 4, 5, 6, 7]
+        assert _translation_units(translator_calls[7])[2].endswith("(v1)")
+        # The validator sees the newest three earlier feedback entries and the current text.
         eighth_validation = _all_text(validator_calls[7])
         assert "fix-4" not in eighth_validation
         assert all(f"fix-{number}" in eighth_validation for number in (5, 6, 7))
-        assert "ACCEPTED TRANSLATION OF THIS PART\n[Attempt 1]" in eighth_validation
-        # Three accepted attempts finalize the part with the latest one.
-        finalized = harness.events_named("translation_part_finalized")[0]
-        assert (finalized["reason"], finalized["final_attempt"]) == ("three_accepted", 9)
+        assert (
+            "ACCEPTED TRANSLATION (current text of units translated again)\n"
+            f"<<U1>> {MASKED_FIRST} (v1)\n<<U2>> Second paragraph about the results. (v1)"
+        ) in eighth_validation
+        # Three accepted attempts finish both units with the latest text.
+        [finalized] = harness.events_named("translation_part_finalized")
+        assert (finalized["round_index"], finalized["accepted_count"], finalized["keep_count"]) == (9, 3, 0)
         assert status["parts"]["content"].endswith("results. (v9)")
         usage = service.status_snapshot()["usage"]
         assert (usage["accepted_attempts"], usage["rejected_attempts"]) == (3, 6)
@@ -1006,8 +1050,8 @@ async def test_a_fresh_rejection_of_a_disputed_attempt_is_the_newest_feedback(ha
 
     def translator(record):
         translator_calls.append(record)
-        if _task(record)["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
+        if _task(record)["kind"] == "complete":
+            return _keep()
         if len(translator_calls) == 7:
             return _keep([1], notes="Attempt 1 uses the standard term.")
         return _translate(_translated_part(record, suffix=f"(v{len(translator_calls)})"))
@@ -1029,12 +1073,15 @@ async def test_a_fresh_rejection_of_a_disputed_attempt_is_the_newest_feedback(ha
         # and the newest five rejections are attempts 3-6 and 1.
         assert _attempt_numbers(eighth) == [3, 4, 5, 6, 7, 1]
         section = _attempts_section(eighth)
-        assert "[Attempt 7] Kept earlier attempts 1\nTranslator notes: Attempt 1 uses the standard term." in section
+        assert (
+            "[Attempt 7] Asked the validator to judge attempts 1 again\n"
+            "Translator notes: Attempt 1 uses the standard term."
+        ) in section
         assert section.endswith("Feedback: dispute-rejected")
         assert "[Attempt 1] Rejected by the validator (judged again)" in section
         assert "fix-2" not in section
         # The validator's earlier feedback follows the same order: the newest three are 5, 6, and 1.
-        earlier = _all_text(validator_calls[7]).split("EARLIER FEEDBACK ON THIS PART (newest last)\n", 1)[1]
+        earlier = _all_text(validator_calls[7]).split("EARLIER FEEDBACK (newest last)\n", 1)[1]
         earlier = earlier.split("\n\nSOURCE DOCUMENT", 1)[0]
         assert re.findall(r"\[Attempt (\d+)\]", earlier) == ["5", "6", "1"]
         assert earlier.endswith("Feedback: dispute-rejected")
@@ -1042,82 +1089,153 @@ async def test_a_fresh_rejection_of_a_disputed_attempt_is_the_newest_feedback(ha
         await service.shutdown()
 
 
-async def test_three_accepted_attempts_finalize_with_the_latest(harness):
+async def test_three_accepted_attempts_finish_their_units_with_the_latest_text(harness):
     service = await harness.start(_settings())
     calls: List[int] = []
 
     def translator(record):
         calls.append(1)
-        return _translate(_translated_part(record, suffix=f"(take {len(calls)})"))
+        return _translate(_translated_part(record, start=1, end=2, suffix=f"(take {len(calls)})"))
 
     harness.fake.translator = translator
     try:
         status = await register_and_complete(service)
-        assert len(harness.fake.translator_calls()) == 3
+        translations = harness.fake.translator_calls()
+        assert len(translations) == 3
         assert len(harness.fake.validator_calls()) == 3
-        assert [_task(call)["kind"] for call in harness.fake.translator_calls()] == ["first", "locked", "locked"]
-        # Follow-up attempts are judged against the accepted translation.
-        assert "Improvement: these units already have an accepted translation" in _all_text(
+        assert [_task(call)["kind"] for call in translations] == ["translate", "complete", "complete"]
+        # Units translated again are judged against their current text.
+        assert "- Improvement: the units shown under ACCEPTED TRANSLATION" in _all_text(
             harness.fake.validator_calls()[1]
         )
         assert "Improvement:" not in _all_text(harness.fake.validator_calls()[0])
         assert status["parts"]["content"].endswith("results. (take 3)")
-        finalized = harness.events_named("translation_part_finalized")[0]
-        assert (finalized["reason"], finalized["final_attempt"], finalized["accepted_count"]) == (
-            "three_accepted", 3, 3,
-        )
+        [finalized] = harness.events_named("translation_part_finalized")
+        assert (finalized["finalized_units"], finalized["accepted_count"]) == (2, 3)
     finally:
         await service.shutdown()
 
 
-async def test_one_accepted_attempt_and_two_keeps_finalize_with_the_named_attempt(harness):
+async def test_one_accepted_attempt_and_two_keeps_finish_the_document(harness):
     service = await harness.start(_settings())
     try:
         status = await register_and_complete(service)
-        assert [_task(call)["kind"] for call in harness.fake.translator_calls()] == ["first", "locked", "locked"]
-        # Keeps are refusals: the validator judged only the first attempt.
+        assert [_task(call)["kind"] for call in harness.fake.translator_calls()] == [
+            "translate", "complete", "complete",
+        ]
+        # A keep confirms the translation; the validator judged only the first attempt.
         assert len(harness.fake.validator_calls()) == 1
         kept = harness.events_named("translation_attempt_kept")
-        assert [(event["keep_attempts"], event["keep_streak"], event["dispute"]) for event in kept] == [
-            ([1], 1, False),
-            ([1], 2, False),
+        assert [(event["keep_attempts"], event["keep_count"], event["dispute"]) for event in kept] == [
+            ([], 1, False),
+            ([], 2, False),
         ]
-        finalized = harness.events_named("translation_part_finalized")[0]
-        assert (finalized["reason"], finalized["final_attempt"]) == ("kept_twice", 1)
+        assert all((event["part_start"], event["part_end"]) == (1, 2) for event in kept)
         assert status["parts"]["content"].endswith("results. (es)")
     finally:
         await service.shutdown()
 
 
-async def test_a_translate_or_dispute_between_keeps_resets_the_streak(harness):
+async def test_each_unit_is_confirmed_on_its_own(harness):
+    """An improvement confirms the units it covers and never undoes other confirmations."""
     service = await harness.start(_settings())
-    script = ["translate", "translate", "keep1", "keep2", "keep1", "translate", "keep1", "keep1"]
+    calls: List[Dict[str, Any]] = []
+    counts: List[Dict[str, int]] = []
+
+    def translator(record):
+        calls.append(record)
+        state = _job_state(service, service._doc_by_key["paper:test:p1"])
+        counts.append(dict(state["confirmed"]) if state else {})
+        step = len(calls)
+        if step == 1:
+            return _translate(_translated_part(record))
+        if step == 2:
+            return _keep()
+        if step in (3, 4):
+            return _translate(_translated_part(record, start=2, end=2, suffix=f"(take {step})"))
+        return _keep()
+
+    harness.fake.translator = translator
+    harness.fake.validator = lambda record: _decisions(_judged(record), accept=_judged(record) != [3])
+    try:
+        status = await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        assert counts == [
+            {},
+            {"0": 1, "1": 1, "2": 1},
+            {"0": 2, "1": 2, "2": 2},
+            {"0": 2, "1": 2, "2": 2},  # A rejection takes nothing away.
+            {"0": 2, "1": 3, "2": 2},
+        ]
+        finalized = harness.events_named("translation_part_finalized")
+        assert [event["finalized_units"] for event in finalized] == [1, 2]
+        assert "Beta paragraph text. (take 4)" in status["parts"]["content"]
+    finally:
+        await service.shutdown()
+
+
+async def test_a_finished_unit_can_still_be_improved(harness):
+    service = await harness.start(_settings())
     calls: List[int] = []
 
     def translator(record):
-        step = script[len(calls)]
         calls.append(1)
-        if step == "translate":
-            return _translate(_translated_part(record, suffix=f"(take {len(calls)})"))
-        return _keep([int(step[-1])], notes="Attempt 2 is correct." if step == "keep2" else "")
-
-    def validator(record):
-        number = _judged(record)[0]
-        return _decisions(_judged(record), accept=number == 1, feedback=f"fix-{number}")
+        step = len(calls)
+        if step <= 3:
+            # U1 is finished here, long before the rest is translated.
+            return _translate(_translated_part(record, start=1, end=step, suffix=f"(take {step})"))
+        if step == 4:
+            return _translate(_translated_part(record, start=1, end=1, suffix="(better)"))
+        return _keep()
 
     harness.fake.translator = translator
-    harness.fake.validator = validator
     try:
-        await register_and_complete(service)
-        assert len(calls) == len(script)
-        streaks = [event["keep_streak"] for event in harness.events_named("translation_attempt_kept")]
-        # keep1 -> 1, dispute of 2 -> 0, keep1 -> 1, (translate resets), keep1 -> 1, keep1 -> 2.
-        assert streaks == [1, 0, 1, 1, 2]
-        assert [event["dispute"] for event in harness.events_named("translation_attempt_kept")] == [
-            False, True, False, False, False,
+        status = await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        assert status["parts"]["content"] == (
+            "Alpha paragraph text. (better)\n\nBeta paragraph text. (take 3)\n\nGamma paragraph text. (take 3)"
+        )
+        # The cross-document cache follows the improvement.
+        doc = service._docs[status["doc_hash"]]
+        cached = translation_store.get_translations([doc.views[0].source_hash], "es")
+        assert cached[doc.views[0].source_hash] == "Alpha paragraph text. (better)"
+    finally:
+        await service.shutdown()
+
+
+async def test_an_attempt_may_only_make_edits_once_everything_is_translated(harness):
+    service = await harness.start(_settings())
+    edits = [
+        {"unit": 1, "find": "Alpha", "replace": "ALFA"},
+        {"unit": 3, "find": "Gamma", "replace": "GAMA"},
+    ]
+    calls: List[int] = []
+
+    def translator(record):
+        calls.append(1)
+        if len(calls) == 1:
+            return _translate(_translated_part(record, end=2))
+        if len(calls) == 2:
+            return _translate({}, edits=edits[:1])
+        if len(calls) == 3:
+            return _translate(_translated_part(record))
+        if len(calls) == 4:
+            return _translate({}, edits=edits)
+        return _keep()
+
+    harness.fake.translator = translator
+    try:
+        status = await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        [check] = harness.events_named("translation_attempt_check_failed")
+        assert check["round_index"] == 2
+        assert check["problems"][0].startswith("Your response only makes edits, but U3 has no translation yet.")
+        accepted = harness.events_named("translation_attempt_accepted")
+        assert [(event["part_start"], event["part_end"], event["edit_count"]) for event in accepted] == [
+            (1, 2, 0), (3, 3, 0), (1, 3, 2),
         ]
-        finalized = harness.events_named("translation_part_finalized")[0]
-        assert (finalized["reason"], finalized["final_attempt"]) == ("kept_twice", 1)
+        # Edits change text without confirming a unit, so two keeps are still needed.
+        assert len(harness.events_named("translation_attempt_kept")) == 2
+        assert status["parts"]["content"] == (
+            "ALFA paragraph text. (es)\n\nBeta paragraph text. (es)\n\nGAMA paragraph text. (es)"
+        )
     finally:
         await service.shutdown()
 
@@ -1133,7 +1251,7 @@ async def test_keeping_a_rejected_attempt_asks_the_validator_to_judge_it_again(h
             return _translate(_translated_part(record))
         if len(translator_calls) == 2:
             return _keep([1], notes="The term is the standard rendering in Spanish.")
-        return _keep(_accepted_numbers(record)[-1:])
+        return _keep()
 
     def validator(record):
         validator_calls.append(record)
@@ -1150,86 +1268,100 @@ async def test_keeping_a_rejected_attempt_asks_the_validator_to_judge_it_again(h
         assert _judged(validator_calls[1]) == [1]
         assert "Earlier feedback on this attempt: Use a different term for results." in rejudge
         assert "Translator notes on resubmission: The term is the standard rendering in Spanish." in rejudge
-        # The re-judged attempt was accepted, locked the part, and was then kept twice.
-        assert _task(translator_calls[2])["kind"] == "locked"
+        # The re-judged attempt was accepted, entered the translation, and was then kept twice.
+        assert _task(translator_calls[2])["kind"] == "complete"
         accepted = harness.events_named("translation_attempt_accepted")
         assert [event["rejudged"] for event in accepted] == [True]
         assert accepted[0]["candidate_id"].endswith(":attempt1:rejudge2")
-        finalized = harness.events_named("translation_part_finalized")[0]
-        assert (finalized["reason"], finalized["final_attempt"]) == ("kept_twice", 1)
+        kept = harness.events_named("translation_attempt_kept")
+        assert [(event["dispute"], event["keep_attempts"]) for event in kept] == [(True, [1]), (False, []), (False, [])]
     finally:
         await service.shutdown()
 
 
-async def test_a_dispute_naming_attempts_over_different_units_fails_the_automatic_checks(harness):
+async def test_a_dispute_may_name_attempts_over_different_units(harness):
     service = await harness.start(_settings())
     calls: List[Dict[str, Any]] = []
 
     def translator(record):
         calls.append(record)
         if len(calls) == 1:
-            return _translate(_translated_part(record))  # U1-U3
+            return _translate(_translated_part(record, start=1, end=3))
         if len(calls) == 2:
-            return _translate(_translated_part(record, suffix="(b)", end=2))  # U1-U2
+            return _translate(_translated_part(record, start=2, end=2, suffix="(b)"))
         if len(calls) == 3:
             return _keep([1, 2], notes="Both are correct.")
-        if _task(record)["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        return _translate(_translated_part(record, suffix="(c)"))
+        return _keep()
 
     def validator(record):
-        return _decisions(_judged(record), accept=_judged(record)[0] > 2, feedback="Too literal.")
+        return _decisions(_judged(record), accept=len(_judged(record)) == 2, feedback="Too literal.")
 
     harness.fake.translator = translator
     harness.fake.validator = validator
     try:
+        status = await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        assert harness.events_named("translation_attempt_check_failed") == []
+        assert [_judged(call) for call in harness.fake.validator_calls()] == [[1], [2], [1, 2]]
+        dispute = harness.events_named("translation_attempt_kept")[0]
+        assert (dispute["part_start"], dispute["part_end"], dispute["dispute"]) == (1, 3, True)
+        # They apply in the order named, so the later one wins where they overlap.
+        assert status["parts"]["content"] == (
+            "Alpha paragraph text. (es)\n\nBeta paragraph text. (b)\n\nGamma paragraph text. (es)"
+        )
+    finally:
+        await service.shutdown()
+
+
+async def test_only_attempts_that_can_be_judged_again_are_offered_for_a_dispute(harness):
+    service = await harness.start(_settings())
+    calls: List[Dict[str, Any]] = []
+
+    def translator(record):
+        calls.append(record)
+        if len(calls) == 1:
+            return _translate(_translated_part(record, end=1, suffix="(a)"))
+        if len(calls) == 2:
+            return _translate(_translated_part(record, end=2))
+        return _translate_ok(record)
+
+    harness.fake.translator = translator
+    harness.fake.validator = lambda record: _decisions(_judged(record), accept=_judged(record) != [1])
+    try:
         await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
-        [check] = harness.events_named("translation_attempt_check_failed")
-        assert check["round_index"] == 3
-        assert any("cover different units" in problem for problem in check["problems"])
-        assert [1, 2] not in [_judged(call) for call in harness.fake.validator_calls()]
-        assert "[Attempt 3] Failed the automatic checks" in _all_text(calls[3])
+        offer = "If you are confident that rejected attempt 1 is correct"
+        assert offer in _all_text(calls[1])
+        # U1 has a translation now while U3 has none, so attempt 1 alone could not be judged.
+        assert offer not in _all_text(calls[2]) and "[Attempt 1]" in _attempts_section(calls[2])
+        # Once everything is translated it can be disputed again.
+        assert offer in _all_text(calls[3])
     finally:
         await service.shutdown()
 
 
 async def test_a_dispute_checks_each_named_attempt_after_the_edits_before_it(harness):
     service = await harness.start(_settings())
-    script = ["a", "b", "keep12", "keep1"]
     edits = {"a": {"unit": 1, "find": "Alpha", "replace": "ALFA"}, "b": {"unit": 1, "find": "Alpha", "replace": "ALPHA"}}
-
-    def translator(record):
-        task = _task(record)
-        units = _translated_part(record, end=task["start"])
-        if task["start"] == 1 or task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:]) if task["kind"] == "locked" else _translate(units)
-        step = script.pop(0)
-        if step == "keep12":
-            return _keep([1, 2], notes="Both are fine.")
-        if step == "keep1":
-            return _keep([1], notes="Attempt 1 is fine.")
-        return _translate(_translated_part(record, suffix=f"({step})", end=2), edits=[edits[step]])
+    harness.fake.translator = _part_two_translator([("a", [edits["a"]]), ("b", [edits["b"]]), [2, 3], [2]])
 
     def validator(record):
-        # Both edited attempts are rejected at first; attempt 1 is accepted when disputed.
+        # Both edited attempts are rejected at first; attempt 2 is accepted when disputed.
         judge = _judge_section(record)
         accept = '"Alpha" -> "AL' not in judge or "Translator notes on resubmission" in judge
         return _decisions(_judged(record), accept=accept, feedback="Too literal.")
 
-    harness.fake.translator = translator
     harness.fake.validator = validator
     try:
-        status = await register_and_complete(service, _doc(text="Alpha paragraph text.\n\nBeta paragraph text."))
-        # Attempt 2's different edit no longer matches once attempt 1's edit applies, so the pair
+        status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
+        # Attempt 3's different edit no longer matches once attempt 2's edit applies, so the pair
         # cannot be judged.
         [check] = harness.events_named("translation_attempt_check_failed")
-        assert check["round_index"] == 3
+        assert check["round_index"] == 4
         assert check["problems"][0].startswith(
-            "Attempt 2 cannot be judged again as it is after the edits of attempt(s) 1: Edit 1 (U1)"
+            "Attempt 3 cannot be judged again as it is after attempt(s) 2: Edit 1 (U1)"
         )
-        assert [1, 2] not in [_judged(call) for call in harness.fake.validator_calls()]
+        assert [2, 3] not in [_judged(call) for call in harness.fake.validator_calls()]
         accepted = [event for event in harness.events_named("translation_attempt_accepted") if event["part_start"] == 2]
-        assert [(event["attempt_number"], event["edit_count"]) for event in accepted] == [(1, 1)]
+        assert [(event["attempt_number"], event["edit_count"]) for event in accepted] == [(2, 1)]
         assert status["parts"]["content"] == "ALFA paragraph text. (es)\n\nBeta paragraph text. (a)"
     finally:
         await service.shutdown()
@@ -1238,19 +1370,8 @@ async def test_a_dispute_checks_each_named_attempt_after_the_edits_before_it(har
 @pytest.mark.parametrize("replace", ["ALFA", "Alpha prime"])
 async def test_disputing_rejected_attempts_that_share_an_edit_judges_them_and_applies_it_once(harness, replace):
     service = await harness.start(_settings())
-    script = ["a", "b", "keep12"]
     edit = {"unit": 1, "find": "Alpha", "replace": replace}
-
-    def translator(record):
-        task = _task(record)
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        if task["start"] == 1:
-            return _translate(_translated_part(record, end=1))
-        step = script.pop(0)
-        if step == "keep12":
-            return _keep([1, 2], notes="Both are correct.")
-        return _translate(_translated_part(record, suffix=f"({step})", end=2), edits=[edit])
+    harness.fake.translator = _part_two_translator([("a", [edit]), ("b", [edit]), [2, 3]])
 
     def validator(record):
         # Both edited attempts are rejected at first and accepted when disputed together.
@@ -1258,14 +1379,13 @@ async def test_disputing_rejected_attempts_that_share_an_edit_judges_them_and_ap
         accept = '"Alpha" -> "' not in judge or "Translator notes on resubmission" in judge
         return _decisions(_judged(record), accept=accept, feedback="Too literal.")
 
-    harness.fake.translator = translator
     harness.fake.validator = validator
     try:
-        status = await register_and_complete(service, _doc(text="Alpha paragraph text.\n\nBeta paragraph text."))
+        status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
         assert harness.events_named("translation_attempt_check_failed") == []
-        assert [1, 2] in [_judged(call) for call in harness.fake.validator_calls()]
+        assert [2, 3] in [_judged(call) for call in harness.fake.validator_calls()]
         accepted = [event for event in harness.events_named("translation_attempt_accepted") if event["part_start"] == 2]
-        assert [(event["attempt_number"], event["edit_count"]) for event in accepted] == [(1, 1), (2, 1)]
+        assert [(event["attempt_number"], event["edit_count"]) for event in accepted] == [(2, 1), (3, 1)]
         assert status["parts"]["content"] == f"{replace} paragraph text. (es)\n\nBeta paragraph text. (b)"
     finally:
         await service.shutdown()
@@ -1274,28 +1394,14 @@ async def test_disputing_rejected_attempts_that_share_an_edit_judges_them_and_ap
 @pytest.mark.parametrize("replace", ["ALFA", "Alpha prime"])
 async def test_a_follow_up_repeating_an_accepted_edit_applies_it_once(harness, replace):
     service = await harness.start(_settings())
-    script = ["a", "b"]
     edit = {"unit": 1, "find": "Alpha", "replace": replace}
-
-    def translator(record):
-        task = _task(record)
-        if task["start"] == 1:
-            return _keep(_accepted_numbers(record)[-1:]) if task["kind"] == "locked" else _translate(
-                _translated_part(record, end=1)
-            )
-        if script:
-            step = script.pop(0)
-            return _translate(_translated_part(record, suffix=f"({step})", end=2), edits=[edit])
-        return _keep(_accepted_numbers(record)[-1:])
-
-    harness.fake.validator = _accept_all
-    harness.fake.translator = translator
+    harness.fake.translator = _part_two_translator([("a", [edit]), ("b", [edit])])
     try:
-        status = await register_and_complete(service, _doc(text="Alpha paragraph text.\n\nBeta paragraph text."))
+        status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
         assert harness.events_named("translation_attempt_check_failed") == []
         accepted = [event for event in harness.events_named("translation_attempt_accepted") if event["part_start"] == 2]
         # The follow-up copied the accepted edit; it is already in the translation, so it is left out.
-        assert [(event["attempt_number"], event["edit_count"]) for event in accepted] == [(1, 1), (2, 0)]
+        assert [(event["attempt_number"], event["edit_count"]) for event in accepted] == [(2, 1), (3, 0)]
         assert status["parts"]["content"] == f"{replace} paragraph text. (es)\n\nBeta paragraph text. (b)"
     finally:
         await service.shutdown()
@@ -1306,81 +1412,22 @@ async def test_disputing_an_attempt_that_shares_an_accepted_edit_judges_it_and_a
     harness, replace
 ):
     service = await harness.start(_settings())
-    script = ["a", "b", "keep1"]
     edit = {"unit": 1, "find": "Alpha", "replace": replace}
-
-    def translator(record):
-        task = _task(record)
-        if task["start"] == 1:
-            return _keep(_accepted_numbers(record)[-1:]) if task["kind"] == "locked" else _translate(
-                _translated_part(record, end=1)
-            )
-        if script:
-            step = script.pop(0)
-            if step == "keep1":
-                return _keep([1], notes="Attempt 1 is correct.")
-            return _translate(_translated_part(record, suffix=f"({step})", end=2), edits=[edit])
-        return _keep(_accepted_numbers(record)[-1:])
+    harness.fake.translator = _part_two_translator([("a", [edit]), ("b", [edit]), [2]])
 
     def validator(record):
-        # Attempt 1 is rejected at first and accepted when disputed; attempt 2 is accepted.
+        # Attempt 2 is rejected at first and accepted when disputed; attempt 3 is accepted.
         judge = _judge_section(record)
         accept = "(a)" not in judge or "Translator notes on resubmission" in judge
         return _decisions(_judged(record), accept=accept, feedback="Too literal.")
 
-    harness.fake.translator = translator
     harness.fake.validator = validator
     try:
-        status = await register_and_complete(service, _doc(text="Alpha paragraph text.\n\nBeta paragraph text."))
+        status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
         assert harness.events_named("translation_attempt_check_failed") == []
-        rejudged = [event for event in harness.events_named("translation_attempt_accepted") if event["rejudged"]]
-        assert [(event["attempt_number"], event["edit_count"]) for event in rejudged] == [(1, 1)]
+        [rejudged] = [event for event in harness.events_named("translation_attempt_accepted") if event["rejudged"]]
+        assert (rejudged["attempt_number"], rejudged["edit_count"]) == (2, 1)
         assert status["parts"]["content"].split("\n\n")[0] == f"{replace} paragraph text. (es)"
-    finally:
-        await service.shutdown()
-
-
-async def test_a_dispute_is_judged_when_its_edit_is_outside_the_translator_window(harness):
-    _seed_final_translations(WINDOW_TEXT, 54)
-    service = await harness.start(_settings())
-    narrowed = asyncio.Event()
-    calls: List[Dict[str, Any]] = []
-    disputes: List[Dict[str, Any]] = []
-
-    async def translator(record):
-        calls.append(record)
-        task = _task(record)
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        if task["start"] != 55:
-            return _translate(_translated_part(record, end=task["start"]))
-        if not _attempts_section(record):
-            edits = [{"unit": 1, "find": "number 1 discusses", "replace": "número 1 discusses"}]
-            return _translate(_translated_part(record, end=55), edits=edits)
-        await narrowed.wait()
-        disputes.append(record)
-        return _keep([1], notes="The edit to U1 is correct.")
-
-    def validator(record):
-        judge = _judge_section(record)
-        accept = "número" not in judge or "Translator notes on resubmission" in judge
-        return _decisions(_judged(record), accept=accept, feedback="Keep U1 as it is.")
-
-    harness.fake.translator = translator
-    harness.fake.validator = validator
-    try:
-        row = (await service.register_documents("es", True, [_doc(text=WINDOW_TEXT)]))[0]
-        await wait_until(lambda: bool(harness.events_named("translation_attempt_rejected")))
-        # The translator's context shrinks, so its window no longer shows U1.
-        await service.update_settings(_settings(translator=_role("small", context_window=3200, max_output_tokens=1000)))
-        narrowed.set()
-        await wait_until(lambda: _complete(service, row["doc_hash"]))
-        assert 1 not in _translation_units(disputes[-1])
-        assert harness.events_named("translation_attempt_check_failed") == []
-        rejudged = [event for event in harness.events_named("translation_attempt_accepted") if event["rejudged"]]
-        assert [event["attempt_number"] for event in rejudged] == [1]
-        status = await lookup_status(service, row["doc_hash"])
-        assert status["parts"]["content"].startswith("Paragraph número 1 discusses")
     finally:
         await service.shutdown()
 
@@ -1389,48 +1436,44 @@ TWO_PARAGRAPHS = "Alpha paragraph text.\n\nBeta paragraph text."
 
 
 def _part_two_translator(steps: List[Any]) -> Callable[[Dict[str, Any]], Dict[str, Any]]:
-    """U1 translates and is kept; part U2 follows ``steps``, then keeps its newest accepted attempt.
+    """Attempt 1 translates U1; the next attempts follow ``steps`` for U2, then everything is kept.
 
-    A step is ``(suffix, edits)`` for a translate response, or a list of attempt numbers to keep.
+    A step is ``(suffix, edits)`` for a translate response, or a list of attempt numbers to dispute.
     """
     script = list(steps)
+    calls: List[int] = []
 
     def translator(record):
-        task = _task(record)
-        if task["start"] == 1:
-            return _keep(_accepted_numbers(record)[-1:]) if task["kind"] == "locked" else _translate(
-                _translated_part(record, end=1)
-            )
+        calls.append(1)
+        if len(calls) == 1:
+            return _translate(_translated_part(record, start=1, end=1))
         if not script:
-            return _keep(_accepted_numbers(record)[-1:])
+            return _keep()
         step = script.pop(0)
         if isinstance(step, list):
-            return _keep(step, notes="Attempt 1 is correct.")
+            return _keep(step, notes="The named attempts are correct.")
         suffix, edits = step
-        return _translate(_translated_part(record, suffix=f"({suffix})", end=2), edits=edits)
+        return _translate(_translated_part(record, suffix=f"({suffix})", start=2, end=2), edits=edits)
 
     return translator
 
 
-async def test_resubmitting_an_accepted_attempt_whose_edits_were_partly_superseded_keeps_it(harness):
+async def test_giving_the_current_text_again_with_old_edits_is_judged_only_for_what_it_changes(harness):
     service = await harness.start(_settings())
     first = [
         {"unit": 1, "find": "Alpha", "replace": "ALFA"},
         {"unit": 1, "find": "text.", "replace": "texto."},
     ]
     harness.fake.translator = _part_two_translator(
-        [("a", first), ("b", [{"unit": 1, "find": "ALFA", "replace": "ALEPH"}]), ("a", first), [1]]
+        [("a", first), ("b", [{"unit": 1, "find": "ALFA", "replace": "ALEPH"}]), ("c", first[1:])]
     )
-    harness.fake.validator = _accept_all
     try:
         status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
         assert harness.events_named("translation_attempt_check_failed") == []
-        kept = [event for event in harness.events_named("translation_attempt_kept") if event["part_start"] == 2]
-        # The verbatim resubmission of attempt 1 is a keep of it, not a new attempt that fails its checks.
-        assert [event["keep_attempts"] for event in kept] == [[1], [1]]
-        finalized = harness.events_named("translation_part_finalized")[-1]
-        assert (finalized["reason"], finalized["final_attempt"]) == ("kept_twice", 1)
-        assert status["parts"]["content"] == "ALEPH paragraph texto. (es)\n\nBeta paragraph text. (a)"
+        accepted = harness.events_named("translation_attempt_accepted")
+        # "texto." is still in the translation, so repeating that edit changes nothing.
+        assert [event["edit_count"] for event in accepted] == [0, 2, 1, 0]
+        assert status["parts"]["content"] == "ALEPH paragraph texto. (es)\n\nBeta paragraph text. (c)"
     finally:
         await service.shutdown()
 
@@ -1449,15 +1492,15 @@ async def test_resubmitting_a_rejected_attempt_whose_edit_was_made_disputes_it_w
     try:
         status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
         assert harness.events_named("translation_attempt_check_failed") == []
-        kept = [event for event in harness.events_named("translation_attempt_kept") if event["part_start"] == 2]
-        # The verbatim resubmission of rejected attempt 1 disputes it.
-        assert (kept[0]["keep_attempts"], kept[0]["dispute"]) == ([1], True)
+        kept = harness.events_named("translation_attempt_kept")
+        # The verbatim resubmission of rejected attempt 2 disputes it.
+        assert (kept[0]["keep_attempts"], kept[0]["dispute"]) == ([2], True)
         [dispute] = [
             call for call in harness.fake.validator_calls()
             if "Translator notes on resubmission" in _judge_section(call)
         ]
-        # Attempt 2 already made the edit, so the validator judges attempt 1 without it.
-        assert _judged(dispute) == [1]
+        # Attempt 3 already made the edit, so the validator judges attempt 2 without it.
+        assert _judged(dispute) == [2]
         assert '"Alpha" -> "ALFA"' not in _judge_section(dispute)
         assert status["parts"]["content"].split("\n\n")[0] == "ALFA paragraph text. (es)"
     finally:
@@ -1488,11 +1531,10 @@ async def test_resubmitting_a_rejected_attempt_whose_edit_was_made_disputes_it_w
 async def test_an_edit_made_again_after_a_later_edit_undid_it_is_applied(harness, edits, expected):
     service = await harness.start(_settings())
     harness.fake.translator = _part_two_translator([("a", [edits[0]]), ("b", [edits[1]]), ("c", [edits[0]])])
-    harness.fake.validator = _accept_all
     try:
         status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
         accepted = [event for event in harness.events_named("translation_attempt_accepted") if event["part_start"] == 2]
-        assert [(event["attempt_number"], event["edit_count"]) for event in accepted] == [(1, 1), (2, 1), (3, 1)]
+        assert [(event["attempt_number"], event["edit_count"]) for event in accepted] == [(2, 1), (3, 1), (4, 1)]
         assert status["parts"]["content"].split("\n\n")[0] == expected
     finally:
         await service.shutdown()
@@ -1510,25 +1552,74 @@ async def test_an_edit_listed_twice_in_one_attempt_applies_once(harness):
         await service.shutdown()
 
 
-async def test_identical_text_counts_as_keeping_the_earlier_attempt(harness):
+async def test_giving_the_current_translation_again_counts_as_keeping_those_units(harness):
     service = await harness.start(_settings())
     calls: List[int] = []
 
     def translator(record):
         calls.append(1)
-        units = _translated_part(record)
-        if len(calls) > 1:
-            units = {number: f"  {text.replace(' ', '  ')}  " for number, text in units.items()}
-        return _translate(units)
+        if len(calls) == 1:
+            return _translate(_translated_part(record))
+        units = _translated_part(record, start=1, end=2 if len(calls) == 2 else 3)
+        return _translate({number: f"  {text.replace(' ', '  ')}  " for number, text in units.items()})
 
     harness.fake.translator = translator
     try:
-        await register_and_complete(service)
-        assert len(calls) == 3
+        await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        # Nothing new to judge; each repeat confirms only the units it covers.
         assert len(harness.fake.validator_calls()) == 1
-        assert [event["keep_attempts"] for event in harness.events_named("translation_attempt_kept")] == [[1], [1]]
-        finalized = harness.events_named("translation_part_finalized")[0]
-        assert finalized["reason"] == "kept_twice"
+        kept = harness.events_named("translation_attempt_kept")
+        assert [(event["part_start"], event["part_end"], event["dispute"]) for event in kept] == [
+            (1, 2, False), (1, 3, False), (1, 3, False),
+        ]
+        assert [event["finalized_units"] for event in harness.events_named("translation_part_finalized")] == [2, 1]
+    finally:
+        await service.shutdown()
+
+
+async def test_repeating_only_finished_units_is_feedback_not_a_keep(harness):
+    service = await harness.start(_settings())
+    calls: List[Dict[str, Any]] = []
+
+    def translator(record):
+        calls.append(record)
+        if len(calls) == 1:
+            return _translate(_translated_part(record))
+        if len(calls) <= 4:
+            # Finishes U1 at the third call; the fourth changes nothing at all.
+            return _translate(_translated_part(record, start=1, end=1))
+        return _keep()
+
+    harness.fake.translator = translator
+    try:
+        await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        [check] = harness.events_named("translation_attempt_check_failed")
+        assert check["round_index"] == 4 and "already finished" in check["problems"][0]
+        assert "already finished" in _attempts_section(calls[4])
+        assert len(harness.events_named("translation_attempt_kept")) == 4
+    finally:
+        await service.shutdown()
+
+
+async def test_repeating_scattered_units_fails_the_consecutive_check(harness):
+    service = await harness.start(_settings())
+    calls: List[int] = []
+
+    def translator(record):
+        calls.append(1)
+        if len(calls) == 1:
+            return _translate(_translated_part(record))
+        if len(calls) == 2:
+            units = _translated_part(record, start=1, end=3)
+            del units[2]
+            return _translate(units)
+        return _keep()
+
+    harness.fake.translator = translator
+    try:
+        await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        [check] = harness.events_named("translation_attempt_check_failed")
+        assert "after U1 comes U2, but your response gives U3" in check["problems"][0]
     finally:
         await service.shutdown()
 
@@ -1539,143 +1630,44 @@ def _judge_section(record: Dict[str, Any]) -> str:
 
 async def test_dropping_a_rejected_edit_is_judged_as_a_new_attempt(harness):
     service = await harness.start(_settings())
-    calls: List[Dict[str, Any]] = []
-
-    def translator(record):
-        calls.append(record)
-        task = _task(record)
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        units = _translated_part(record, end=task["start"])
-        if task == {"kind": "first", "start": 2, "end": 3}:
-            return _translate(units, edits=[{"unit": 1, "find": "Alpha", "replace": "BAD"}])
-        # The retry fixes the rejection by dropping the edit, with the same unit text.
-        return _translate(units)
+    # The retry fixes the rejection by dropping the edit, with the same unit text.
+    harness.fake.translator = _part_two_translator(
+        [("es", [{"unit": 1, "find": "Alpha", "replace": "BAD"}]), ("es", None)]
+    )
 
     def validator(record):
         bad = "BAD" in _judge_section(record)
         return _decisions(_judged(record), accept=not bad, feedback="The edit to U1 is wrong; drop it.")
 
-    harness.fake.translator = translator
     harness.fake.validator = validator
     try:
-        status = await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
+        status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
         part_two = [call for call in harness.fake.validator_calls() if "<<U2>>" in _judge_section(call)]
-        # The edit-free retry was judged as attempt 2 on its own, not as a dispute of attempt 1.
-        assert [(_judged(call), "BAD" in _judge_section(call)) for call in part_two] == [([1], True), ([2], False)]
+        # The edit-free retry was judged as attempt 3 on its own, not as a dispute of attempt 2.
+        assert [(_judged(call), "BAD" in _judge_section(call)) for call in part_two] == [([2], True), ([3], False)]
         assert not any(event["dispute"] for event in harness.events_named("translation_attempt_kept"))
         assert status["parts"]["content"].startswith("Alpha paragraph text. (es)\n\nBeta")
     finally:
         await service.shutdown()
 
 
-async def test_repeating_an_accepted_attempt_without_a_rejected_edit_is_a_refusal(harness):
-    service = await harness.start(_settings())
-    script = ["edit", "plain", "plain"]
-
-    def translator(record):
-        task = _task(record)
-        units = _translated_part(record, end=task["start"])
-        if task["start"] == 1:
-            return _keep(_accepted_numbers(record)[-1:]) if task["kind"] == "locked" else _translate(units)
-        if task["kind"] == "first":
-            return _translate(units)
-        step = script.pop(0)
-        edits = [{"unit": 1, "find": "Alpha", "replace": "BAD"}] if step == "edit" else None
-        return _translate(units, edits=edits)
-
-    def validator(record):
-        bad = "BAD" in _judge_section(record)
-        return _decisions(_judged(record), accept=not bad, feedback="The edit to U1 is wrong.")
-
-    harness.fake.translator = translator
-    harness.fake.validator = validator
-    try:
-        await register_and_complete(service, _doc(text="Alpha paragraph text.\n\nBeta paragraph text."))
-        # 1 = X accepted, 2 = X with an edit rejected, 3 and 4 = X again: refusals keeping 1.
-        kept = [event for event in harness.events_named("translation_attempt_kept") if event["part_start"] == 2]
-        assert [(event["keep_attempts"], event["keep_streak"], event["dispute"]) for event in kept] == [
-            ([1], 1, False),
-            ([1], 2, False),
-        ]
-        finalized = [event for event in harness.events_named("translation_part_finalized") if event["part_start"] == 2]
-        assert (finalized[0]["reason"], finalized[0]["final_attempt"]) == ("kept_twice", 1)
-        assert len([call for call in harness.fake.validator_calls() if "<<U2>>" in _judge_section(call)]) == 2
-    finally:
-        await service.shutdown()
-
-
-async def test_the_first_accepted_attempt_locks_the_range(harness):
-    service = await harness.start(_settings())
-    calls: List[Dict[str, Any]] = []
-
-    def translator(record):
-        calls.append(record)
-        if len(calls) == 1:
-            return _translate(_translated_part(record))  # U1-U3, rejected
-        if len(calls) == 2:
-            return _translate(_translated_part(record, suffix="(b)", end=2))  # U1-U2, accepted
-        if len(calls) == 3:
-            # Tries to grow the locked part again.
-            source = _source_units(record)
-            return _translate({number: f"{source[number]} (c)" for number in (1, 2, 3)})
-        if _task(record)["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        return _translate(_translated_part(record, suffix=f"(take {len(calls)})"))
-
-    def validator(record):
-        return _decisions(_judged(record), accept=_judged(record) != [1], feedback="Too literal.")
-
-    harness.fake.translator = translator
-    harness.fake.validator = validator
-    try:
-        await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
-        assert _task(calls[1]) == {"kind": "retry", "start": 1, "end": 3}
-        assert _task(calls[2]) == {"kind": "locked", "start": 1, "end": 2}
-        check = harness.events_named("translation_attempt_check_failed")
-        assert len(check) == 1 and check[0]["round_index"] == 3
-        assert any("U1 to U2" in problem for problem in check[0]["problems"])
-        finalized = harness.events_named("translation_part_finalized")
-        assert [(event["part_start"], event["part_end"]) for event in finalized] == [(1, 2), (3, 3)]
-        # The check failure was never sent to the validator.
-        assert [3] not in [_judged(call) for call in harness.fake.validator_calls()[:2]]
-    finally:
-        await service.shutdown()
-
-
 async def test_accepted_edits_apply_at_once_and_rejected_ones_change_nothing(harness):
     service = await harness.start(_settings())
-    calls: List[Dict[str, Any]] = []
-
-    def translator(record):
-        calls.append(record)
-        task = _task(record)
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
-        units = _translated_part(record, end=task["start"])
-        if task["start"] == 2:
-            edit = {"unit": 1, "find": "Alpha", "replace": "ALFA" if task["kind"] == "first" else "ALPHA"}
-            return _translate(units, edits=[edit])
-        return _translate(units)
-
-    def validator(record):
-        # The first attempt at U2 (with its edit) is rejected, the second accepted.
-        rejected = "ALFA" in _all_text(record).split("ATTEMPTS TO JUDGE", 1)[1]
-        return _decisions(_judged(record), accept=not rejected, feedback="The edit is wrong.")
-
-    harness.fake.translator = translator
-    harness.fake.validator = validator
+    edit = {"unit": 1, "find": "Alpha", "replace": "ALFA"}
+    harness.fake.translator = _part_two_translator([("a", [edit]), ("b", [{**edit, "replace": "ALPHA"}])])
+    harness.fake.validator = lambda record: _decisions(
+        _judged(record), accept="ALFA" not in _judge_section(record), feedback="The edit is wrong."
+    )
     try:
-        status = await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
-        part_two = [call for call in calls if _task(call)["start"] == 2]
+        status = await register_and_complete(service, _doc(text=TWO_PARAGRAPHS))
+        calls = harness.fake.translator_calls()
         # After the rejected edit, U1 is unchanged.
-        assert _translation_units(part_two[1])[1] == "Alpha paragraph text. (es)"
+        assert _translation_units(calls[2])[1] == "Alpha paragraph text. (es)"
         # After the accepted edit, the next prompt already shows the corrected U1.
-        assert _translation_units(part_two[2])[1] == "ALPHA paragraph text. (es)"
+        assert _translation_units(calls[3])[1] == "ALPHA paragraph text. (es)"
         assert status["parts"]["content"].startswith("ALPHA paragraph text. (es)\n\nBeta")
         accepted = [event for event in harness.events_named("translation_attempt_accepted") if event["edit_count"]]
         assert len(accepted) == 1
-        # The cross-document cache follows the corrected final.
         doc = service._docs[status["doc_hash"]]
         cached = translation_store.get_translations([doc.views[0].source_hash], "es")
         assert cached[doc.views[0].source_hash] == "ALPHA paragraph text. (es)"
@@ -1720,49 +1712,56 @@ async def test_state_is_persisted_after_every_attempt(harness):
 
     async def translator(record):
         calls.append(1)
-        if len(calls) == 2:
+        if len(calls) == 3:
             await gate.wait()
-        return _translate_ok(record)
+        return _translate(_translated_part(record, start=1, end=2, suffix=f"(v{len(calls)})"))
 
     harness.fake.translator = translator
+    harness.fake.validator = lambda record: _decisions(_judged(record), accept=_judged(record) == [1])
     try:
         row = (await service.register_documents("es", True, [_doc()]))[0]
-        await wait_until(lambda: len(calls) == 2)
+        await wait_until(lambda: len(calls) == 3)
         state = _job_state(service, row["doc_hash"])
-        part = state["part"]
-        assert (part["start"], part["end"], part["locked"]) == (0, 1, True)
-        [record] = part["attempts"]
-        assert (record["number"], record["status"], record["accepted_order"]) == (1, STATUS_ACCEPTED, 1)
-        assert record["units"] == {"0": f"{MASKED_FIRST} (es)", "1": "Second paragraph about the results. (es)"}
-        assert state["finals"] == {}
+        # Accepted text enters the translation; the rejected attempt stays as feedback.
+        assert state["finals"] == {"0": f"{MASKED_FIRST} (v1)", "1": "Second paragraph about the results. (v1)"}
+        assert state["confirmed"] == {"0": 1, "1": 1}
+        assert (state["next_attempt"], state["accepted_count"], state["keep_count"]) == (3, 1, 0)
+        [record] = state["attempts"]
+        assert (record["number"], record["status"], record["feedback"]) == (2, STATUS_REJECTED, "Fix the terminology.")
     finally:
         gate.set()
         await service.shutdown()
 
 
-async def test_a_saved_part_that_meets_the_stop_rule_finalizes_without_calls(harness):
-    plan = build_document_plan(PROFILE_DOCUMENT, [("content", SOURCE_TEXT)])
-    record = {
-        "number": 1, "action": "translate", "units": {"0": f"{MASKED_FIRST} (es)", "1": "Second. (es)"},
-        "edits": [], "keep_attempts": [], "notes": "", "status": STATUS_ACCEPTED, "feedback": "",
-        "reasoning": "ok", "accepted_order": 1,
-    }
-    keep = {**record, "number": 2, "action": "keep", "units": {}, "status": STATUS_KEPT,
-            "keep_attempts": [1], "accepted_order": None, "reasoning": ""}
+async def test_a_part_saved_by_an_older_version_continues(harness):
+    """Work saved while MOTO still translated one locked part at a time is carried over."""
+    plan = build_document_plan(PROFILE_DOCUMENT, [("content", THREE_PARAGRAPHS)])
+    base = {"action": "translate", "edits": [], "keep_attempts": [], "notes": "", "feedback": "", "reasoning": ""}
+    attempts = [
+        {**base, "number": 1, "units": {"1": "Beta bad."}, "status": STATUS_REJECTED, "feedback": "old-fix",
+         "accepted_order": None},
+        {**base, "number": 2, "units": {"1": "Beta paragraph text. (es)"}, "status": STATUS_ACCEPTED,
+         "accepted_order": 1},
+    ]
     state = {
-        "version": 1, "doc_hash": plan.doc_hash, "language_key": "es", "finals": {},
-        "part": {"start": 0, "end": 1, "locked": True, "attempts": [record, keep, {**keep, "number": 3}],
-                 "keep_streak": 2, "truncations": {"translation_submitter": 0, "translation_validator": 0}},
+        "version": 1, "doc_hash": plan.doc_hash, "language_key": "es", "finals": {"0": "Alpha paragraph text. (es)"},
+        "part": {"start": 1, "end": 1, "locked": True, "attempts": attempts, "keep_streak": 0,
+                 "truncations": {"translation_submitter": 0, "translation_validator": 0}},
     }
     service = await harness.start(_settings(paused=True))
     try:
-        row = (await service.register_documents("es", True, [_doc()]))[0]
+        row = (await service.register_documents("es", True, [_doc(text=THREE_PARAGRAPHS)]))[0]
         translation_store.save_job_state(row["doc_hash"], "es", state)
         await service.control("resume")
         await wait_until(lambda: _complete(service, row["doc_hash"]))
-        assert harness.fake.calls == []
+        first = harness.fake.translator_calls()[0]
+        # Both the finished unit and the accepted attempt are in the translation; only U3 is missing.
+        assert _task(first)["untranslated"] == [3]
+        assert _translation_units(first)[2] == "Beta paragraph text. (es)"
+        assert "old-fix" in _attempts_section(first)
+        assert harness.events_named("translation_attempt_accepted")[0]["attempt_number"] == 3
         status = await lookup_status(service, row["doc_hash"])
-        assert status["parts"]["content"] == "First paragraph with math $x^2$ here. (es)\n\nSecond. (es)"
+        assert status["parts"]["content"] == "\n\n".join(f"{unit} (es)" for unit in THREE_PARAGRAPHS.split("\n\n"))
     finally:
         await service.shutdown()
 
@@ -1810,27 +1809,26 @@ async def test_validator_malformed_json_repairs_once_then_retries_the_same_attem
         assert (retries[0]["part_start"], retries[0]["part_end"]) == (1, 2)
         assert (accepted["part_start"], accepted["part_end"]) == (1, 2)
         # One translate attempt, then two keeps; nothing was rejected.
-        assert [_task(call)["kind"] for call in harness.fake.translator_calls()] == ["first", "locked", "locked"]
+        assert [_task(call)["kind"] for call in harness.fake.translator_calls()] == ["translate", "complete", "complete"]
         assert service.status_snapshot()["usage"]["rejected_attempts"] == 0
     finally:
         await service.shutdown()
 
 
 async def test_validator_contract_retry_in_a_dispute_names_the_disputed_attempt_units(harness):
-    """The disputed attempt covers more units than the part's latest attempt."""
+    """The disputed attempt covers more units than the latest attempt."""
     service = await harness.start(_settings())
     translator_calls: List[Dict[str, Any]] = []
     validator_calls: List[Dict[str, Any]] = []
 
     def translator(record):
         translator_calls.append(record)
-        task = _task(record)
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
+        if _task(record)["kind"] == "complete":
+            return _keep()
         if len(translator_calls) == 1:
             return _translate(_translated_part(record))
         if len(translator_calls) == 2:
-            return _translate(_translated_part(record, suffix="(b)", end=task["start"]))
+            return _translate(_translated_part(record, suffix="(b)", end=1))
         return _keep([1], notes="Attempt 1 already uses the standard terms.")
 
     def validator(record):
@@ -1878,77 +1876,170 @@ async def test_translator_invalid_json_after_repair_becomes_automatic_feedback(h
         await service.shutdown()
 
 
-async def test_two_consecutive_translator_truncations_enter_repair(harness):
+@pytest.mark.parametrize("empty", ["", "<think>still thinking</think>"])
+async def test_an_unusable_repair_answer_is_retried_as_a_repair(harness, empty):
     service = await harness.start(_settings())
     calls: List[Dict[str, Any]] = []
 
     def translator(record):
         calls.append(record)
-        return _response('{"action": "translate", "units": [{"unit": 1, "translation": "Primer', finish="length")
+        if len(calls) == 1:
+            return _response("no json at all")
+        if len(calls) == 2:
+            return _response(empty)
+        return _translate_ok(record)
 
     harness.fake.translator = translator
     try:
-        await service.register_documents("es", True, [_doc()])
-        await wait_until(lambda: service.status_snapshot()["state"] == "repair_required")
-        assert len(calls) == 2
-        assert "Your response was cut off at the max output token limit" in _all_text(calls[1])
-        repair = service.status_snapshot()["repair"]
-        assert repair["reason"] == "output_truncated"
-        assert "Raise Max Output Tokens for Translator Submitter" in repair["guidance"]
-        assert harness.fake.validator_calls() == []
+        await register_and_complete(service)
+        assert calls[1]["messages"] == calls[2]["messages"]
+        assert [message["role"] for message in calls[2]["messages"]] == ["user", "assistant", "user"]
+        assert service.status_snapshot()["usage"]["check_failures"] == 0
     finally:
         await service.shutdown()
 
 
-async def test_two_consecutive_validator_truncations_enter_repair(harness):
+async def test_a_document_with_only_unusable_answers_lets_the_others_go_first(harness):
+    """One document whose answers are always cut off must not hold the only job slot."""
     service = await harness.start(_settings())
-    harness.fake.validator = lambda record: _response('{"decisions": [{"attempt": 1', finish="length")
+    broken = {"on": True}
+
+    def translator(record):
+        if broken["on"] and "Broken paper" in _all_text(record):
+            return _response('{"action": "translate"', finish="length")
+        return _translate_ok(record)
+
+    harness.fake.translator = translator
     try:
-        await service.register_documents("es", True, [_doc()])
-        await wait_until(lambda: service.status_snapshot()["state"] == "repair_required")
-        assert len(harness.fake.validator_calls()) == 2
-        repair = service.status_snapshot()["repair"]
-        assert (repair["reason"], repair["role_id"]) == ("output_truncated", "translation_validator")
-        assert len(harness.events_named("translation_validator_contract_retry")) == 1
-        assert harness.events_named("translation_attempt_rejected") == []
+        [stuck, other] = await discover(
+            service, _doc("paper:a", "Broken paper text."), _doc("paper:b", "Another paper text.")
+        )
+        # Both papers rank alike, and the first in line fails; the second still completes.
+        await wait_until(lambda: _complete(service, other))
+        assert not _complete(service, stuck)
+        assert harness.events_named("translation_repair_required") == []
+        # It keeps being tried, with the wait it had already reached.
+        attempts = [
+            wait["payload"]["retry_attempt"] for wait in harness.retry_waits
+            if wait["payload"]["reason"] == "translation_unusable_answer"
+        ]
+        assert attempts == list(range(1, len(attempts) + 1))
+        broken["on"] = False
+        await wait_until(lambda: _complete(service, stuck))
     finally:
+        await service.shutdown()
+
+
+async def test_an_untargeted_document_with_unusable_answers_stops(harness):
+    service = await harness.start(_settings())
+    harness.fake.translator = lambda record: _response("", finish="length")
+    try:
+        await discover(service, _doc("paper:a", "Broken paper text."))
+        await wait_until(lambda: len(harness.fake.calls) >= 5)
+        await discover(service)
+        await wait_until(lambda: not service._jobs)
+        calls = len(harness.fake.calls)
+        await settle(200)
+        assert len(harness.fake.calls) == calls
+    finally:
+        await service.shutdown()
+
+
+async def test_a_stalled_current_run_document_lets_older_work_run_and_then_goes_first_again(harness, monkeypatch):
+    monkeypatch.setattr(system_config, "max_model_concurrency_per_model", 1)
+    monkeypatch.setattr(service_module, "STALLED_SECONDS", 0.3)
+    service = await harness.start(_settings(translate_all=True))
+    broken = {"on": True}
+
+    def translator(record):
+        if broken["on"] and "Broken paper" in _all_text(record):
+            return _response("", finish="length")
+        return _translate(_translated_part(record, suffix=f"(v{len(harness.fake.calls)})"))
+
+    harness.fake.translator = translator
+    # The older document never gets an accepted attempt, so it never ends on its own.
+    harness.fake.validator = lambda record: (
+        _accept_all(record) if "Broken paper" in _all_text(record) else _decisions(_judged(record), accept=False)
+    )
+    try:
+        [current] = await discover(service, _doc("paper:a", "Broken paper text."))
+        [older] = await add_older_outputs(service, _doc("paper:old", "Older paper text."))
+        await wait_until(lambda: bool(harness.events_named("translation_attempt_rejected")))
+        broken["on"] = False
+        # Once its pause is over it gets the slot back at the older document's next attempt.
+        await wait_until(lambda: any(e["doc_hash"] == current for e in harness.events_named("translation_attempt_accepted")))
+        assert not _complete(service, older)
+    finally:
+        await service.shutdown()
+
+
+async def test_the_translate_all_lane_keeps_its_attempt_while_current_work_waits(harness, monkeypatch):
+    monkeypatch.setattr(system_config, "max_model_concurrency_per_model", 3)
+    service = await harness.start(_settings(translate_all=True))
+    gate = asyncio.Event()
+    judged: List[int] = []
+
+    async def translator(record):
+        if "Current paper" in _all_text(record):
+            await gate.wait()
+        return _translate_ok(record)
+
+    def validator(record):
+        judged.append(1)
+        return _response("") if len(judged) <= 2 else _accept_all(record)
+
+    harness.fake.translator = translator
+    harness.fake.validator = validator
+    try:
+        await discover(service, _doc("paper:a", "Current paper one."), _doc("paper:b", "Current paper two."))
+        await add_older_outputs(service, _doc("paper:old", "Older paper text."))
+        await wait_until(lambda: bool(harness.events_named("translation_attempt_accepted")))
+        older = [call for call in harness.fake.translator_calls() if "Older paper" in _all_text(call)]
+        # The empty validator replies were asked again without translating again.
+        assert _task(older[0])["kind"] == "translate" and all(_task(call)["kind"] == "complete" for call in older[1:])
+    finally:
+        gate.set()
         await service.shutdown()
 
 
 @pytest.mark.parametrize("role_id", ["translation_submitter", "translation_validator"])
-async def test_truncation_repair_starts_a_fresh_count_after_retry(harness, role_id):
+@pytest.mark.parametrize("fault", ["empty", "cut_off", "private"])
+async def test_unusable_answers_send_the_same_request_again_and_never_count(harness, role_id, fault):
     service = await harness.start(_settings())
-    truncated = {"left": 3}
-    second = asyncio.Event()
-    calls: List[int] = []
+    answers = {
+        "empty": lambda: _response(""),
+        # Complete JSON, yet cut off at the output limit: still not an answer.
+        "cut_off": lambda: _response(json.dumps({"action": "keep", "keep_attempts": []}), finish="length"),
+        "private": lambda: _response("<think>still thinking about it</think>"),
+    }
+    calls: List[Dict[str, Any]] = []
 
-    async def cut_off(record, answer):
-        calls.append(1)
-        if truncated["left"] == 0:
-            return answer(record)
-        truncated["left"] -= 1
-        if len(calls) == 2:
-            await second.wait()
-        return _response('{"action": "translate", "units": [{"unit": 1, "translation": "Primer', finish="length")
+    def faulty(record, answer):
+        calls.append(record)
+        return answers[fault]() if len(calls) <= 4 else answer(record)
 
     if role_id == "translation_submitter":
-        harness.fake.translator = lambda record: cut_off(record, _translate_ok)
+        harness.fake.translator = lambda record: faulty(record, _translate_ok)
     else:
-        harness.fake.validator = lambda record: cut_off(record, _accept_all)
+        harness.fake.validator = lambda record: faulty(record, _accept_all)
     try:
         row = (await service.register_documents("es", True, [_doc()]))[0]
-        await wait_until(lambda: len(calls) == 2)
-        # The first truncation is saved for both roles.
-        assert _job_state(service, row["doc_hash"])["part"]["truncations"][role_id] == 1
-        second.set()
-        await wait_until(lambda: service.status_snapshot()["state"] == "repair_required")
-        # The second enters repair with the count reset and saved.
-        assert _job_state(service, row["doc_hash"])["part"]["truncations"][role_id] == 0
-        await service.control("retry")
-        # One more truncation after Retry is a fresh first truncation, not a second repair.
         await wait_until(lambda: _complete(service, row["doc_hash"]))
-        assert truncated["left"] == 0
-        assert len(harness.events_named("translation_repair_required")) == 1
+        # Five sends of one identical request, however many failed.
+        assert all(call["messages"] == calls[0]["messages"] for call in calls[1:5])
+        waits = [wait["payload"] for wait in harness.retry_waits]
+        assert [wait["reason"] for wait in waits] == ["translation_unusable_answer"] * 4
+        assert [wait["retry_attempt"] for wait in waits] == [1, 2, 3, 4]
+        assert [wait["retry_after_seconds"] for wait in waits] == [0, 1, 2, 4]
+        assert all(wait["role_id"] == role_id and wait["workflow_mode"] == "translation" for wait in waits)
+        assert "this is not a rejection" in waits[0]["error_summary"]
+        # No attempt number, rejection, check failure, contract retry, or repair came of it.
+        [accepted] = harness.events_named("translation_attempt_accepted")
+        assert accepted["attempt_number"] == 1
+        usage = service.status_snapshot()["usage"]
+        assert (usage["rejected_attempts"], usage["check_failures"]) == (0, 0)
+        assert harness.events_named("translation_validator_contract_retry") == []
+        assert harness.events_named("translation_repair_required") == []
     finally:
         await service.shutdown()
 
@@ -1981,130 +2072,9 @@ async def test_validator_context_too_small_enters_repair_before_judging(harness)
         await service.shutdown()
 
 
-async def test_provider_context_rejection_refits_the_prompt_with_a_window(harness):
-    text = "\n\n".join(
-        f"Paragraph number {index} discusses the lattice structure and its symmetry group in detail."
-        for index in range(1, 61)
-    )
+async def test_a_repair_turn_that_does_not_fit_becomes_feedback(harness):
+    """The repair is always a conversation; it is never merged into one shorter message."""
     service = await harness.start(_settings())
-    calls: List[Dict[str, Any]] = []
-
-    def translator(record):
-        calls.append(record)
-        if len(calls) == 1:
-            return RuntimeError("context_length_exceeded: prompt is too long")
-        return _translate_ok(record)
-
-    harness.fake.translator = translator
-    try:
-        await service.register_documents("es", True, [_doc(text=text)])
-        await wait_until(lambda: len(calls) >= 2)
-        assert "units omitted" not in _all_text(calls[0])
-        assert "units omitted" in _all_text(calls[1])
-        assert service_module.count_tokens(_all_text(calls[1])) < service_module.count_tokens(_all_text(calls[0]))
-        assert service.status_snapshot()["repair"] is None
-    finally:
-        await service.shutdown()
-
-
-def _shed_pending(record: Dict[str, Any]) -> Any:
-    return record["kwargs"].get("_moto_context_shed_pending")
-
-
-async def test_role_without_fallback_skips_the_early_refit(harness, monkeypatch):
-    """Without a local fallback the flag cannot change routing, so no extra fit runs before a call."""
-    service = await harness.start(_settings())
-    calls: List[Dict[str, Any]] = []
-    limits: List[int] = []
-    real_fit = service_module._fit_prompt_sync
-
-    def counting_fit(*args):
-        limits.append(args[-1])
-        return real_fit(*args)
-
-    monkeypatch.setattr(service_module, "_fit_prompt_sync", counting_fit)
-
-    def translator(record):
-        calls.append(record)
-        return _translate_ok(record)
-
-    harness.fake.translator = translator
-    try:
-        await service.register_documents("es", True, [_doc(text="One short paragraph to translate.")])
-        await wait_until(lambda: len(calls) >= 1)
-        assert _shed_pending(calls[0]) is True
-        # Only full-budget fits ran; an early refit would use a smaller limit.
-        assert limits and set(limits) == {limits[0]}
-    finally:
-        await service.shutdown()
-
-
-async def test_translator_marks_context_shed_pending_until_the_smallest_refit(harness):
-    """A call whose rejection would refit smaller says so; the smallest refit does not."""
-    text = "\n\n".join(
-        f"Paragraph number {index} discusses the lattice structure and its symmetry group in detail."
-        for index in range(1, 61)
-    )
-    service = await harness.start(
-        _settings(translator=_role("translator-a", lm_studio_fallback_id="local-fallback"))
-    )
-    calls: List[Dict[str, Any]] = []
-
-    def translator(record):
-        calls.append(record)
-        if _shed_pending(record):
-            return RuntimeError("context_length_exceeded: prompt is too long")
-        return _translate_ok(record)
-
-    harness.fake.translator = translator
-    try:
-        await service.register_documents("es", True, [_doc(text=text)])
-        await wait_until(lambda: any(_shed_pending(call) is False for call in calls))
-        assert _shed_pending(calls[0]) is True
-        first_final = next(index for index, call in enumerate(calls) if _shed_pending(call) is False)
-        assert first_final > 0
-        assert all(_shed_pending(call) is True for call in calls[:first_final])
-        sizes = [service_module.count_tokens(_all_text(call)) for call in calls[: first_final + 1]]
-        assert sizes == sorted(sizes, reverse=True) and len(set(sizes)) == len(sizes)
-        assert service.status_snapshot()["repair"] is None
-    finally:
-        await service.shutdown()
-
-
-async def test_validator_marks_context_shed_pending_until_the_smallest_fit(harness):
-    text = "\n\n".join(
-        f"Paragraph number {index} discusses the lattice structure and its symmetry group in detail."
-        for index in range(1, 61)
-    )
-    service = await harness.start(
-        _settings(validator=_role("validator-model", lm_studio_fallback_id="local-fallback"))
-    )
-    calls: List[Dict[str, Any]] = []
-
-    def validator(record):
-        calls.append(record)
-        if _shed_pending(record):
-            return RuntimeError("context_length_exceeded: prompt is too long")
-        return _accept_all(record)
-
-    harness.fake.validator = validator
-    try:
-        await service.register_documents("es", True, [_doc(text=text)])
-        await wait_until(lambda: any(_shed_pending(call) is False for call in calls))
-        first_final = next(index for index, call in enumerate(calls) if _shed_pending(call) is False)
-        assert first_final > 0
-        assert all(_shed_pending(call) is True for call in calls[:first_final])
-        sizes = [service_module.count_tokens(_all_text(call)) for call in calls[: first_final + 1]]
-        assert sizes == sorted(sizes, reverse=True) and len(set(sizes)) == len(sizes)
-        assert service.status_snapshot()["repair"] is None
-    finally:
-        await service.shutdown()
-
-
-async def test_json_repair_marks_context_shed_pending_only_while_a_later_message_set_fits(harness):
-    service = await harness.start(
-        _settings(translator=_role("translator-a", lm_studio_fallback_id="local-fallback"))
-    )
     calls: List[Dict[str, Any]] = []
 
     def translator(record):
@@ -2113,20 +2083,17 @@ async def test_json_repair_marks_context_shed_pending_only_while_a_later_message
             return _response("no json at all")
         if len(calls) == 2:
             return RuntimeError("context_length_exceeded: prompt is too long")
-        if len(calls) == 3:
-            return _response("still no json")
         return _translate_ok(record)
 
     harness.fake.translator = translator
     try:
         await register_and_complete(service)
-        assert _shed_pending(calls[0]) is False
-        # The conversational repair is rejected for context; the single-message repair follows.
         assert calls[1]["task_id"].endswith("_repair") and len(calls[1]["messages"]) == 3
-        assert _shed_pending(calls[1]) is True
-        assert calls[2]["task_id"].endswith("_repair") and len(calls[2]["messages"]) == 1
-        assert _shed_pending(calls[2]) is False
+        assert not calls[2]["task_id"].endswith("_repair") and len(calls[2]["messages"]) == 1
+        assert "[Attempt 1] Failed the automatic checks" in _attempts_section(calls[2])
         assert service.status_snapshot()["repair"] is None
+        # No optional context is left to shed, so a configured fallback may always be used.
+        assert all("_moto_context_shed_pending" not in call["kwargs"] for call in calls)
     finally:
         await service.shutdown()
 
@@ -2378,7 +2345,7 @@ def _doc_of(record: Dict[str, Any]) -> str:
     return "A" if "Alpha" in _block(record, "SOURCE") else "B"
 
 
-async def test_jobs_yield_after_each_part_so_a_higher_priority_job_runs_next(harness):
+async def test_jobs_yield_after_each_accepted_attempt_so_a_higher_priority_job_runs_next(harness):
     service = await harness.start(_settings())
     gate = asyncio.Event()
     calls: List[Dict[str, Any]] = []
@@ -2397,14 +2364,14 @@ async def test_jobs_yield_after_each_part_so_a_higher_priority_job_runs_next(har
             "es", True, [_doc("brainstorm:b", "A viewed brainstorm about groups.", kind="brainstorm")]
         ))[0]
         assert viewed["queue_position"] == 1
-        # A viewed document never preempts current-run work; it runs at the next part boundary.
+        # A viewed document never preempts current-run work; it runs at the next attempt boundary.
         assert not any(job.yield_requested for job in service._jobs.values())
         gate.set()
         await wait_until(lambda: _complete(service, paper_hash) and _complete(service, viewed["doc_hash"]))
         order = [_doc_of(call) for call in calls]
-        # Part U1 of the paper finishes, then the viewed brainstorm runs before the paper's next part.
-        assert order[:6] == ["A", "A", "A", "B", "B", "B"]
-        assert order[6:] == ["A"] * (len(order) - 6)
+        # The paper's running attempt ends, then the viewed brainstorm runs to its end.
+        assert order[:4] == ["A", "B", "B", "B"]
+        assert order[4:] == ["A"] * (len(order) - 4)
     finally:
         gate.set()
         await service.shutdown()
@@ -2841,7 +2808,7 @@ async def test_turning_batch_translation_off_makes_the_excess_running_jobs_yield
         running_when_judged.append(len(service._jobs))
         return _decisions(_judged(record), accept=False)
 
-    # Every attempt is rejected, so no part ever finalizes on its own.
+    # Every attempt is rejected, so no job ever ends on its own.
     harness.fake.validator = validator
     try:
         rows = await service.register_documents(
@@ -2857,8 +2824,8 @@ async def test_turning_batch_translation_off_makes_the_excess_running_jobs_yield
         # The highest-priority job keeps running; the others wait in line with their attempts saved.
         assert list(service._jobs) == [(rows[0]["doc_hash"], "es")]
         for row in rows[1:3]:
-            part = _job_state(service, row["doc_hash"])["part"]
-            assert any(attempt["status"] == STATUS_REJECTED for attempt in part["attempts"])
+            attempts = _job_state(service, row["doc_hash"])["attempts"]
+            assert any(attempt["status"] == STATUS_REJECTED for attempt in attempts)
         assert [(item["doc_key"], item["position"]) for item in service.status_snapshot()["queue"]] == [
             ("paper:0", 0),
             ("paper:1", 1),
@@ -2914,89 +2881,69 @@ def _views(text: str):
     return plan, tuple(build_unit_views(plan))
 
 
-def _record(number: int, units: Dict[str, str], *, status: str = STATUS_ACCEPTED, order: Optional[int] = 1, edits=()):
+def _record(number: int, units: Dict[str, str], *, status: str = STATUS_REJECTED, edits=(), seq: Optional[int] = None):
     return {
         "number": number, "action": "translate", "units": units, "edits": list(edits), "keep_attempts": [],
-        "notes": "", "status": status, "feedback": "", "reasoning": "",
-        "accepted_order": order if status == STATUS_ACCEPTED else None,
+        "notes": "", "status": status, "feedback": "", "reasoning": "", "seq": number if seq is None else seq,
     }
 
 
-async def test_reconcile_job_state_keeps_matching_finals_and_unchanged_parts():
+async def test_reconcile_job_state_carries_matching_units_and_attempts():
     _old_plan, old_views = _views("Alpha.\n\nBeta.\n\nGamma.\n\nDelta.")
     new_plan, new_views = _views("Alpha.\n\nInserted.\n\nBeta.\n\nGamma.\n\nDelta.")
+    edit = {"occurrence": 0, "find": "Alfa", "replace": "ALFA"}
     old_state = {
-        "version": 1, "doc_hash": "old", "language_key": "es",
-        "finals": {"0": "Alfa.", "1": "Beta (es)."},
-        "part": {
-            "start": 2, "end": 3, "locked": True,
-            "attempts": [
-                _record(1, {"2": "Gama.", "3": "Delta (es)."}, edits=[
-                    {"occurrence": 0, "find": "Alfa", "replace": "ALFA"}
-                ]),
-                {**_record(2, {}, status=STATUS_KEPT), "action": "keep", "keep_attempts": [1]},
-            ],
-            "keep_streak": 1, "truncations": {"translation_submitter": 0, "translation_validator": 0},
-        },
+        **service_module.new_job_state("old", "es"),
+        "finals": {"0": "Alfa.", "1": "Beta (es).", "2": "Gama."},
+        "confirmed": {"0": 3, "1": 2, "2": 1},
+        "attempts": [_record(4, {"2": "Gama x.", "3": "Delta x."}, edits=[edit])],
+        "edits": [{"occurrence": 1, "find": "x", "replace": "Beta"}],
+        "next_attempt": 5, "seq": 4, "accepted_count": 3,
     }
     state = service_module.reconcile_job_state(
         old_state, old_views, new_views, doc_hash=new_plan.doc_hash, language_key="es"
     )
     assert state["doc_hash"] == new_plan.doc_hash and state["language_key"] == "es"
-    assert state["finals"] == {"0": "Alfa.", "2": "Beta (es)."}
-    part = state["part"]
-    assert (part["start"], part["end"], part["keep_streak"]) == (3, 4, 1)
-    assert part["attempts"][0]["units"] == {"3": "Gama.", "4": "Delta (es)."}
-    assert part["attempts"][0]["edits"] == [{"occurrence": 0, "find": "Alfa", "replace": "ALFA"}]
+    assert state["finals"] == {"0": "Alfa.", "2": "Beta (es).", "3": "Gama."}
+    assert state["confirmed"] == {"0": 3, "2": 2, "3": 1}
+    assert state["edits"] == [{"occurrence": 2, "find": "x", "replace": "Beta"}]
+    [attempt] = state["attempts"]
+    assert attempt["units"] == {"3": "Gama x.", "4": "Delta x."} and attempt["edits"] == [edit]
+    assert (state["next_attempt"], state["accepted_count"]) == (5, 3)
 
-    # A part over changed content is dropped; matching finals stay.
+    # A changed unit loses its translation and the attempts that touched it; the rest stays.
     _changed_plan, changed_views = _views("Alpha.\n\nBeta.\n\nGamma changed.\n\nDelta.")
-    dropped = service_module.reconcile_job_state(
+    changed = service_module.reconcile_job_state(
         old_state, old_views, changed_views, doc_hash="new", language_key="es"
     )
-    assert dropped["part"] is None
-    assert dropped["finals"] == {"0": "Alfa.", "1": "Beta (es)."}
+    assert changed["finals"] == {"0": "Alfa.", "1": "Beta (es)."}
+    assert changed["attempts"] == []
 
 
 async def test_reconcile_drops_only_the_attempts_over_changed_units():
     old_plan, old_views = _views("Alpha text.\n\nBeta text.\n\nGamma text.")
     _new_plan, new_views = _views("Alpha text.\n\nBeta text.\n\nGamma text changed.")
-
-    def keep(number, named, seq):
-        return {**_record(number, {}, status=STATUS_KEPT), "action": "keep", "keep_attempts": named, "seq": seq}
-
-    rejected = {**_record(1, {"1": "Beta x.", "2": "Gamma x."}, status=STATUS_REJECTED), "seq": 4}
-    accepted = {**_record(2, {"1": "Beta (es)."}), "seq": 2}
+    first = _record(1, {"1": "Beta x.", "2": "Gamma x."}, seq=4)
+    second = _record(2, {"1": "Beta y."}, seq=6)
     old_state = {
-        "version": 1, "doc_hash": old_plan.doc_hash, "language_key": "es", "finals": {"0": "Alfa."},
-        "part": {
-            "start": 1, "end": 1, "locked": True, "keep_streak": 1, "seq": 5,
-            # Attempt 3 disputed attempt 1, which was rejected again; attempt 4 kept attempt 2.
-            "attempts": [rejected, accepted, keep(3, [1], 3), keep(4, [2], 5)],
-            "truncations": {"translation_submitter": 0, "translation_validator": 0},
-        },
+        **service_module.new_job_state(old_plan.doc_hash, "es"),
+        "finals": {"0": "Alfa."}, "confirmed": {"0": 1},
+        # Attempt 3 disputed attempt 1 and attempt 4 disputed attempt 2; both were rejected again.
+        "attempts": [first, second, _kept(3, [1], 3), _kept(4, [2], 5)],
+        "next_attempt": 5, "seq": 6,
     }
-    # Only the rejected attempt touched the changed unit: it and the keep naming it go, the part stays.
+    # Only attempt 1 touched the changed unit: it goes with the keep that disputed only it.
     state = service_module.reconcile_job_state(old_state, old_views, new_views, doc_hash="new", language_key="es")
-    part = state["part"]
-    assert [record["number"] for record in part["attempts"]] == [2, 4]
-    assert (part["start"], part["end"], part["locked"], part["keep_streak"]) == (1, 1, True, 1)
+    assert [record["number"] for record in state["attempts"]] == [2, 4]
 
     # A rejected attempt whose edit targets a changed unit is dropped too.
-    edited = {**rejected, "units": {"1": "Beta x."}, "edits": [{"occurrence": 0, "find": "Alfa", "replace": "A"}]}
+    edited = {**first, "units": {"1": "Beta x."}, "edits": [{"occurrence": 0, "find": "Alfa", "replace": "A"}]}
     _moved_plan, moved_views = _views("Alpha text changed.\n\nBeta text.\n\nGamma text.")
     moved = service_module.reconcile_job_state(
-        {**old_state, "part": {**old_state["part"], "attempts": [edited, accepted, keep(4, [2], 5)]}},
+        {**old_state, "attempts": [edited, second, _kept(4, [2], 5)]},
         old_views, moved_views, doc_hash="new", language_key="es",
     )
-    assert [record["number"] for record in moved["part"]["attempts"]] == [2, 4]
-
-    # An accepted attempt over a changed unit still drops the whole part.
-    locked_changed = {**old_state, "part": {**old_state["part"], "start": 2, "end": 2,
-                                            "attempts": [{**accepted, "units": {"2": "Gama (es)."}}]}}
-    assert service_module.reconcile_job_state(
-        locked_changed, old_views, new_views, doc_hash="new", language_key="es"
-    )["part"] is None
+    assert [record["number"] for record in moved["attempts"]] == [2, 4]
 
 
 async def test_a_changed_document_keeps_matching_translations(harness):
@@ -3011,8 +2958,7 @@ async def test_a_changed_document_keeps_matching_translations(harness):
         assert row["doc_hash"] != old_hash
         assert (row["status"], row["translated_units"], row["total_units"]) == ("pending", 2, 3)
         await wait_until(lambda: _complete(service, row["doc_hash"]))
-        tasks = [_task(call) for call in harness.fake.translator_calls()]
-        assert {task["start"] for task in tasks} == {2}
+        assert [_task(call)["untranslated"] for call in harness.fake.translator_calls()] == [[2], [], []]
         status = await lookup_status(service, row["doc_hash"])
         assert status["parts"]["content"] == (
             "Alpha paragraph text. (es)\n\nBeta paragraph changed. (es)\n\nGamma paragraph text. (es)"
@@ -3042,63 +2988,78 @@ async def test_finalized_units_are_reused_across_documents(harness):
         await service.shutdown()
 
 
-async def test_repeated_units_finalize_together(harness):
+async def test_repeated_paragraphs_are_translated_once(harness):
     service = await harness.start(_settings())
     harness.fake.translator = _one_unit_parts
     try:
         status = await register_and_complete(
             service, _doc(text="Repeat me here.\n\nOther text here.\n\nRepeat me here.")
         )
-        first_tasks = [_task(call) for call in harness.fake.translator_calls() if _task(call)["kind"] == "first"]
-        assert [(task["start"], task["end"]) for task in first_tasks] == [(1, 3), (2, 2)]
+        # The first attempt covers U1 and fills U3, which has the same source.
+        assert [_task(call)["untranslated"] for call in harness.fake.translator_calls()[:3]] == [[1, 2, 3], [2], []]
         assert status["parts"]["content"] == "Repeat me here. (es)\n\nOther text here. (es)\n\nRepeat me here. (es)"
-        assert len(harness.events_named("translation_part_finalized")) == 2
+        assert len(harness.fake.validator_calls()) == 2
     finally:
         await service.shutdown()
 
 
 async def test_normalize_job_state_drops_what_it_cannot_trust():
-    new, changed = service_module.normalize_job_state(None, doc_hash="h", language_key="es", unit_count=3)
-    assert (new, changed) == (service_module.new_job_state("h", "es"), False)
-    stale, changed = service_module.normalize_job_state(
-        {"version": 0, "doc_hash": "h", "language_key": "es"}, doc_hash="h", language_key="es", unit_count=3
-    )
+    def normalize(raw):
+        return service_module.normalize_job_state(raw, doc_hash="h", language_key="es", unit_count=3)
+
+    assert normalize(None) == (service_module.new_job_state("h", "es"), False)
+    stale, changed = normalize({"version": 0, "doc_hash": "h", "language_key": "es"})
     assert stale["finals"] == {} and changed is True
 
-    part = {"start": 1, "end": 1, "locked": False,
-            "attempts": [{**_record(1, {"1": "x"}, status=STATUS_REJECTED), "seq": 3}],
-            "keep_streak": 0, "seq": 3, "truncations": {"translation_submitter": 1, "translation_validator": 0}}
-    good = {"version": 1, "doc_hash": "h", "language_key": "es", "finals": {"0": "a"}, "part": part}
-    same, changed = service_module.normalize_job_state(good, doc_hash="h", language_key="es", unit_count=3)
+    good = {
+        **service_module.new_job_state("h", "es"),
+        "finals": {"0": "a"}, "confirmed": {"0": 2},
+        "attempts": [_record(2, {"1": "x"}, seq=3)],
+        "edits": [{"occurrence": 0, "find": "b", "replace": "a"}],
+        "next_attempt": 3, "seq": 3, "accepted_count": 1, "keep_count": 1,
+    }
+    same, changed = normalize(good)
     assert same == good and changed is False
-    # Records stored without a judgment sequence take their attempt number; the part counter follows.
-    legacy_part = {key: value for key, value in part.items() if key != "seq"}
-    legacy_part["attempts"] = [_record(1, {"1": "x"}, status=STATUS_REJECTED),
-                               _record(4, {"1": "y"}, status=STATUS_REJECTED)]
-    legacy, changed = service_module.normalize_job_state(
-        {**good, "part": legacy_part}, doc_hash="h", language_key="es", unit_count=3
-    )
-    assert [record["seq"] for record in legacy["part"]["attempts"]] == [1, 4]
-    assert legacy["part"]["seq"] == 4 and changed is True
-    # Out-of-range finals are dropped, and an unlocked part must start at the cursor.
-    moved = {**good, "finals": {"0": "a", "1": "b", "9": "z"}, "part": {**part, "start": 2, "end": 2}}
-    fixed, changed = service_module.normalize_job_state(moved, doc_hash="h", language_key="es", unit_count=3)
-    assert fixed["finals"] == {"0": "a", "1": "b"} and fixed["part"] is not None and changed is True
-    off_cursor = {**good, "finals": {}, "part": part}
-    fixed, _ = service_module.normalize_job_state(off_cursor, doc_hash="h", language_key="es", unit_count=3)
-    assert fixed["part"] is None
-    # A part overlapping a final translation is dropped.
-    overlap = {**good, "finals": {"0": "a", "1": "b"}, "part": {**part, "locked": True}}
-    fixed, _ = service_module.normalize_job_state(overlap, doc_hash="h", language_key="es", unit_count=3)
-    assert fixed["part"] is None
+    # Translations outside the document, edits of untranslated units, and accepted or malformed
+    # records are dropped; counts stay within 1 to 3, and counters never run behind the records.
+    odd = {
+        **good,
+        "finals": {"0": "a", "1": "b", "2": "c", "9": "z"},
+        "confirmed": {"0": 7, "1": 0},
+        "attempts": [_record(5, {"1": "x"}), _record(6, {"1": "y"}, status=STATUS_ACCEPTED), {"number": 7}],
+        "edits": [{"occurrence": 9, "find": "b", "replace": "a"}],
+        "next_attempt": 1, "seq": 0,
+    }
+    fixed, changed = normalize(odd)
+    assert fixed["finals"] == {"0": "a", "1": "b", "2": "c"}
+    assert fixed["confirmed"] == {"0": 3, "1": 1, "2": 1}
+    assert [record["number"] for record in fixed["attempts"]] == [5] and fixed["edits"] == []
+    assert (fixed["next_attempt"], fixed["seq"]) == (6, 5) and changed is True
 
 
-async def test_stored_attempts_keep_accepted_ones_and_the_newest_others():
-    attempts = [_record(1, {"0": "a"}, order=1)]
-    attempts += [_record(number, {"0": f"r{number}"}, status=STATUS_REJECTED) for number in range(2, 15)]
-    part = {"attempts": attempts}
-    service_module.prune_attempt_records(part)
-    assert [record["number"] for record in part["attempts"]] == [1, *range(5, 15)]
+async def test_an_older_job_state_is_upgraded_without_finishing_its_open_part():
+    base = _record(1, {"1": "x"})
+    part = {
+        "start": 1, "end": 1, "locked": True, "keep_streak": 2, "seq": 6,
+        "attempts": [
+            base,
+            {**base, "number": 2, "units": {"1": "first"}, "status": STATUS_ACCEPTED, "accepted_order": 1},
+            {**base, "number": 3, "units": {"1": "latest"}, "status": STATUS_ACCEPTED, "accepted_order": 2},
+        ],
+        "truncations": {"translation_submitter": 1, "translation_validator": 0},
+    }
+    old = {"version": 1, "doc_hash": "h", "language_key": "es", "finals": {"0": "a"}, "part": part}
+    state, changed = service_module.normalize_job_state(old, doc_hash="h", language_key="es", unit_count=3)
+    assert changed is True and set(state) == set(service_module.new_job_state("h", "es"))
+    assert state["finals"] == {"0": "a", "1": "latest"} and state["confirmed"] == {"0": 3, "1": 2}
+    assert [record["number"] for record in state["attempts"]] == [1]
+    assert (state["next_attempt"], state["seq"], state["accepted_count"]) == (4, 6, 2)
+    # A state without an open part, and one whose part is unreadable, keep their finished units.
+    for broken in (None, "part", {"attempts": "x"}):
+        state, _changed = service_module.normalize_job_state(
+            {**old, "part": broken}, doc_hash="h", language_key="es", unit_count=3
+        )
+        assert state["finals"] == {"0": "a"} and state["next_attempt"] == 1
 
 
 def _kept(number: int, named: List[int], seq: int) -> Dict[str, Any]:
@@ -3106,10 +3067,10 @@ def _kept(number: int, named: List[int], seq: int) -> Dict[str, Any]:
 
 
 def _rejected(number: int, seq: int) -> Dict[str, Any]:
-    return {**_record(number, {"0": f"r{number}"}, status=STATUS_REJECTED), "seq": seq}
+    return _record(number, {"0": f"r{number}"}, seq=seq)
 
 
-async def test_pruning_orders_by_judgment_and_never_lets_keeps_displace_rejections():
+async def test_pruning_keeps_the_newest_feedback_and_the_disputes_still_shown():
     # Attempts 1-11 are rejected; then twelve disputes each re-judge attempt 1, which is rejected again.
     attempts = [_rejected(number, number) for number in range(1, 12)]
     seq = 11
@@ -3117,42 +3078,15 @@ async def test_pruning_orders_by_judgment_and_never_lets_keeps_displace_rejectio
         attempts.append(_kept(number, [1], seq + 1))
         seq += 2
     attempts[0]["seq"] = seq
-    part = {"attempts": attempts}
-    service_module.prune_attempt_records(part)
-    # The re-judged attempt is the newest rejection; only the keeps the stop rule
-    # and the prompt need remain (the newest two, the last of which disputed attempt 1).
-    assert [record["number"] for record in part["attempts"]] == [1, *range(3, 12), 22, 23]
+    state = {"attempts": attempts}
+    service_module.prune_attempt_records(state)
+    # The re-judged attempt is the newest rejection, and only the last keep that disputed it is needed.
+    assert [record["number"] for record in state["attempts"]] == [1, *range(3, 12), 23]
 
-    # A stored keep keeps every attempt it names, even an old rejection.
-    attempts = [{**_rejected(1, 3)}, _kept(2, [1], 2), *(_rejected(number, number + 1) for number in range(3, 14))]
-    part = {"attempts": attempts}
-    service_module.prune_attempt_records(part)
-    assert [record["number"] for record in part["attempts"]] == [1, 2, *range(4, 14)]
-
-
-async def test_part_stop_decision_follows_the_rule():
-    accepted = [_record(number, {"0": "a"}, order=order) for number, order in ((1, 1), (3, 2))]
-    keep = {**_record(4, {}, status=STATUS_KEPT), "action": "keep", "keep_attempts": [1]}
-    part = {"attempts": [*accepted, keep, {**keep, "number": 5}], "keep_streak": 2}
-    reason, record = service_module.part_stop_decision(part)
-    assert (reason, record["number"]) == ("kept_twice", 1)
-    part = {"attempts": [*accepted, _record(6, {"0": "c"}, order=3)], "keep_streak": 0}
-    reason, record = service_module.part_stop_decision(part)
-    assert (reason, record["number"]) == ("three_accepted", 6)
-    assert service_module.part_stop_decision({"attempts": accepted, "keep_streak": 1}) is None
-    assert service_module.part_stop_decision({"attempts": [], "keep_streak": 5}) is None
-
-
-async def test_kept_twice_finalizes_with_the_attempt_both_keeps_name():
-    accepted = [_record(number, {"0": "a"}, order=order) for number, order in ((1, 1), (2, 2))]
-    both = {"attempts": [*accepted, _kept(3, [1], 3), _kept(4, [1, 2], 4)], "keep_streak": 2}
-    assert service_module.part_stop_decision(both)[1]["number"] == 1
-    # Without a common attempt, the latest accepted attempt the last keep names wins.
-    apart = {"attempts": [*accepted, _kept(3, [1], 3), _kept(4, [2], 4)], "keep_streak": 2}
-    assert service_module.part_stop_decision(apart)[1]["number"] == 2
-    # The last keep is the last one judged, not the highest attempt number.
-    reordered = {"attempts": [*accepted, _kept(3, [1], 4), _kept(4, [2], 3)], "keep_streak": 2}
-    assert service_module.part_stop_decision(reordered)[1]["number"] == 1
+    # A keep goes once the attempt it disputed is no longer among the feedback shown.
+    state = {"attempts": [_rejected(1, 3), _kept(2, [1], 2), *(_rejected(number, number + 1) for number in range(3, 14))]}
+    service_module.prune_attempt_records(state)
+    assert [record["number"] for record in state["attempts"]] == [*range(4, 14)]
 
 
 # ----------------------------------------------------------------------
@@ -3196,8 +3130,8 @@ async def test_activity_ids_distinguish_attempts_parts_and_languages(harness):
         count = translator_calls[language]
         if count == 1:
             return _translate(DROPPED_PLACEHOLDER)
-        if _task(record)["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
+        if _task(record)["kind"] == "complete":
+            return _keep()
         return _translate(_translated_part(record, suffix=f"(v{count})"))
 
     def validator(record):
@@ -3223,7 +3157,7 @@ async def test_activity_ids_distinguish_attempts_parts_and_languages(harness):
             # The broadcast payload already carries the id the websocket would assign.
             assert ids == [event["activity_id"] for event in events]
         check = harness.events_named("translation_attempt_check_failed")[0]
-        assert check["target_hash"] == f"{row['doc_hash']}:{check['language_key']}:1"
+        assert check["target_hash"] == f"{row['doc_hash']}:{check['language_key']}"
         assert check["candidate_id"] == f"{check['target_hash']}:attempt1"
         assert sorted(
             (event["language_key"], event["round_index"]) for event in harness.events_named("translation_attempt_rejected")
@@ -3232,17 +3166,23 @@ async def test_activity_ids_distinguish_attempts_parts_and_languages(harness):
         await service.shutdown()
 
 
-async def test_finalized_parts_of_one_document_have_distinct_identities(harness):
+async def test_finished_units_and_attempts_of_one_document_have_distinct_identities(harness):
     service = await harness.start(_settings())
-    harness.fake.translator = _one_unit_parts
+    calls: List[int] = []
+
+    def translator(record):
+        calls.append(1)
+        # One unit more each time, so U1, U2, and U3 finish at different attempts.
+        return _translate(_translated_part(record, start=1, end=min(3, len(calls)), suffix=f"(v{len(calls)})"))
+
+    harness.fake.translator = translator
     try:
         await register_and_complete(service, _doc(text=THREE_PARAGRAPHS))
         finalized = harness.events_named("translation_part_finalized")
         assert [event["part_start"] for event in finalized] == [1, 2, 3]
-        assert len({event["target_hash"] for event in finalized}) == 3
         assert len({event["activity_id"] for event in finalized}) == 3
         accepted = harness.events_named("translation_attempt_accepted")
-        assert len({event["activity_id"] for event in accepted}) == 3
+        assert len({event["activity_id"] for event in accepted}) == len(accepted) == 5
     finally:
         await service.shutdown()
 
@@ -3279,8 +3219,8 @@ async def test_recent_activity_keeps_decisions_and_waits_with_live_event_ids(har
             return RuntimeError("socket closed unexpectedly")
         if len(translator_calls) == 2:
             return _translate(DROPPED_PLACEHOLDER)
-        if _task(record)["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
+        if _task(record)["kind"] == "complete":
+            return _keep()
         return _translate(_translated_part(record, suffix=f"(v{len(translator_calls)})"))
 
     def validator(record):
@@ -3314,12 +3254,11 @@ async def test_recent_activity_keeps_decisions_and_waits_with_live_event_ids(har
             assert item["activity_id"] in live
             assert item["activity_message"] == live[item["activity_id"]]["activity_message"]
         finalized = next(item for item in recent if item["event_type"] == "translation_part_finalized")
-        assert (finalized["part_start"], finalized["part_end"], finalized["final_attempt"]) == (1, 2, 3)
-        assert finalized["reason"] == "kept_twice"
+        assert (finalized["part_start"], finalized["part_end"], finalized["finalized_units"]) == (1, 2, 2)
         rejected = next(item for item in recent if item["event_type"] == "translation_attempt_rejected")
         assert rejected["feedback"] == "Fix the terminology."
         kept = next(item for item in recent if item["event_type"] == "translation_attempt_kept")
-        assert kept["keep_attempts"] == [3]
+        assert kept["keep_attempts"] == []
 
         [retry] = [item for item in recent if item["event_type"] == "translation_provider_retry"]
         # A non-model wait names the workflow and role only, once, at the start of the line.
@@ -3495,8 +3434,8 @@ async def test_clear_cache_while_a_job_runs_never_saves_old_translations(harness
         task = _task(record)
         tasks.append({**task, "suffix": phase["suffix"]})
         await gate.wait()
-        if task["kind"] == "locked":
-            return _keep(_accepted_numbers(record)[-1:])
+        if task["kind"] == "complete":
+            return _keep()
         return _translate(_translated_part(record, suffix=phase["suffix"], end=task["start"]))
 
     harness.fake.translator = translator
@@ -3511,8 +3450,8 @@ async def test_clear_cache_while_a_job_runs_never_saves_old_translations(harness
     try:
         row = (await service.register_documents("es", True, [_doc("paper:a", THREE_PARAGRAPHS)]))[0]
         doc_hash = row["doc_hash"]
-        # U1 is final with the old text; the clear runs while U2 is being translated.
-        await wait_until(lambda: service._final_counts.get((doc_hash, "es"), 0) >= 1)
+        # U1 has the old text; the clear runs while U2 is being translated.
+        await wait_until(lambda: len(harness.events_named("translation_attempt_accepted")) >= 1)
         gate.clear()
         await wait_until(lambda: any(task["start"] == 2 for task in tasks))
         phase["suffix"] = "(new)"
@@ -3830,7 +3769,7 @@ async def test_stored_progress_survives_a_restart(harness):
         doc = service._docs[row["doc_hash"]]
         translation_store.save_job_state(
             row["doc_hash"], "es",
-            {**service_module.new_job_state(row["doc_hash"], "es"), "finals": {"0": "Alfa (es)."}},
+            {**service_module.new_job_state(row["doc_hash"], "es"), "finals": {"0": "Alfa (es)."}, "confirmed": {"0": 3}},
         )
         translation_store.save_translation(
             SegmentTranslation(doc.views[0].source_hash, "es", "Alfa (es).", "", "translation_submitter",

@@ -203,7 +203,7 @@ class ContinuationBackoffTests(_BackoffTestCase):
             model_id="gemma",
             context_window=32000,
             max_output_tokens=1000,
-            task_sequence=0,
+            task_sequence=0, get_current_task_id=lambda: "agg_sub1_000",
             task_tracking_callback=lambda state, task_id: callbacks.append(state),
         )
         coordinator._topic_validator = SimpleNamespace(

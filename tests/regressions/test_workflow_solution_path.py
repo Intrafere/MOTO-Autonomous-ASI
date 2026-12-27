@@ -9,7 +9,11 @@ from backend.shared.solution_path import (
 )
 
 
-def test_solution_path_route_returns_typed_safe_fallback():
+def test_solution_path_route_returns_typed_safe_fallback(monkeypatch):
+    import backend.api.routes.workflow as workflow_module
+
+    # No run owns a path here, whatever earlier tests left loaded in the process.
+    monkeypatch.setattr(workflow_module, "_solution_path_owner", lambda: ("idle", None, "none"))
     app = FastAPI()
     app.include_router(router)
 
